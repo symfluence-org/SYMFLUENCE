@@ -1,6 +1,6 @@
 # 0014 Groundwater calibration and a spring-fed objective (Iceland, landslíkan)
 
-**Date:** 2026-11-16 · **Status: PROPOSED** (step 1 done; steps 2–3 running) · Branch `feature/hype-mf6-national` ·
+**Date:** 2026-11-16, results 2026-11-23 · **Status: ACCEPTED** (steps 1–3 done; live forecast moved to v3) · Branch `feature/hype-mf6-national` ·
 follows ADR 0013
 
 ## Context
@@ -103,23 +103,59 @@ flashy spring-fed gauges needed. Sediment K and upper-Pleistocene Sy near their 
 for more than their names (e.g. permeable young lava under sediment cover); widen the bounds or split the groups if
 a later round needs it.
 
-### Step 2 — HYPE recalibration
+### Step 2 — HYPE recalibration (2026-11-16/17, WSL, 40 iterations × 8, 321 runs, ~12.5 h)
 
-*Running.*
+Started from the v1 best with neutral lava parameters (score 0.285); best 0.349 (`it0040_6`), median KGE 0.593 → 0.590,
+national glacier −10.0 → −9.9 Gt/yr. Kept as `calibration/national_v2/best_step2.json` (from
+`~/landslikan_calib/national_v2/best.json` on the server; journal there).
 
-### Step 3 — coupled rerun `national_v3_1991_2025`
+- Lava parameters: mperc1 ×4.66, mperc2 ×2.58, bfroznsoil ×5.08; rrcs1 and rrcs2 stayed at ×1.0 (fast flow from the
+  soil layers is not the lever once percolation is fast).
+- Per ice cap (m w.e./yr, sim vs obs, 1995/96–2008/09): Vatnajökull −0.84 vs −0.75, Langjökull −1.47 vs −1.26,
+  Hofsjökull −0.92 vs −1.18 — unchanged in sign; the opposite errors on Langjökull and Hofsjökull point at the forcing.
+- With the MODFLOW surrogate, per-gauge mean(KGE, log-KGE), start → best: spring-fed calibration 0.51 → 0.60, held-out
+  0.52 → 0.54; glacier 0.63 → 0.66 / 0.72 → 0.73; direct-runoff 0.56 → 0.56 / 0.44 → 0.52.
 
-*Pending.*
+### Step 3 — coupled rerun `national_v3_1991_2025` (2026-11-22, Mac, 4.2 h)
+
+Lava split applied to the whole fabric (11,303 km² of lava twins; GeoClass and the base par.txt identical to the
+calibration template), step-2 HYPE parameters, step-1 MODFLOW parameters (e0230). Own settings copy
+`settings/HYPE_v3`; script and provenance in `calibration/national_v2/run_national_v3.py` and
+`simulations/national_v3_1991_2025/provenance.json`. Balance 1991–2025: recharge 552 m³/s, groundwater to rivers 361
+and seepage 159 (520 returned), to the sea 32, storage +0.2.
+
+Daily scores against LamaH-Ice, v2 → v3, median per group of mean(KGE, log-KGE) (`calibration/national_v2/
+score_v2_v3.py`, `scores_v2_v3.csv`; excluded gauges left out):
+
+| Gauges | WY1996–2009 | WY2010–2024 (independent years) |
+|---|---|---|
+| Spring-fed, calibration | 0.47 → 0.61 | 0.37 → 0.58 |
+| Spring-fed, held-out | 0.45 → 0.56 | −0.09 → 0.22 |
+| Glacier, calibration | 0.67 → 0.63 | 0.61 → 0.61 |
+| Glacier, held-out | 0.61 → 0.65 | 0.41 → 0.54 |
+| Direct-runoff, calibration | 0.59 → 0.56 | 0.65 → 0.61 |
+| Direct-runoff, held-out | 0.45 → 0.52 | 0.52 → 0.55 |
+
+The gains survive real MODFLOW in place of the surrogate and are largest where nothing was fitted (held-out gauges,
+later years). Diagnosed gauges: Svartá +1.6 to +1.9, Laxá +1.1 to +1.7, Ytri-Rangá +0.9, Suðurá +1.2 to +1.4 (still
+negative except Suðurá); Hvítá at Kljáfoss +0.03 to +0.09 (glacier excess remains). Losses are a few direct-runoff
+gauges: Korpa (already broken), Álftafitjakvísl (half the observed volume in both runs: catchment or data),
+Bægisá −0.34 in the later years. About 30 gauges better and 21 worse by more than 0.02 in WY2010–2024.
+
+The forecast's MODFLOW packages are identical to v3's (`build_gw_seed.py check`: same fingerprint), so v3's
+end-2025 heads seed the forecast's mf6 mode directly. The live forecast was moved to v3 (Water.Landslikan_forecast
+branch `feat/model-v3`), with the anchored correction refitted on v3's history.
 
 ## Open
 
-- Per-ice-cap glacier mass balance targets (Aðalgeirsdóttir et al. 2020, S1/S2), and the spring-melt excess at
+- Langjökull too negative and Hofsjökull not negative enough after step 2 (forcing?), and the spring-melt excess at
   Jökulsá á Fjöllum (+21 %, May–June).
 - Hydrofabric: Mývatn (38 km²) is split over five units by junction breaks inside the lake, so only 2 km² is an
   outlet lake and the Laxá flow bypasses the lake storage. Stop junction breaks inside lakes ≥ 0.5 km² and merge
   the lake units (fabric v1.2; unit ids change), then give Mývatn its own rating in LakeData.
 - Ytri-Rangá: observed runoff 2,318 mm/yr against P − E 1,320 needs ~18 m³/s of groundwater from outside the
   topographic catchment (Hekla, highlands); MODFLOW returns only local recharge. Review lava K anisotropy and the
-  Þjórsá/Tungnaá drain conductance; add a gauge note (spring river, compare volumes, not area).
+  Þjórsá/Tungnaá drain conductance; add a gauge note (spring river, compare volumes, not area). v3 lifts it from
+  −1.2/−1.4 to −0.3/−0.5 but the volume deficit remains.
 - Hvítá at Kljáfoss: +24 % volume, about its net glacier loss; the per-cap Langjökull term (sim −1.47 vs obs
   −1.26 m w.e./yr) addresses part of it.
