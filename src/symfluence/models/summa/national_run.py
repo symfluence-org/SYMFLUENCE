@@ -111,14 +111,20 @@ def route(fabric_dir: Path, runoff: pd.DataFrame, dt: float = 3600.0, enable_gro
     c = droute.RouterConfig()
     c.dt = dt
     r = droute.MuskingumCungeRouter(net, c)
+    # set_lateral_inflows / get_all_discharges work in the network's topological order, not topology.nc order
+    # (reach id = topology index): permute in and out
+    order = np.asarray(net.topological_order(), dtype=int)
+    if len(order) != len(seg) or not np.array_equal(np.sort(order), np.arange(len(seg))):
+        raise ValueError(f'dRoute topological order is not a permutation of the {len(seg)} topology reaches')
     sub = int(round(86400 / dt))
     out = np.zeros_like(q_in)
     for k in range(len(q_in)):
         acc = np.zeros(len(seg))
+        q_topo = np.ascontiguousarray(q_in[k][order])
         for _ in range(sub):
-            r.set_lateral_inflows(np.ascontiguousarray(q_in[k]))
+            r.set_lateral_inflows(q_topo)
             r.route_timestep()
-            acc += np.asarray(r.get_all_discharges())
+            acc[order] += np.asarray(r.get_all_discharges())
         out[k] = acc / sub
     return pd.DataFrame(out, index=runoff.index, columns=seg), r.mass_balance().as_dict(), summary
 
