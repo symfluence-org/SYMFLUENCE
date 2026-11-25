@@ -464,13 +464,77 @@ def carra_orography(monthly_dir: Path) -> np.ndarray:
     return np.load(f)['zs'].ravel().astype('f8')
 
 
+def hru_cell_matrix(fabric_dir: Path, h: pd.DataFrame, cells: np.ndarray, zs: np.ndarray):
+    """[HRU, archive cell] area weights of the HRUs in `h` (rows in `h` order) on the land cells `cells` (flat
+    CARRA indices, the archives' `cells`), and dz = HRU elevation - weighted CARRA orography (m)."""
+    from scipy import sparse
+    wts = _table(fabric_dir, 'forcing_carra')
+    col = pd.Series(np.arange(len(cells)), index=cells)
+    flat = wts.carra_j.to_numpy() * CARRA_SHAPE[1] + wts.carra_i.to_numpy()
+    units = h.gruId.drop_duplicates().to_numpy()
+    row = pd.Series(np.arange(len(units)), index=units)
+    w = wts.unit_id.isin(units).to_numpy()
+    W = sparse.csr_matrix((wts.weight.to_numpy()[w], (row[wts.unit_id[w]].to_numpy(), col[flat[w]].to_numpy())),
+                          shape=(len(units), len(cells)))
+    U = sparse.csr_matrix((np.ones(len(h)), (np.arange(len(h)), row[h.gruId].to_numpy())), shape=(len(h), len(units)))
+    M = (U @ W).tocsr()                                           # HRU x cell
+    dz = h.elevation.to_numpy() - M @ zs[cells]
+    return M, dz
+
+
+def hru_fields(M, dz: np.ndarray, x: dict) -> dict:
+    """SUMMA forcing [time, hru] from 3-h cell fields x [time, cell] in the 3-h archive's units (t degC, ps hPa,
+    q kg/kg, sw/lw W m-2 means over the period, u10 m/s, p mm/h): temperature lapsed from CARRA orography to the HRU
+    elevation, pressure hypsometrically, specific humidity capped at saturation, longwave scaled with T^4."""
+    ta = (M @ x['t'].T).T + 273.15                               # [time, hru] K at CARRA orography
+    tb = ta + LAPSE_K_PER_M * dz
+    ps = (M @ x['ps'].T).T * 100.0 * np.exp(-G * dz / (RD * 0.5 * (ta + tb)))
+    es = 611.2 * np.exp(17.67 * (tb - 273.15) / (tb - 29.65))
+    qsat = 0.622 * es / (ps - 0.378 * es)
+    q = np.minimum((M @ np.nan_to_num(x['q'], nan=np.nanmedian(x['q'])).T).T, qsat)
+    lw = (M @ x['lw'].T).T * (tb / ta) ** 4
+    return {'airtemp': tb, 'airpres': ps, 'spechum': q, 'LWRadAtm': lw,
+            'SWRadAtm': np.clip((M @ x['sw'].T).T, 0, None), 'windspd': np.clip((M @ x['u10'].T).T, 0.1, None),
+            'pptrate': np.clip((M @ x['p'].T).T, 0, None) / 3600.0}
+
+
+FORCING_UNITS = {'airtemp': 'K', 'airpres': 'Pa', 'spechum': 'g g-1', 'LWRadAtm': 'W m-2', 'SWRadAtm': 'W m-2',
+                 'windspd': 'm s-1', 'pptrate': 'kg m-2 s-1'}
+
+
+def write_forcing_nc(f: Path, end: np.ndarray, hru_ids: np.ndarray, data: dict, source: str) -> Path:
+    """One SUMMA forcing file: 3-h periods ending at `end` (datetime64), variables [time, hru] from hru_fields.
+    Written to a .tmp and renamed, so a reader never sees a partial file."""
+    import netCDF4
+    bad = {k: int((~np.isfinite(v)).sum()) for k, v in data.items() if not np.isfinite(v).all()}
+    if bad:
+        raise ValueError(f'non-finite forcing in {Path(f).name}: {bad}')
+    f = Path(f)
+    with netCDF4.Dataset(f.with_suffix('.tmp'), 'w') as ds:
+        ds.createDimension('time', None)
+        ds.createDimension('hru', len(hru_ids))
+        t = ds.createVariable('time', 'f8', ('time',))
+        t.units, t.calendar = 'hours since 1990-01-01 00:00:00', 'standard'
+        t[:] = (end - np.datetime64('1990-01-01T00:00:00')).astype('timedelta64[s]').astype(float) / 3600.0
+        hv = ds.createVariable('hruId', 'i4', ('hru',))
+        hv[:] = hru_ids
+        ds.createVariable('data_step', 'f8')[...] = 10800.0
+        for k, v in data.items():
+            var = ds.createVariable(k, 'f4', ('time', 'hru'), zlib=True, complevel=4,
+                                    chunksizes=(min(248, max(len(end), 1)), len(hru_ids)))
+            var.units = FORCING_UNITS[k]
+            var.long_name = 'mean over the 3 h ending at time' if k in ('pptrate', 'SWRadAtm', 'LWRadAtm') else k
+            var[:] = v.astype('f4')
+        ds.source = source
+    f.with_suffix('.tmp').rename(f)
+    return f
+
+
 def write_forcing(fabric_dir: Path, domain_dir: Path, h3_dir: Path, wy: int | None = None,
                   hrus: pd.DataFrame | None = None, runs=('ice', 'land'), period: tuple | None = None,
                   tag: str | None = None) -> list:
     """forcing/SUMMA/<run>_WY<wy>.nc: the 3-h periods ending in (Oct 1 00Z of wy-1, Oct 1 00Z of wy], per HRU
     (or ending in (period[0], period[1]], written as <run>_<tag>.nc)."""
-    import netCDF4
-    from scipy import sparse
     sys.path.insert(0, str(Path(h3_dir).resolve().parents[3] / 'src'))
     from landslikan.carra import read_3h          # noqa: E402  (landslikan repo, same machine)
     domain_dir = Path(domain_dir)
@@ -478,57 +542,16 @@ def write_forcing(fabric_dir: Path, domain_dir: Path, h3_dir: Path, wy: int | No
     t0, t1 = period or (f'{wy - 1}-10-01T00:00', f'{wy}-10-01T00:00')
     tag = tag or f'WY{wy}'
     end, cells, x = read_3h(t0, t1)
-    wts = _table(fabric_dir, 'forcing_carra')
     zs = carra_orography(Path(h3_dir).parent / 'monthly')
-    col = pd.Series(np.arange(len(cells)), index=cells)
-    flat = wts.carra_j.to_numpy() * CARRA_SHAPE[1] + wts.carra_i.to_numpy()
     files = []
     out = domain_dir / 'forcing' / 'SUMMA'
     out.mkdir(parents=True, exist_ok=True)
     for run in runs:
         h = hrus[hrus.run == run].reset_index(drop=True)
-        units = h.gruId.drop_duplicates().to_numpy()
-        row = pd.Series(np.arange(len(units)), index=units)
-        w = wts.unit_id.isin(units).to_numpy()
-        W = sparse.csr_matrix((wts.weight.to_numpy()[w], (row[wts.unit_id[w]].to_numpy(), col[flat[w]].to_numpy())),
-                              shape=(len(units), len(cells)))
-        U = sparse.csr_matrix((np.ones(len(h)), (np.arange(len(h)), row[h.gruId].to_numpy())), shape=(len(h), len(units)))
-        M = (U @ W).tocsr()                                           # HRU x cell
-        z0 = M @ zs[cells]
-        dz = h.elevation.to_numpy() - z0
-        ta = (M @ x['t'].T).T + 273.15                               # [time, hru] K at CARRA orography
-        tb = ta + LAPSE_K_PER_M * dz
-        ps = (M @ x['ps'].T).T * 100.0 * np.exp(-G * dz / (RD * 0.5 * (ta + tb)))
-        es = 611.2 * np.exp(17.67 * (tb - 273.15) / (tb - 29.65))
-        qsat = 0.622 * es / (ps - 0.378 * es)
-        q = np.minimum((M @ np.nan_to_num(x['q'], nan=np.nanmedian(x['q'])).T).T, qsat)
-        lw = (M @ x['lw'].T).T * (tb / ta) ** 4
-        data = {'airtemp': tb, 'airpres': ps, 'spechum': q, 'LWRadAtm': lw,
-                'SWRadAtm': np.clip((M @ x['sw'].T).T, 0, None), 'windspd': np.clip((M @ x['u10'].T).T, 0.1, None),
-                'pptrate': np.clip((M @ x['p'].T).T, 0, None) / 3600.0}
-        bad = {k: int((~np.isfinite(v)).sum()) for k, v in data.items() if not np.isfinite(v).all()}
-        if bad:
-            raise ValueError(f'non-finite forcing in {tag} {run}: {bad}')
-        f = out / f'{run}_{tag}.nc'
-        with netCDF4.Dataset(f.with_suffix('.tmp'), 'w') as ds:
-            ds.createDimension('time', None)
-            ds.createDimension('hru', len(h))
-            t = ds.createVariable('time', 'f8', ('time',))
-            t.units, t.calendar = 'hours since 1990-01-01 00:00:00', 'standard'
-            t[:] = (end - np.datetime64('1990-01-01T00:00:00')).astype('timedelta64[s]').astype(float) / 3600.0
-            hv = ds.createVariable('hruId', 'i4', ('hru',))
-            hv[:] = h.hruId.to_numpy()
-            ds.createVariable('data_step', 'f8')[...] = 10800.0
-            units_ = {'airtemp': 'K', 'airpres': 'Pa', 'spechum': 'g g-1', 'LWRadAtm': 'W m-2', 'SWRadAtm': 'W m-2',
-                      'windspd': 'm s-1', 'pptrate': 'kg m-2 s-1'}
-            for k, v in data.items():
-                var = ds.createVariable(k, 'f4', ('time', 'hru'), zlib=True, complevel=4, chunksizes=(248, len(h)))
-                var.units = units_[k]
-                var.long_name = 'mean over the 3 h ending at time' if k in ('pptrate', 'SWRadAtm', 'LWRadAtm') else k
-                var[:] = v.astype('f4')
-            ds.source = 'CARRA (Belgingur archive, 3 h) via landslikan.carra 3h; fabric forcing_carra weights'
-        f.with_suffix('.tmp').rename(f)
-        files.append(f)
+        M, dz = hru_cell_matrix(fabric_dir, h, cells, zs)
+        files.append(write_forcing_nc(out / f'{run}_{tag}.nc', end, h.hruId.to_numpy(), hru_fields(M, dz, x),
+                                      'CARRA (Belgingur archive, 3 h) via landslikan.carra 3h; fabric forcing_carra '
+                                      'weights'))
     return files
 
 
