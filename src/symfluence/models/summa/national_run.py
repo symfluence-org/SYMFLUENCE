@@ -46,9 +46,9 @@ def blocks(hrus: pd.DataFrame, run: str, n: int) -> list:
 
 
 def run_chunk(domain: Path, run: str, tag: str, start: str, end: str, forcing: list, out: Path, init: str,
-              procs: int, exe: Path = EXE, niceness: int = 0) -> list:
+              procs: int, exe: Path = EXE, niceness: int = 0, restart: str = 'e') -> list:
     """Run every GRU block of one run over [start, end] (SUMMA time strings, 3-h period ends) from `init`,
-    writing a restart at the end (-r e)."""
+    writing restarts at SUMMA's -r frequency `restart` (e: the end; d: every day, for a state inside the run)."""
     hrus = pd.read_csv(domain / 'settings' / 'SUMMA' / 'hrus.csv')
     flist = domain / 'settings' / 'SUMMA' / run / f'forcing_{tag}.txt'
     flist.write_text(''.join(f'{f}\n' for f in forcing))
@@ -65,7 +65,7 @@ def run_chunk(domain: Path, run: str, tag: str, start: str, end: str, forcing: l
         # trialParams.nc ("netcdf-file_open")
         env = dict(os.environ, HDF5_USE_FILE_LOCKING='FALSE')
         with open(log, 'w') as f:
-            r = subprocess.run(nice + [str(exe), '-g', str(s), str(c), '-r', 'e', '-m', str(fm)], stdout=f,
+            r = subprocess.run(nice + [str(exe), '-g', str(s), str(c), '-r', restart, '-m', str(fm)], stdout=f,
                                stderr=subprocess.STDOUT, cwd=out, env=env)
         return s, c, r.returncode, time.time() - t, log
     with ThreadPoolExecutor(len(jobs)) as ex:
@@ -130,14 +130,14 @@ def route(fabric_dir: Path, runoff: pd.DataFrame, dt: float = 3600.0, enable_gro
 
 
 def run_both(domain: Path, tag: str, start: str, end: str, forcing: dict, out: Path, init: dict, procs: dict,
-             exe: Path = EXE, niceness: int = 0) -> dict:
+             exe: Path = EXE, niceness: int = 0, restart: str = 'e', merge: bool = True) -> dict:
     """Run the ice and land runs side by side over [start, end] and merge each run's block restarts into
     settings/SUMMA/<run>/restart_<run>_<tag>.nc; returns {run: {wall_s, slowest_s, blocks, restart}}."""
     def one(run):
         t = time.time()
         res = run_chunk(domain, run, tag, start, end, forcing[run], out / run, init[run], procs[run], exe=exe,
-                        niceness=niceness)
-        name = merge_restarts(out / run, domain / 'settings' / 'SUMMA' / run, f'{run}_{tag}')
+                        niceness=niceness, restart=restart)
+        name = merge_restarts(out / run, domain / 'settings' / 'SUMMA' / run, f'{run}_{tag}') if merge else None
         return run, dict(wall_s=round(time.time() - t), slowest_s=round(max(r[3] for r in res)), blocks=len(res),
                          restart=name)
     with ThreadPoolExecutor(len(forcing)) as ex:
@@ -313,7 +313,7 @@ def fix_layer_heights(ds, tol: float = 1e-3):
     return ds
 
 
-def latest_restarts(out: Path, prefix: str) -> list[Path]:
+def latest_restarts(out: Path, prefix: str, want_stamp: str | None = None) -> list[Path]:
     """The block restart files of the newest restart time. SUMMA (glacier build) writes a restart at the end of every
     water year (<prefix>_restart_<YYYYMMDDHH>_G<start>-<end>.nc), not only at the end; joining all of them stacked
     five years of states and SUMMA, reading by position, started the next chunk from the first year's state."""
@@ -324,17 +324,21 @@ def latest_restarts(out: Path, prefix: str) -> list[Path]:
     stamps = sorted({m.group(1) for m in stamp.values() if m})
     if not stamps:
         return files
-    last = [f for f in files if stamp[f] and stamp[f].group(1) == stamps[-1]]
+    want = stamps[-1] if want_stamp is None else want_stamp
+    last = [f for f in files if stamp[f] and stamp[f].group(1) == want]
+    if not last:
+        raise FileNotFoundError(f'no {prefix} restart files of {want} in {out} (have {stamps[:3]}...)')
     if len(stamps) > 1:
-        logger.info('restart: using %d block files of %s (of %d restart times)', len(last), stamps[-1], len(stamps))
+        logger.info('restart: using %d block files of %s (of %d restart times)', len(last), want, len(stamps))
     return last
 
 
-def merge_restarts(out: Path, settings: Path, prefix: str) -> str:
+def merge_restarts(out: Path, settings: Path, prefix: str, stamp: str | None = None) -> str:
     """Join the block restart files (<prefix>_restart_*_G*.nc) along hru/gru into settings/restart_<prefix>.nc,
-    in attributes order; returns its name for the next chunk's fileManager."""
+    in attributes order; returns its name for the next chunk's fileManager. `stamp` (YYYYMMDDHH): that restart
+    time instead of the newest."""
     import xarray as xr
-    files = latest_restarts(out, prefix)
+    files = latest_restarts(out, prefix, stamp)
     parts = [xr.open_dataset(f, mask_and_scale=False) for f in files]
     # glacier restarts size ygrid/xgrid (and possibly layer dims) to each block's largest GRU, filling the rest
     # with the netCDF default fill: pad every non-concatenation dimension to the largest block's (or the cold
