@@ -92,23 +92,22 @@ class OptimizationManager(BaseManager):
     @property
     def optimizers(self) -> Any:
         """Backward compatibility: expose registered optimizers/algorithms."""
-        # Return a dict-like object that satisfies 'in' and '[]' for algorithms expected by tests
+        # Return a dict-like object backed by ALGORITHM_REGISTRY
         class OptimizerMapper:
-            """Maps algorithm names for backward compatibility with test assertions.
+            """Maps algorithm names from ALGORITHM_REGISTRY for backward compatibility."""
 
-            Provides dict-like interface supporting 'in' and '[]' operators
-            for checking algorithm availability without instantiation.
-            """
             def __init__(self):
-                self.algorithms = {
-                    'DDS', 'DE', 'PSO', 'SCE-UA', 'NSGA-II', 'ASYNC-DDS', 'POP-DDS',
-                    'ADAM', 'LBFGS'
+                from symfluence.core.calibration.optimizers.algorithms import ALGORITHM_REGISTRY
+                self.algorithms = {k.upper() for k in ALGORITHM_REGISTRY} | {
+                    'SCE-UA', 'NSGA-II', 'ASYNC-DDS', 'POP-DDS',
                 }
+
             def __contains__(self, item):
-                return item in self.algorithms
+                return str(item).upper() in self.algorithms
+
             def __getitem__(self, item):
-                if item in self.algorithms:
-                    return True # Return something truthy
+                if str(item).upper() in self.algorithms:
+                    return True
                 raise KeyError(item)
         return OptimizerMapper()
 

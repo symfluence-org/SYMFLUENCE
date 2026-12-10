@@ -48,6 +48,11 @@ from .algorithms import ALGORITHM_REGISTRY, algorithm_slug, get_algorithm
 from .component_factory import OptimizerComponentFactory
 from .evaluators import PopulationEvaluator, TaskBuilder
 from .final_evaluation import FinalEvaluationOrchestrator, FinalResultsSaver
+from .final_evaluation.window_scoring import (
+    final_eval_daily_series,
+    recompute_final_eval_windows,
+    save_pareto_front,
+)
 from .lifecycle import adjust_end_time_for_forcing, fallback_simulation_dir
 from .metrics_tracker import EvaluationMetricsTracker
 from .resume import (
@@ -59,6 +64,7 @@ from .resume import (
     to_jsonable,
 )
 from .run_lock import RunDirectoryLock
+from .warm_start import complete_initial_guess, load_best_previous_params
 
 if TYPE_CHECKING:
     from symfluence.core.config.models import SymfluenceConfig
@@ -422,147 +428,14 @@ class BaseModelOptimizer(
 
 
     def _load_best_previous_params(self) -> Optional[Dict[str, float]]:
-        """Load best parameters from previous optimization runs (warm-start).
-
-        Scans sibling run directories for best_params.json files and returns
-        the parameters from the run with the highest score.  Prefers runs
-        that used the same optimization metric to avoid comparing scores
-        across incompatible metrics (e.g. KGE vs COMPOSITE).  Accepts partial
-        matches when at least 50% of expected parameters are present —
-        missing parameters are filled with log-aware midpoints from the
-        parameter manager.
-        """
-        import json
-        parent_dir = self.results_dir.parent
-        if not parent_dir.exists():
-            return None
-
-        # Get current model's expected parameter names for validation
-        expected_params = set(self.param_manager.all_param_names)
-        min_overlap = max(1, len(expected_params) // 2)  # 50% threshold
-
-        # Determine current metric for same-metric preference
+        """Load best parameters from sibling optimization runs (warm-start)."""
         current_metric = self._get_config_value(
             lambda: self.config.optimization.metric,
             dict_key='OPTIMIZATION_METRIC',
         )
-
-        # Collect all valid candidates grouped by metric match
-        same_metric_best: Dict[str, Any] = {'score': -float('inf'), 'params': None, 'run': None, 'missing': set()}
-        other_metric_best: Dict[str, Any] = {'score': -float('inf'), 'params': None, 'run': None, 'missing': set()}
-
-        for run_dir in parent_dir.iterdir():
-            if not run_dir.is_dir() or run_dir == self.results_dir:
-                continue
-            for f in run_dir.iterdir():
-                if f.name.endswith('_best_params.json'):
-                    try:
-                        data = json.loads(f.read_text(encoding='utf-8'))
-                        score = data.get('best_score', -float('inf'))
-                        params = data.get('best_params')
-                        run_metric = data.get('metric')  # may be None for legacy runs
-                        if not params:
-                            continue
-                        loaded_keys = set(params.keys())
-                        overlap = expected_params & loaded_keys
-                        missing = expected_params - loaded_keys
-                        if len(overlap) < min_overlap:
-                            self.logger.debug(
-                                f"Skipping {run_dir.name}: insufficient "
-                                f"overlap ({len(overlap)}/{len(expected_params)}, "
-                                f"need {min_overlap})"
-                            )
-                            continue
-
-                        # Categorise by metric match
-                        metrics_match = (
-                            run_metric is not None
-                            and run_metric.upper() == current_metric.upper()
-                        )
-                        target = same_metric_best if metrics_match else other_metric_best
-                        if score > target['score']:
-                            target['score'] = score
-                            target['params'] = params
-                            target['run'] = run_dir.name
-                            target['missing'] = missing
-                    except (json.JSONDecodeError, OSError):
-                        continue
-
-        # Prefer same-metric runs; fall back to cross-metric only if none
-        if same_metric_best['params'] is not None:
-            best_score = same_metric_best['score']
-            best_params = same_metric_best['params']
-            best_run = same_metric_best['run']
-            best_missing = same_metric_best['missing']
-            if other_metric_best['params'] is not None and other_metric_best['score'] > best_score:
-                self.logger.info(
-                    f"Ignoring higher-scoring {other_metric_best['run']} "
-                    f"(score={other_metric_best['score']:.4f}, different metric) "
-                    f"in favour of same-metric run {best_run} "
-                    f"(score={best_score:.4f}, metric={current_metric})"
-                )
-        elif other_metric_best['params'] is not None:
-            best_score = other_metric_best['score']
-            best_params = other_metric_best['params']
-            best_run = other_metric_best['run']
-            best_missing = other_metric_best['missing']
-            self.logger.warning(
-                f"No same-metric ({current_metric}) runs found; "
-                f"warm-starting from {best_run} which used a different metric "
-                f"(score={best_score:.4f})"
-            )
-        else:
-            best_params = None
-            best_run = None
-            best_missing = set()
-
-        if best_params is not None:
-            # Fill missing parameters with raw file values (not midpoints).
-            # These params weren't calibrated in the previous run, so their
-            # file values represent what the model was actually running with
-            # when it achieved its best score.
-            if best_missing:
-                try:
-                    defaults = self.param_manager.get_initial_parameters(
-                        skip_boundary_check=True
-                    ) or {}
-                except TypeError:
-                    # Model's param manager doesn't support the kwarg
-                    defaults = self.param_manager.get_initial_parameters() or {}
-                filled: Dict[str, float] = {}
-                for p in sorted(best_missing):
-                    if p in defaults:
-                        val = defaults[p]
-                        try:
-                            val = float(val)
-                        except (TypeError, ValueError):
-                            import numpy as np
-                            val = float(np.asarray(val).flat[0])
-                        best_params[p] = val
-                        filled[p] = val
-                    else:
-                        # Fallback: midpoint from bounds
-                        bounds = self.param_manager.param_bounds.get(p, {'min': 0.1, 'max': 10.0})
-                        transform = bounds.get('transform', 'linear')
-                        if transform == 'log' and bounds['min'] > 0:
-                            import numpy as np
-                            mid = float(np.exp((np.log(bounds['min']) + np.log(bounds['max'])) / 2))
-                        else:
-                            mid = float((bounds['min'] + bounds['max']) / 2)
-                        best_params[p] = mid
-                        filled[p] = mid
-                self.logger.info(
-                    f"Warm-starting from {best_run} ({current_metric}={best_score:.4f}); "
-                    f"filled {len(filled)} missing params: "
-                    + ", ".join(f"{k}={v:.4g}" for k, v in filled.items())
-                )
-            else:
-                self.logger.info(
-                    f"Warm-starting from {best_run} ({current_metric}={best_score:.4f})"
-                )
-            # Only return expected params (drop any extra from previous run)
-            return {k: v for k, v in best_params.items() if k in expected_params}
-        return None
+        return load_best_previous_params(
+            self.results_dir, self.param_manager, current_metric, self.logger
+        )
 
     def _setup_forcing_correction(self) -> None:
         """Hand the shared FORCING_CORRECTION plan to the parameter manager.
@@ -820,43 +693,8 @@ class BaseModelOptimizer(
         return dict(initial_guess)
 
     def _complete_initial_guess(self, initial_guess: Dict[str, Any]) -> Dict[str, Any]:
-        """Overlay a (possibly partial) INITIAL_GUESS on the model defaults.
-
-        Parameters the guess does not list start from the model's default /
-        initial value (``param_manager.get_initial_parameters()``), exactly as
-        they would without an INITIAL_GUESS. They used to be put at the middle
-        of their bounds, so naming one parameter silently moved all the
-        others. Only parameters with neither a guess nor a default start at
-        mid-range, and those are named in the log.
-        """
-        all_names = list(self.param_manager.all_param_names)
-        unlisted = [name for name in all_names if name not in initial_guess]
-        if not unlisted:
-            return dict(initial_guess)
-
-        defaults: Dict[str, Any] = {}
-        try:
-            defaults = dict(self.param_manager.get_initial_parameters() or {})
-        except (KeyError, AttributeError, ValueError, OSError) as e:
-            self.logger.warning(
-                f"Could not read model default parameters to complete INITIAL_GUESS: {e}"
-            )
-
-        merged = {name: defaults[name] for name in unlisted if name in defaults}
-        merged.update(initial_guess)
-        from_defaults = [name for name in unlisted if name in defaults]
-        no_default = [name for name in unlisted if name not in defaults]
-        if from_defaults:
-            self.logger.info(
-                f"INITIAL_GUESS lists {len(initial_guess)} of {len(all_names)} parameters; "
-                f"using model defaults for: {', '.join(from_defaults)}"
-            )
-        if no_default:
-            self.logger.info(
-                "No INITIAL_GUESS value and no model default for: "
-                f"{', '.join(no_default)} - starting these at the middle of their bounds"
-            )
-        return merged
+        """Overlay a (possibly partial) INITIAL_GUESS on the model defaults."""
+        return complete_initial_guess(initial_guess, self.param_manager, self.logger)
 
     def _log_calibration_alignment(self) -> None:
         """Log basic calibration alignment info before optimization starts."""
@@ -1368,62 +1206,11 @@ class BaseModelOptimizer(
     # =========================================================================
 
     def _save_pareto_front(self, result: Dict[str, Any], algorithm_name: str) -> Optional[Path]:
-        """Save Pareto front from multi-objective optimization results.
-
-        Args:
-            result: Algorithm result dict containing 'pareto_front' and 'pareto_objectives'
-            algorithm_name: Name of the algorithm
-
-        Returns:
-            Path to saved Pareto front CSV, or None if saving failed
-        """
-        import pandas as pd
-
-        pareto_solutions = result.get('pareto_front')
-        pareto_objectives = result.get('pareto_objectives')
-
-        if pareto_solutions is None or pareto_objectives is None:
-            return None
-
-        if len(pareto_solutions) == 0:
-            self.logger.warning("Pareto front is empty, nothing to save")
-            return None
-
-        # Build records with objectives and parameters
-        records = []
-        param_names = self.param_manager.all_param_names
-
-        for i, (solution, objectives) in enumerate(zip(pareto_solutions, pareto_objectives)):
-            record = {'solution_id': i}
-
-            # Add objectives
-            for j, obj in enumerate(objectives):
-                record[f'obj_{j}'] = obj
-
-            # Add denormalized parameters
-            params_dict = self.param_manager.denormalize_parameters(solution)
-            plan = getattr(self.param_manager, 'forcing_correction', None)
-            if plan is not None:
-                params_dict = {**params_dict, **plan.common_values_from_native(params_dict)}
-            for param_name in param_names:
-                val = params_dict.get(param_name)
-                if isinstance(val, (list, np.ndarray)):
-                    val = val[0] if len(val) > 0 else None
-                record[param_name] = val
-
-            records.append(record)
-
-        df = pd.DataFrame(records)
-
-        # Generate filename (sanitize algorithm name for filesystem)
-        safe_algorithm = algorithm_name.lower().replace('/', '_')
-        filename = f"{self.experiment_id}_{safe_algorithm}_pareto_front.csv"
-        pareto_path = self.results_dir / filename
-
-        df.to_csv(pareto_path, index=False)
-        self.logger.info(f"Saved Pareto front ({len(records)} solutions) to {pareto_path}")
-
-        return pareto_path
+        """Save Pareto front from multi-objective optimization results."""
+        return save_pareto_front(
+            result, algorithm_name, self.param_manager,
+            self.results_dir, self.experiment_id, self.logger,
+        )
 
     def _run_default_only(self, algorithm_name: str) -> Path:
         """
@@ -1943,72 +1730,27 @@ class BaseModelOptimizer(
         return results_path  # type: ignore[return-value]
 
     # =========================================================================
-    # Algorithm convenience methods - delegate to run_optimization()
+    # Algorithm convenience methods - bound below from _ALGORITHM_RUN_METHODS
     # =========================================================================
 
-    def run_dds(self) -> Path:
-        """Run Dynamically Dimensioned Search (DDS) optimization."""
-        return self.run_optimization('dds')
-
-    def run_pso(self) -> Path:
-        """Run Particle Swarm Optimization (PSO)."""
-        return self.run_optimization('pso')
-
-    def run_de(self) -> Path:
-        """Run Differential Evolution (DE) optimization."""
-        return self.run_optimization('de')
-
-    def run_sce(self) -> Path:
-        """Run Shuffled Complex Evolution (SCE-UA) optimization."""
-        return self.run_optimization('sce-ua')
-
-    def run_async_dds(self) -> Path:
-        """Run Asynchronous Parallel DDS optimization."""
-        return self.run_optimization('async_dds')
-
-    def run_nsga2(self) -> Path:
-        """Run NSGA-II multi-objective optimization."""
-        return self.run_optimization('nsga2')
-
-    def run_cmaes(self) -> Path:
-        """Run CMA-ES (Covariance Matrix Adaptation Evolution Strategy) optimization."""
-        return self.run_optimization('cmaes')
-
-    def run_dream(self) -> Path:
-        """Run DREAM (DiffeRential Evolution Adaptive Metropolis) optimization."""
-        return self.run_optimization('dream')
-
-    def run_glue(self) -> Path:
-        """Run GLUE (Generalized Likelihood Uncertainty Estimation) analysis."""
-        return self.run_optimization('glue')
-
-    def run_basin_hopping(self) -> Path:
-        """Run Basin Hopping global optimization."""
-        return self.run_optimization('basin_hopping')
-
-    def run_nelder_mead(self) -> Path:
-        """Run Nelder-Mead simplex optimization."""
-        return self.run_optimization('nelder_mead')
-
-    def run_ga(self) -> Path:
-        """Run Genetic Algorithm (GA) optimization."""
-        return self.run_optimization('ga')
-
-    def run_bayesian_opt(self) -> Path:
-        """Run Bayesian Optimization with Gaussian Process surrogate."""
-        return self.run_optimization('bayesian_opt')
-
-    def run_moead(self) -> Path:
-        """Run MOEA/D (Multi-Objective Evolutionary Algorithm based on Decomposition)."""
-        return self.run_optimization('moead')
-
-    def run_simulated_annealing(self) -> Path:
-        """Run Simulated Annealing optimization."""
-        return self.run_optimization('simulated_annealing')
-
-    def run_abc(self) -> Path:
-        """Run Approximate Bayesian Computation (ABC-SMC) for likelihood-free inference."""
-        return self.run_optimization('abc')
+    _ALGORITHM_RUN_METHODS: Dict[str, str] = {
+        'run_dds': 'dds',
+        'run_pso': 'pso',
+        'run_de': 'de',
+        'run_sce': 'sce-ua',
+        'run_async_dds': 'async_dds',
+        'run_nsga2': 'nsga2',
+        'run_cmaes': 'cmaes',
+        'run_dream': 'dream',
+        'run_glue': 'glue',
+        'run_basin_hopping': 'basin_hopping',
+        'run_nelder_mead': 'nelder_mead',
+        'run_ga': 'ga',
+        'run_bayesian_opt': 'bayesian_opt',
+        'run_moead': 'moead',
+        'run_simulated_annealing': 'simulated_annealing',
+        'run_abc': 'abc',
+    }
 
     def run_adam(self, steps: Optional[int] = None, lr: Optional[float] = None) -> Path:
         """
@@ -2174,116 +1916,23 @@ class BaseModelOptimizer(
     def _recompute_final_eval_windows(
         self, final_output_dir: Path
     ) -> Optional[Dict[str, Dict[str, float]]]:
-        """Recompute calibration- and evaluation-window metrics from output.
-
-        Fallback for when ``calibration_target.calculate_metrics(
-        calibration_only=False)`` does not return a usable held-out evaluation
-        slice (observed for FUSE and HEC-HMS on the generic optimizer path).
-        Reads the simulated and observed daily series with the calibration
-        target's own readers, then slices each independently to
-        CALIBRATION_PERIOD and EVALUATION_PERIOD — the verified
-        ``align_and_filter``-twice recipe used by
-        ``repro_status/backfill_final_eval.py`` — so the evaluation score is a
-        genuine out-of-sample slice, not a copy of the calibration score.
-
-        Returns a mapping like ``{'Calib': {'KGE': ...}, 'Eval': {'KGE': ...}}``
-        with unprefixed metric names (matching ``_extract_period_metrics``
-        output), or None if the series could not be read. Never raises — this
-        runs on the live optimization path and must not abort a completed run.
-        """
-        target = self.calibration_target
-        # Only the streamflow-style evaluators expose the reader/slicer hooks
-        # this recompute relies on; bail out cleanly for any other target.
-        required = (
-            'get_simulation_files', 'extract_simulated_data',
-            '_load_observed_data', '_calculate_period_metrics',
-            '_parse_date_range',
+        """Recompute calibration- and evaluation-window metrics from output."""
+        cal_period = self._get_config_value(
+            lambda: self.config.domain.calibration_period,
+            default='', dict_key='CALIBRATION_PERIOD',
         )
-        if not all(hasattr(target, attr) for attr in required):
-            return None
-        try:
-            sim_files = target.get_simulation_files(final_output_dir)
-            if not sim_files:
-                self.logger.debug(
-                    "Final-eval fallback: no simulation files under "
-                    f"{final_output_dir}"
-                )
-                return None
-            sim = target.extract_simulated_data(sim_files)
-            obs = target._load_observed_data()
-            if sim is None or obs is None or len(sim) == 0 or len(obs) == 0:
-                return None
-
-            # Daily-normalise both series (matches the verified backfill recipe
-            # and sidesteps the sub-daily / hour-offset index intersection gaps
-            # that can leave the generic metric path with zero overlap).
-            sim = self._final_eval_daily_series(sim)
-            obs = self._final_eval_daily_series(obs)
-
-            periods = {
-                'Calib': self._get_config_value(
-                    lambda: self.config.domain.calibration_period,
-                    default='', dict_key='CALIBRATION_PERIOD'),
-                'Eval': self._get_config_value(
-                    lambda: self.config.domain.evaluation_period,
-                    default='', dict_key='EVALUATION_PERIOD'),
-            }
-            out: Dict[str, Dict[str, float]] = {}
-            for prefix, period_str in periods.items():
-                if not period_str:
-                    continue
-                period = target._parse_date_range(period_str)
-                if not (period[0] and period[1]):
-                    continue
-                prefixed = target._calculate_period_metrics(
-                    obs, sim, period, prefix
-                )
-                # Strip the "Calib_"/"Eval_" prefix so the shape matches
-                # _extract_period_metrics (which returns unprefixed names).
-                stripped = {
-                    k.replace(f'{prefix}_', ''): v
-                    for k, v in (prefixed or {}).items()
-                }
-                if stripped:
-                    out[prefix] = stripped
-            if out:
-                self.logger.info(
-                    f"Final-eval metrics recomputed from output: {out}"
-                )
-            return out or None
-        except Exception as e:  # noqa: BLE001 — resilience in final eval
-            self.logger.warning(f"Final-eval window recompute failed: {e}")
-            return None
+        eval_period = self._get_config_value(
+            lambda: self.config.domain.evaluation_period,
+            default='', dict_key='EVALUATION_PERIOD',
+        )
+        return recompute_final_eval_windows(
+            self.calibration_target, final_output_dir, cal_period, eval_period, self.logger
+        )
 
     @staticmethod
     def _final_eval_daily_series(series: Any) -> Any:
-        """Normalise a streamflow series to a tz-naive daily-mean series.
-
-        Matches the verified backfill recipe: resampling to daily and dropping
-        any timezone sidesteps the sub-daily / hour-offset index-intersection
-        gaps that otherwise leave the generic metric path with no overlap.
-
-        Returns the series unchanged when its index is not date-like (e.g. a
-        purely positional RangeIndex) — coercing integer positions to datetimes
-        would fabricate a nonsensical 1970-epoch index and collapse the series.
-        """
-        import pandas as pd
-
-        s = series.copy()
-        if not isinstance(s.index, pd.DatetimeIndex):
-            # Never coerce a numeric/positional index — that maps ints to
-            # nanoseconds-since-epoch and destroys the series.
-            if pd.api.types.is_numeric_dtype(s.index):
-                return s
-            try:
-                s.index = pd.to_datetime(s.index)
-            except (ValueError, TypeError):
-                return s
-        if not isinstance(s.index, pd.DatetimeIndex):
-            return s
-        if s.index.tz is not None:
-            s.index = s.index.tz_localize(None)
-        return s.resample('D').mean()
+        """Normalise a streamflow series to a tz-naive daily-mean series."""
+        return final_eval_daily_series(series)
 
     def _extract_period_metrics(self, all_metrics: Dict, period_prefix: str) -> Dict:
         """Extract metrics for a specific period. Delegates to FinalEvaluationOrchestrator."""
@@ -2455,3 +2104,18 @@ class BaseModelOptimizer(
         lock = getattr(self, '_run_lock', None)
         if lock is not None:
             lock.release()
+
+
+def _make_algorithm_runner(algo_key: str, method_name: str) -> Callable[['BaseModelOptimizer'], Path]:
+    def _runner(self: 'BaseModelOptimizer') -> Path:
+        return self.run_optimization(algo_key)
+
+    _runner.__name__ = method_name
+    _runner.__qualname__ = f'BaseModelOptimizer.{method_name}'
+    _runner.__doc__ = f"Run {algo_key.upper()} optimization."
+    return _runner
+
+
+for _method_name, _algo_key in BaseModelOptimizer._ALGORITHM_RUN_METHODS.items():
+    setattr(BaseModelOptimizer, _method_name, _make_algorithm_runner(_algo_key, _method_name))
+del _method_name, _algo_key
