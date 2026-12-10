@@ -35,9 +35,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Static hygiene ratchets & fixes**: fixed `CWatMModelOptimizer` / `PCRGLOBWBModelOptimizer` passing `None`
   to their parameter manager and `IGNACIOModelOptimizer` reading config before `super().__init__()`; converted
   remaining raw `config.get('UPPER_KEY')` reads in core/coupling/models/CLI; narrowed core `BLE001` catches
-  with one-way ratchet tests; renumbered duplicate `ADR-0009` to `ADR-0012` and updated `docs/adr/README.md`.
+  with one-way ratchet tests; renumbered duplicate `ADR-0009` to `ADR-0018` and updated `docs/adr/README.md`.
 
 ### Added
+- **National-scale modeling workflows (ADRs 0012–0016)**: whole-country hydrofabric builders, coupled
+  two-pass HYPE + MODFLOW 6 calibration (`models/hype/national_*.py`, `models/modflow/national_*.py`),
+  national SUMMA + dRoute chunked/remote execution and gauge sub-model calibration (`models/summa/national*.py`,
+  glacier restart patches), and national 1 km ParFlow-CLM setup (`models/clmparflow/national.py`).
+- **ParFlow-CLM basin-mode subsurface extensions**: configurable vertical layer thicknesses
+  (`CLMPARFLOW_BASIN_DZ_TOP_DOWN`), aquifer porosity (`CLMPARFLOW_BASIN_AQUIFER_POROSITY`), warm initial
+  pressure (`CLMPARFLOW_BASIN_INITIAL_PRESSURE`), residual tolerance (`CLMPARFLOW_BASIN_RESIDUAL_TOL`),
+  cell-wise permeability/tensor maps (`CLMPARFLOW_BASIN_AQUIFER_K_MAP`, `CLMPARFLOW_BASIN_SOIL_K_MAP`,
+  `CLMPARFLOW_BASIN_K_TENSOR_MAP`), and separate aquifer van Genuchten parameters
+  (`CLMPARFLOW_BASIN_AQUIFER_VG_ALPHA`, `CLMPARFLOW_BASIN_AQUIFER_VG_N`).
+- **SUMMA & HYPE calibration enhancements**: SUMMA `precip_elev_grad` elevation-tilted precipitation
+  scaling and `REGIME_SCORE` monthly-volume composite objective component; HYPE `kc`, `gratk` (log-space),
+  and `gratp` parameter bounds with fail-fast validation when requested parameters lack registered bounds.
 - **Source-to-reference forcing correction** (`data/preprocessing/forcing_source_correction.py`): fit additive or
   multiplicative factors (annual, seasonal or monthly pooling, stored as twelve monthly values) from paired values
   of a forcing source (e.g. NWP forecasts) and the reference product a model was calibrated on, choose the pooling

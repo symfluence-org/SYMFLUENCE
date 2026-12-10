@@ -32,6 +32,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+try:
+    from symfluence.core.exceptions import ModelExecutionError
+except ImportError:  # standalone remote-host execution
+    ModelExecutionError = RuntimeError  # type: ignore[misc,assignment]
+
 sys.path.insert(0, str(Path(__file__).parent))
 import national as N  # noqa: E402
 
@@ -55,7 +60,7 @@ class Host:
             logger.warning('ssh failed (attempt %d), retrying', attempt + 1)
             time.sleep(min(60 * (attempt + 1), 600))
         if check and r.returncode != 0:
-            raise RuntimeError(f'remote command failed ({r.returncode}): {cmd}\n{r.stdout}\n{r.stderr}')
+            raise ModelExecutionError(f'remote command failed ({r.returncode}): {cmd}\n{r.stdout}\n{r.stderr}')
         return r.stdout
 
     def put(self, files: list, remote_dir: str) -> None:
@@ -227,7 +232,7 @@ def main() -> int:
             fail = {f'failed_{tag}.txt', f'failed_{r}_{tag}.txt'} & marks
             if fail:
                 f = fail.pop()
-                raise RuntimeError(f'{r} {tag} failed: ' + host.sh(f'cat {rsim}/{f}'))
+                raise ModelExecutionError(f'{r} {tag} failed: ' + host.sh(f'cat {rsim}/{f}'))
             ok = sorted({f'done_{tag}.json', f'done_{r}_{tag}.json'} & marks)
             if not ok:
                 continue

@@ -1,4 +1,4 @@
-# ADR-0012: Two distributions, and the models package is top-level `symfluence_models`
+# ADR-0018: Two distributions, and the models package is top-level `symfluence_models`
 
 - **Status:** Accepted
 - **Date:** 2026-07-27 (recorded 2026-07-29)

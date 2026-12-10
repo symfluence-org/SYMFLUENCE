@@ -27,6 +27,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+try:
+    from symfluence.core.exceptions import FileOperationError, ModelExecutionError, ValidationError
+except ImportError:  # standalone remote-host execution
+    FileOperationError = FileNotFoundError  # type: ignore[misc,assignment]
+    ModelExecutionError = RuntimeError  # type: ignore[misc,assignment]
+    ValidationError = ValueError  # type: ignore[misc,assignment]
+
 import national as N
 
 logger = logging.getLogger(__name__)
@@ -72,7 +79,7 @@ def run_chunk(domain: Path, run: str, tag: str, start: str, end: str, forcing: l
         res = list(ex.map(one, jobs))
     bad = [r for r in res if r[2] != 0 or 'finished simulation successfully' not in r[4].read_text()]
     if bad:
-        raise RuntimeError(f'{run} {tag}: {len(bad)} blocks failed, e.g. {bad[0][4]}')
+        raise ModelExecutionError(f'{run} {tag}: {len(bad)} blocks failed, e.g. {bad[0][4]}')
     logger.info('%s %s: %d blocks, slowest %.0f s', run, tag, len(res), max(r[3] for r in res))
     return res
 
@@ -106,7 +113,7 @@ def route(fabric_dir: Path, runoff: pd.DataFrame, dt: float = 3600.0, enable_gro
         area = nc['area'][:].astype(float)
     missing = set(seg) - set(runoff.columns)
     if missing:
-        raise ValueError(f'{len(missing)} units have no runoff, e.g. {sorted(missing)[:5]}')
+        raise ValidationError(f'{len(missing)} units have no runoff, e.g. {sorted(missing)[:5]}')
     q_in = runoff[seg].to_numpy() * area                        # m3/s per reach, reach order = topology order
     c = droute.RouterConfig()
     c.dt = dt
@@ -115,7 +122,7 @@ def route(fabric_dir: Path, runoff: pd.DataFrame, dt: float = 3600.0, enable_gro
     # (reach id = topology index): permute in and out
     order = np.asarray(net.topological_order(), dtype=int)
     if len(order) != len(seg) or not np.array_equal(np.sort(order), np.arange(len(seg))):
-        raise ValueError(f'dRoute topological order is not a permutation of the {len(seg)} topology reaches')
+        raise ValidationError(f'dRoute topological order is not a permutation of the {len(seg)} topology reaches')
     sub = int(round(86400 / dt))
     out = np.zeros_like(q_in)
     for k in range(len(q_in)):
@@ -319,7 +326,7 @@ def latest_restarts(out: Path, prefix: str, want_stamp: str | None = None) -> li
     five years of states and SUMMA, reading by position, started the next chunk from the first year's state."""
     files = sorted(out.glob(f'{prefix}_restart_*G*.nc'))
     if not files:
-        raise FileNotFoundError(f'no restart files for {prefix} in {out}')
+        raise FileOperationError(f'no restart files for {prefix} in {out}')
     stamp = {f: re.match(rf'{re.escape(prefix)}_restart_(\d+)_G', f.name) for f in files}
     stamps = sorted({m.group(1) for m in stamp.values() if m})
     if not stamps:
@@ -327,7 +334,7 @@ def latest_restarts(out: Path, prefix: str, want_stamp: str | None = None) -> li
     want = stamps[-1] if want_stamp is None else want_stamp
     last = [f for f in files if stamp[f] and stamp[f].group(1) == want]
     if not last:
-        raise FileNotFoundError(f'no {prefix} restart files of {want} in {out} (have {stamps[:3]}...)')
+        raise FileOperationError(f'no {prefix} restart files of {want} in {out} (have {stamps[:3]}...)')
     if len(stamps) > 1:
         logger.info('restart: using %d block files of %s (of %d restart times)', len(last), want, len(stamps))
     return last
@@ -374,7 +381,7 @@ def merge_restarts(out: Path, settings: Path, prefix: str, stamp: str | None = N
     if attrs.exists():
         with xr.open_dataset(attrs) as at:
             if merged.sizes.get('hru') != at.sizes.get('hru'):
-                raise ValueError(f'merged restart {prefix}: {merged.sizes.get("hru")} HRUs, attributes have {at.sizes.get("hru")}')
+                raise ValidationError(f'merged restart {prefix}: {merged.sizes.get("hru")} HRUs, attributes have {at.sizes.get("hru")}')
     if 'iLayerHeight' in merged:
         merged = fix_layer_heights(merged)
     name = f'restart_{prefix}.nc'

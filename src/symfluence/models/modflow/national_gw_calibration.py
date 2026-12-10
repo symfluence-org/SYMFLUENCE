@@ -200,7 +200,7 @@ def evaluate(setup: GwSetup, x, tag: str, keep: bool = False) -> GwEval:
         s = objective(sc, setup.gauges)
         if keep:
             gw.to_csv(sim / 'gw_monthly.csv.gz', float_format='%.5g')
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — calibration resilience
         logger.warning('%s failed: %s', tag, exc)
         return GwEval(list(map(float, x)), -10.0, {}, time.time() - t0, tag)
     finally:

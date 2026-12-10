@@ -46,6 +46,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from symfluence.core.exceptions import ModelExecutionError, ValidationError
 from symfluence.models.modflow import national_model as nm
 from symfluence.models.modflow.national_gw_calibration import to_params
 
@@ -198,7 +199,7 @@ def write_static(run: Path, grid: BasinGrid, extra: dict, params: case.BasinPara
                         '--z-top', str(float(params.nz)), '--dx', str(dx), '--dy', str(dx)],
                        cwd=run, capture_output=True, text=True)
     if r.returncode != 0 or not (run / 'basin.pfsol').exists():
-        raise RuntimeError(f'pfmask-to-pfsol failed: {r.stdout}{r.stderr}')
+        raise ModelExecutionError(f'pfmask-to-pfsol failed: {r.stdout}{r.stderr}')
 
 
 def write_vegm(run: Path, grid: BasinGrid, extra: dict, ranks: int) -> None:
@@ -261,7 +262,7 @@ def write_forcing(out: Path, grid: BasinGrid, h3_dir: Path, weights: pd.DataFram
     steps_day = 24 // dt_hours
     n = len(end_) * rep
     if n % steps_day:
-        raise ValueError(f'{start}..{end}: {n} steps is not whole days')
+        raise ValidationError(f'{start}..{end}: {n} steps is not whole days')
     out.mkdir(parents=True, exist_ok=True)
     ny, nx = grid.shape
     fill_col = 0
@@ -273,7 +274,7 @@ def write_forcing(out: Path, grid: BasinGrid, h3_dir: Path, weights: pd.DataFram
         else:
             v = np.repeat(v, rep, axis=0)
             if not np.isfinite(v).all():
-                raise ValueError(f'non-finite {var}')
+                raise ValidationError(f'non-finite {var}')
             full[:] = v[:, [fill_col]]                  # inactive cells: any finite value
             full[:, act] = v
         full = full.reshape(n, ny, nx)

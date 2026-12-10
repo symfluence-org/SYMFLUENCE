@@ -39,6 +39,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+try:
+    from symfluence.core.exceptions import ConfigurationError, ValidationError
+except ImportError:  # standalone remote-host execution
+    ConfigurationError = KeyError  # type: ignore[misc,assignment]
+    ValidationError = ValueError  # type: ignore[misc,assignment]
+
 sys.path.insert(0, str(Path(__file__).parent))
 import national as N  # noqa: E402
 import national_run as NR  # noqa: E402
@@ -194,7 +200,7 @@ def cut(a) -> int:
         hru_i = np.flatnonzero(np.isin(hid, keep.hruId))
         gru_i = np.flatnonzero(np.isin(gid, keep.gruId))
         if not np.array_equal(hid[hru_i], keep.hruId.to_numpy()):
-            raise ValueError(f'{run}: sub-model HRU order differs from the national attributes')
+            raise ValidationError(f'{run}: sub-model HRU order differs from the national attributes')
         _isel(src / 'attributes.nc', dst / 'attributes.nc', hru_i, gru_i)
         _isel(src / 'trialParams.nc', dst / 'trialParams_base.nc', hru_i, gru_i)
         _isel(src / f'restart_{run}_{a.init_tag}.nc', dst / 'init.nc', hru_i, gru_i)
@@ -394,7 +400,7 @@ def _default(sub: Path, name: str) -> float:
             m = re.match(rf'\s*{name}\s*\|\s*([-+0-9.eEdD]+)', line)
             if m:
                 return float(m.group(1).replace('d', 'e').replace('D', 'e'))
-    raise KeyError(name)
+    raise ConfigurationError(name)
 
 
 def calibrate(s: Setup, n_iter: int, seed: int = 1) -> dict:

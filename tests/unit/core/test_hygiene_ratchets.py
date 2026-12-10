@@ -17,7 +17,7 @@ pytestmark = pytest.mark.unit
 SRC = Path(__file__).resolve().parents[3] / "src" / "symfluence"
 
 MAX_CORE_BLE001 = 121
-MAX_TOTAL_BLE001 = 1138
+MAX_TOTAL_BLE001 = 1142
 MAX_RAW_UPPER_CONFIG_GET = 59
 
 _RAW_CONFIG_GET_RE = re.compile(r"\b(?:self\.)?config\.get\([\"']([A-Z0-9_]+)[\"']")

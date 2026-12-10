@@ -32,6 +32,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+try:
+    from symfluence.core.exceptions import ValidationError
+except ImportError:  # standalone remote-host execution
+    ValidationError = ValueError  # type: ignore[misc,assignment]
+
 logger = logging.getLogger(__name__)
 
 MIN_BAND_FRAC = 0.05
@@ -144,7 +149,7 @@ def build_hrus(fabric_dir: Path) -> NationalSUMMA:
     cls = cls.merge(per[['id', 'coarse', 'k']], on=['id', 'coarse'])
     cls['hruId'] = cls.id * 100 + cls.k
     if cls.k.max() >= 100:
-        raise ValueError('more than 99 HRUs in a unit')
+        raise ValidationError('more than 99 HRUs in a unit')
 
     def dominant(df, col, exclude=()):
         d = df[~df[col].isin(exclude)].groupby(['hruId', col]).area_km2.sum().reset_index()
@@ -508,7 +513,7 @@ def write_forcing_nc(f: Path, end: np.ndarray, hru_ids: np.ndarray, data: dict, 
     import netCDF4
     bad = {k: int((~np.isfinite(v)).sum()) for k, v in data.items() if not np.isfinite(v).all()}
     if bad:
-        raise ValueError(f'non-finite forcing in {Path(f).name}: {bad}')
+        raise ValidationError(f'non-finite forcing in {Path(f).name}: {bad}')
     f = Path(f)
     with netCDF4.Dataset(f.with_suffix('.tmp'), 'w') as ds:
         ds.createDimension('time', None)

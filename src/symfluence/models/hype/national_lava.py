@@ -17,6 +17,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from symfluence.core.exceptions import ValidationError
+
 # par.txt rows indexed by soil type
 SOIL_ROWS = ('bcosby', 'bfroznsoil', 'logsatmp', 'mperc1', 'mperc2', 'rrcs1', 'rrcs2', 'sfrost', 'wcep', 'wcfc',
              'wcwp')
@@ -36,7 +38,7 @@ def add_lava_soil(src: Path, dst: Path, lava_frac: pd.Series, soil: int = 4, min
     head, gc = _geoclass(src / 'GeoClass.txt')
     slc, lu, st, special = (gc[i].astype(int) for i in (0, 1, 2, 7))
     if (st == soil).any():
-        raise ValueError(f'soil type {soil} already in {src / "GeoClass.txt"}')
+        raise ValidationError(f'soil type {soil} already in {src / "GeoClass.txt"}')
     ordinary = gc[special == 0]
     new_rows, twin = [], {}
     nxt = int(slc.max()) + 1
@@ -76,7 +78,7 @@ def add_lava_soil(src: Path, dst: Path, lava_frac: pd.Series, soil: int = 4, min
         [f'dhslc_{i}' for i in range(1, n + 1) if f'dhslc_{i}' in gd]
     s = gd[[c for c in order if c.startswith('slc_')]].sum(axis=1)
     if not np.allclose(s, pd.read_csv(src / 'GeoData.txt', sep='\t')[[c for c in cols if c.startswith('slc_')]].sum(axis=1), atol=1e-9):
-        raise AssertionError('class fractions not conserved')
+        raise ValidationError('class fractions not conserved')
     gd[order].to_csv(dst / 'GeoData.txt', sep='\t', index=False)
 
     rows = []

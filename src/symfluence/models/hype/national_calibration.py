@@ -437,7 +437,7 @@ def evaluate(setup: CalibSetup, x: np.ndarray, tag: str, keep: bool = False) -> 
     out = run / 'out'
     try:
         log = run_eras(Path(setup.hype_exe), run, out, setup.spinup_start, setup.end, IceFlux.from_settings(run))
-    except Exception as exc:      # a parameter set that crashes HYPE scores worst
+    except Exception as exc:  # noqa: BLE001 — a parameter set that crashes HYPE scores worst
         logger.warning('%s failed: %s', tag, exc)
         return Evaluation(list(map(float, x)), -10.0, np.nan, {}, np.nan, time.time() - t0, str(run))
     ev = score_run(setup, run, x, time.time() - t0)
