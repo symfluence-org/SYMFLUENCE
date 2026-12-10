@@ -87,7 +87,7 @@ def coastal_slopes(zc_in: np.ndarray, mask: np.ndarray, dx: float, min_slope: fl
     zc = np.where(mask, np.nan_to_num(zc_in, nan=0.0), np.nan)
     down = np.zeros((ny, nx, 2), int)
     seen = np.zeros_like(mask)
-    queue = []
+    queue: list[tuple[float, int, int]] = []
     for r, c in zip(*np.nonzero(mask)):
         for dr, dc in nb:
             q = (r + dr, c + dc)

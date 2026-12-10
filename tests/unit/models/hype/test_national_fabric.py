@@ -1,13 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2024-2026 SYMFLUENCE Team <dev@symfluence.org>
 """National fabric -> HYPE inputs: routing order with branches and SLC construction."""
+from __future__ import annotations
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from symfluence.core.exceptions import ValidationError
 from symfluence.models.hype.national_fabric import (
-    SPECIAL_GLACIER, SPECIAL_ILAKE, SPECIAL_OLAKE, branch_eras, build_slc, topological_order)
+    SPECIAL_GLACIER,
+    SPECIAL_ILAKE,
+    SPECIAL_OLAKE,
+    branch_eras,
+    build_slc,
+    topological_order,
+)
 
 
 def test_order_puts_sources_before_targets_including_branches():

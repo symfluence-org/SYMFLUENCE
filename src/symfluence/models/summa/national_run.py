@@ -16,9 +16,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import logging
 import os
+import re
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -203,12 +203,12 @@ def host_status(sample_s: float = 3.0) -> dict:
     for d in Path('/proc').iterdir():
         if d.name.isdigit() and d.name != str(os.getpid()):
             try:
-                cmd = (d / 'cmdline').read_bytes().split(b'\0')
+                raw_cmd = (d / 'cmdline').read_bytes().split(b'\0')
             except OSError:
                 continue
-            cmd = [c.decode(errors='replace') for c in cmd if c]
-            if any(c.endswith('national_run.py') for c in cmd) and 'chunk' in cmd:
-                jobs.append(cmd[cmd.index('chunk'):])
+            cmd_parts = [c.decode(errors='replace') for c in raw_cmd if c]
+            if any(c.endswith('national_run.py') for c in cmd_parts) and 'chunk' in cmd_parts:
+                jobs.append(cmd_parts[cmd_parts.index('chunk'):])
     return dict(ncpu=os.cpu_count(), busy_other=busy, jobs=jobs)
 
 
@@ -350,7 +350,7 @@ def merge_restarts(out: Path, settings: Path, prefix: str, stamp: str | None = N
     # glacier restarts size ygrid/xgrid (and possibly layer dims) to each block's largest GRU, filling the rest
     # with the netCDF default fill: pad every non-concatenation dimension to the largest block's (or the cold
     # state's grid) size with that same fill
-    target = {}
+    target: dict[str, int] = {}
     for p in parts:
         for d, n in p.sizes.items():
             if d not in ('hru', 'gru'):

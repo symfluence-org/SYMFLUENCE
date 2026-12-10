@@ -139,7 +139,8 @@ def build_hrus(fabric_dir: Path) -> NationalSUMMA:
     # cells without DEM (band -1) join the unit's largest band
     big = cls[cls.band >= 0].groupby(['id', 'band']).area_km2.sum().reset_index()
     big = big.loc[big.groupby('id').area_km2.idxmax()].set_index('id').band
-    cls['band'] = np.where(cls.band < 0, cls.id.map(big).fillna(0), cls.band).astype(int)
+    big_map = big.to_dict()
+    cls['band'] = np.where(cls.band < 0, cls.id.map(big_map).fillna(0), cls.band).astype(int)
     cls['coarse'] = np.where(cls.id.isin(ice_units), cls.band, cls.band // (BAND_LAND_M // CLASS_BAND_M))
     per = cls.groupby(['id', 'coarse']).area_km2.sum().reset_index().sort_values(['id', 'coarse'])
     lab = np.empty(len(per), int)
@@ -258,7 +259,6 @@ def glacier_grids(fabric_dir: Path, h: pd.DataFrame, bands: pd.DataFrame, dem_pa
     ice_grus = np.sort(h.loc[h.run == 'ice', 'gruId'].unique())
     with rasterio.open(fabric_dir / 'units.tif') as src:
         units = src.read(1)
-        transform = src.transform
     objs = ndimage.find_objects(units)        # index k-1 -> slices of unit k
     lut = bands.set_index(['unit', 'band']).hruId
     out = {}
@@ -276,9 +276,9 @@ def glacier_grids(fabric_dir: Path, h: pd.DataFrame, bands: pd.DataFrame, dem_pa
             win = Window(sl[1].start, sl[0].start, r.shape[1], r.shape[0])    # inside the raster (no boundless
                                                                                # reads: they crash with two GDALs)
 
-            def read(s):
-                a = np.full((ny * f, nx * f), np.nan)
-                v = s.read(1, window=win).astype('f8')
+            def read(s, _ny=ny, _nx=nx, _f=f, _win=win):
+                a = np.full((_ny * _f, _nx * _f), np.nan)
+                v = s.read(1, window=_win).astype('f8')
                 if s.nodata is not None:
                     v[v == s.nodata] = np.nan
                 v[v < -1000] = np.nan
@@ -286,7 +286,9 @@ def glacier_grids(fabric_dir: Path, h: pd.DataFrame, bands: pd.DataFrame, dem_pa
                 return a
             dem, gl, th = read(dem_src), read(gl_src), read(th_src)
             inside = u == gid
-            blk = lambda a: a.reshape(ny, f, nx, f)
+
+            def blk(a, _ny=ny, _nx=nx, _f=f):
+                return a.reshape(_ny, _f, _nx, _f)
             n_in = blk(inside).sum((1, 3))
             keep = n_in * 2 >= f * f                                   # block mostly inside the unit
             demv = np.where(inside & np.isfinite(dem), dem, 0.0)
@@ -541,7 +543,7 @@ def write_forcing(fabric_dir: Path, domain_dir: Path, h3_dir: Path, wy: int | No
     """forcing/SUMMA/<run>_WY<wy>.nc: the 3-h periods ending in (Oct 1 00Z of wy-1, Oct 1 00Z of wy], per HRU
     (or ending in (period[0], period[1]], written as <run>_<tag>.nc)."""
     sys.path.insert(0, str(Path(h3_dir).resolve().parents[3] / 'src'))
-    from landslikan.carra import read_3h          # noqa: E402  (landslikan repo, same machine)
+    from landslikan.carra import read_3h  # noqa: E402  (landslikan repo, same machine)
     domain_dir = Path(domain_dir)
     hrus = hrus if hrus is not None else pd.read_csv(domain_dir / 'settings' / 'SUMMA' / 'hrus.csv')
     t0, t1 = period or (f'{wy - 1}-10-01T00:00', f'{wy}-10-01T00:00')

@@ -10,7 +10,7 @@ and physical-range validation for model forcing preprocessors.
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -31,6 +31,8 @@ _NOLEAP_CALENDARS = NOLEAP_CALENDARS
 
 class ForcingRepairMixin:
     """Mixin providing NetCDF forcing time repair, NaN filling, and range validation."""
+
+    data_step: Any
 
     def _insert_noleap_leap_days(self):
         """

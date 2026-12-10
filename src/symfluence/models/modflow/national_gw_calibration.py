@@ -201,12 +201,12 @@ def evaluate(setup: GwSetup, x, tag: str, keep: bool = False) -> GwEval:
         if keep:
             gw.to_csv(sim / 'gw_monthly.csv.gz', float_format='%.5g')
     except Exception as exc:  # noqa: BLE001 — calibration resilience
-        logger.warning('%s failed: %s', tag, exc)
+        logger.warning('%s failed: %s', tag, exc, exc_info=True)
         return GwEval(list(map(float, x)), -10.0, {}, time.time() - t0, tag)
     finally:
         if not keep:
             shutil.rmtree(sim, ignore_errors=True)
-    return GwEval(list(map(float, x)), s, {int(k): {kk: float(vv) for kk, vv in r.items()} for k, r in sc.iterrows()},
+    return GwEval(list(map(float, x)), s, {int(str(k)): {kk: float(vv) for kk, vv in r.items()} for k, r in sc.iterrows()},
                   time.time() - t0, tag)
 
 

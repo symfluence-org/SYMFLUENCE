@@ -15,7 +15,6 @@ import sys
 from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, Optional
 
-import numpy as np
 import pandas as pd
 
 from symfluence.core.calibration.workers.base_worker import run_worker_task

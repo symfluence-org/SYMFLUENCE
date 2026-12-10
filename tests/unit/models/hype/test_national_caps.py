@@ -1,4 +1,6 @@
 """Per-ice-cap mass balance term of the national calibration (ADR 0014)."""
+from __future__ import annotations
+
 import numpy as np
 import pytest
 

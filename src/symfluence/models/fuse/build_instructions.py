@@ -15,12 +15,12 @@ rainfall-runoff modeling framework.
 from __future__ import annotations
 
 from symfluence.core.build import (
-    load_build_recipe,
     get_common_build_environment,
     get_hdf5_detection,
     get_netcdf_detection,
     get_netcdf_lib_detection,
     get_safe_build_path,
+    load_build_recipe,
 )
 from symfluence.core.registries import R
 

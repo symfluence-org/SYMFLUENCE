@@ -211,7 +211,7 @@ def build_inputs(fabric_dir: Path) -> NationalHYPEInputs:
 
     # --- order: upstream before downstream, sources before branch targets
     toid = div.set_index('id').toid.astype(int)
-    edges = [(int(a), int(b)) for a, b in toid.items() if b != 0] + list(zip(branch.sourceid, branch.branchid))
+    edges = [(int(a), int(b)) for a, b in zip(toid.index.astype(int), toid.to_numpy(int)) if b != 0] + list(zip(branch.sourceid, branch.branchid))
     order = topological_order(ids, edges)
 
     # --- classes

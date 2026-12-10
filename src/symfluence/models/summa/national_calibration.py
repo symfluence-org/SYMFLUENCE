@@ -159,7 +159,8 @@ def build(a) -> int:
     g.to_csv(sub / 'gauges.csv', index=False)
     # observations: LamaH-Ice daily discharge at each gauge
     link = pd.read_csv(Path(a.national_domain) / 'calibration' / 'national_v1' / 'gauges.csv').set_index('lamah_id')
-    obs = pd.DataFrame({int(r.gauge): read_lamah(Path(a.lamah_root), link.loc[r.lamah_id, 'ts_daily'])
+    ts_daily = link['ts_daily'].to_dict()
+    obs = pd.DataFrame({int(r.gauge): read_lamah(Path(a.lamah_root), ts_daily[r.lamah_id])
                         for r in g.itertuples()})
     obs[f'{a.wy0 - 1}-10-01':f'{a.wy1}-09-30'].to_csv(sub / 'obs.csv')
     for wy in range(a.wy0, a.wy1 + 1):
@@ -337,9 +338,10 @@ def evaluate(s: Setup, x: np.ndarray, tag: str, keep: bool = False) -> dict:
         obs = pd.read_csv(s.sub / 'obs.csv', index_col=0, parse_dates=True)
         g = pd.read_csv(s.sub / 'gauges.csv')
         sc = mixed_scores(q, obs, g, slice(f'{s.wy0 - 1 + s.spinup}-10-01', f'{s.wy1}-09-30'))
-        res['score'], res['regimes'] = objective(sc)
+        score_val, regimes = objective(sc)
+        res['score'], res['regimes'] = score_val, regimes
         res['scores'] = sc
-        if not np.isfinite(res['score']):
+        if not np.isfinite(score_val):
             res['score'] = FAIL_SCORE
     except Exception as e:  # noqa: BLE001  (a parameter set SUMMA cannot run scores FAIL_SCORE)
         logger.warning('%s failed: %s', tag, e)
@@ -425,7 +427,7 @@ def calibrate(s: Setup, n_iter: int, seed: int = 1) -> dict:
             (cal / 'best.json').write_text(json.dumps(best, indent=1, default=float))
         logger.info('it %d: %.3f %s (best %.3f, %d s)', it, res['score'],
                     {k: round(v, 2) for k, v in res['regimes'].items()}, best['score'], res['seconds'])
-    return best
+    return best if best is not None else {}
 
 
 def main() -> int:

@@ -28,7 +28,7 @@ import json
 import logging
 import random
 import tempfile
-from abc import ABC, abstractmethod
+from abc import ABC
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 

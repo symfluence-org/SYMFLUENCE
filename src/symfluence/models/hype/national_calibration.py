@@ -30,6 +30,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
@@ -59,7 +60,7 @@ def cap_balance(out: Path, caps: pd.DataFrame, geodata_subids: np.ndarray, y0: i
         v = pd.Series(read_glacvol(f), index=geodata_subids)
         vol[int(f.name[10:14])] = v.groupby(c.cap.to_numpy()).sum()
     area = c.groupby('cap').glac_km2.sum()
-    res = {}
+    res: dict[Any, dict[int, float]] = {}
     for y in range(y0, y1 + 1):
         if y in vol and y - 1 in vol:
             d = (vol[y] - vol[y - 1]) / 1e9 * GLACDENS * 1000.0 / area.reindex(vol[y].index)   # Gt -> m w.e.
@@ -83,7 +84,7 @@ def cap_penalty(sim: dict, obs: dict, sigma: dict = CAP_SIGMA) -> tuple[float, d
 
 
 # ---------------------------------------------------------------- gauges
-def upstream_sets(ids: np.ndarray, toid: np.ndarray) -> callable:
+def upstream_sets(ids: np.ndarray, toid: np.ndarray) -> Callable[[int], set[int]]:
     up: dict[int, list] = {}
     for a, t in zip(ids.astype(int), toid.astype(int)):
         up.setdefault(t, []).append(a)
@@ -436,7 +437,7 @@ def evaluate(setup: CalibSetup, x: np.ndarray, tag: str, keep: bool = False) -> 
                    'submodel': 'n', 'modeloption glacierini': 1})
     out = run / 'out'
     try:
-        log = run_eras(Path(setup.hype_exe), run, out, setup.spinup_start, setup.end, IceFlux.from_settings(run))
+        run_eras(Path(setup.hype_exe), run, out, setup.spinup_start, setup.end, IceFlux.from_settings(run))
     except Exception as exc:  # noqa: BLE001 — a parameter set that crashes HYPE scores worst
         logger.warning('%s failed: %s', tag, exc)
         return Evaluation(list(map(float, x)), -10.0, np.nan, {}, np.nan, time.time() - t0, str(run))
@@ -459,8 +460,9 @@ def score_run(setup: CalibSetup, run: Path, x, seconds: float = np.nan) -> Evalu
     qobs.columns = [int(c) for c in qobs.columns]
     qobs = qobs.where(qobs > -9998)
     win = slice(pd.Timestamp(setup.cal_start), pd.Timestamp(setup.end))
-    kges, klog = {}, {}
-    for u in qobs.columns:
+    kges: dict[int, float] = {}
+    klog: dict[int, float] = {}
+    for u in [int(c) for c in qobs.columns]:
         if u in cout.columns:
             s_, o_ = cout.loc[win, u].to_numpy(float), qobs.loc[win, u].to_numpy(float)
             kges[u], klog[u] = kge(s_, o_), kge_log(s_, o_)

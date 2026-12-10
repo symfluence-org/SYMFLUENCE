@@ -15,9 +15,9 @@ which supports NetCDF input/output for distributed simulations.
 from __future__ import annotations
 
 from symfluence.core.build import (
-    load_build_recipe,
     get_common_build_environment,
     get_netcdf_detection,
+    load_build_recipe,
 )
 from symfluence.core.registries import R
 

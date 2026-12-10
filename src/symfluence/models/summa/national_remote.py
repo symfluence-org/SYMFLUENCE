@@ -204,26 +204,28 @@ def main() -> int:
                     if i not in staged and any(nxt(r) <= i for r in runs)]
             if want:
                 i = want[0]
-                stage_job = (i, pool.submit(stage_forcing, a, host, *cl[i],
+                sc0, sc1 = cl[i]
+                stage_job = (i, pool.submit(stage_forcing, a, host, sc0, sc1,
                                             tuple(r for r in runs if tags[i] not in done[r])))
         # -- launch: each idle run starts its next chunk if staged and not too far ahead
         go = [r for r in runs if r not in inflight and nxt(r) < n and nxt(r) in staged and nxt(r) - min(live) <= a.lead]
         hs = host_status(a, host) if go else None
-        for r in go:
-            i = nxt(r)
-            free = hs['ncpu'] - a.reserve - hs['busy_other'] - sum(v['procs'] for v in inflight.values())
-            share = free * pmax[r] / sum(pmax[q] for q in go if q not in inflight)    # runs starting together
-            procs = max(a.min_procs, min(pmax[r], int(share)))
-            tag = tags[i]
-            c0, c1 = cl[i]
-            host.sh(f'rm -f {rsim}/done_{r}_{tag}.json {rsim}/failed_{r}_{tag}.txt')
-            host.sh(f'cd {a.remote_code} && setsid -f nohup python3 national_run.py chunk - {a.remote_domain} '
-                    f'{a.name} {c0} {c1} --runs {r} --exe {a.exe} --init-{r} {state["init"][r]} '
-                    f'--procs-{r} {procs} --nice {a.nice} > {rsim}/chunk_{r}_{tag}.log 2>&1 < /dev/null; sleep 5')
-            # setsid -f: detached before the WSL session ends (plain & was killed)
-            inflight[r] = dict(i=i, procs=procs, t=time.time())
-            logger.info('%s %s started on %s with %d processes (%d busy others)', r, tag, a.host, procs,
-                        hs['busy_other'])
+        if hs is not None:
+            for r in go:
+                i = nxt(r)
+                free = hs['ncpu'] - a.reserve - hs['busy_other'] - sum(v['procs'] for v in inflight.values())
+                share = free * pmax[r] / sum(pmax[q] for q in go if q not in inflight)    # runs starting together
+                procs = max(a.min_procs, min(pmax[r], int(share)))
+                tag = tags[i]
+                c0, c1 = cl[i]
+                host.sh(f'rm -f {rsim}/done_{r}_{tag}.json {rsim}/failed_{r}_{tag}.txt')
+                host.sh(f'cd {a.remote_code} && setsid -f nohup python3 national_run.py chunk - {a.remote_domain} '
+                        f'{a.name} {c0} {c1} --runs {r} --exe {a.exe} --init-{r} {state["init"][r]} '
+                        f'--procs-{r} {procs} --nice {a.nice} > {rsim}/chunk_{r}_{tag}.log 2>&1 < /dev/null; sleep 5')
+                # setsid -f: detached before the WSL session ends (plain & was killed)
+                inflight[r] = dict(i=i, procs=procs, t=time.time())
+                logger.info('%s %s started on %s with %d processes (%d busy others)', r, tag, a.host, procs,
+                            hs['busy_other'])
         # -- poll
         time.sleep(a.poll)
         marks = set(host.sh(f'ls {rsim}').split())

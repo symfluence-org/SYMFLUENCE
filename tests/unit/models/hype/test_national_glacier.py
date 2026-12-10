@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2024-2026 SYMFLUENCE Team <dev@symfluence.org>
 """Ice flow between HYPE subbasins: ice basins, delta-h redistribution and state-file editing."""
+from __future__ import annotations
+
 import numpy as np
 import pandas as pd
 

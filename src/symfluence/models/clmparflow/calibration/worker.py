@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any, Dict
 
 from symfluence.core.calibration.workers.base_worker import BaseWorker, run_worker_task
-from symfluence.core.mixins.config import resolve_config_value
 from symfluence.core.registries import R
 
 logger = logging.getLogger(__name__)

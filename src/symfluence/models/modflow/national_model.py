@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict
 
 import numpy as np
 import pandas as pd
@@ -302,7 +302,7 @@ def read_heads(path: Path):
             yield float(h['totim']), a
 
 
-def discharge_per_unit(sim_dir: Path, start_date, by_package: bool = False) -> pd.DataFrame:
+def discharge_per_unit(sim_dir: Path, start_date, by_package: bool = False) -> pd.DataFrame | dict[str | None, pd.DataFrame]:
     """Daily groundwater discharge per unit (m3/s) through the river and seepage drains, transient steps only.
 
     Exact for MF6 drains without scaling options: q = C * max(h - z, 0) per entry, from the saved heads and the
@@ -322,7 +322,8 @@ def discharge_per_unit(sim_dir: Path, start_date, by_package: bool = False) -> p
         mats[k] = sparse.csr_matrix((dr.cond.to_numpy()[m], (col_of[dr.unit[m]].to_numpy(), np.flatnonzero(m))),
                                     shape=(len(units), len(dr)))
     elev = dr.elev.to_numpy()
-    rows, times = {k: [] for k in keys}, []
+    rows: dict[str | None, list[np.ndarray]] = {k: [] for k in keys}
+    times: list[float] = []
     for totim, h in read_heads(d / 'gwf.hds'):
         if totim <= 1.0 + 1e-9:
             continue

@@ -1,4 +1,6 @@
 """Lava soil type, soil-column parameters and the MODFLOW surrogate of the national calibration (ADR 0014)."""
+from __future__ import annotations
+
 import numpy as np
 import pandas as pd
 import pytest

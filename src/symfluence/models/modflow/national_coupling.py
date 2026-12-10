@@ -26,7 +26,6 @@ import numpy as np
 import pandas as pd
 
 from symfluence.core.exceptions import ValidationError
-
 from symfluence.models.hype.national_fabric import branch_eras
 from symfluence.models.hype.national_glacier import IceFlux, read_glacvol, write_glacvol
 

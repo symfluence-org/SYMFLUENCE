@@ -4,9 +4,8 @@
 """Geospatial attribute acquisition coordinator mixin."""
 from __future__ import annotations
 
-import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Callable, List, Tuple
 
 from ._facade import _svc
 

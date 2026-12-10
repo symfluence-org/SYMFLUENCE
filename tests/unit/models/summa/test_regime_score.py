@@ -1,4 +1,6 @@
 """REGIME_SCORE: monthly-volume composite component for SUMMA calibration."""
+from __future__ import annotations
+
 import numpy as np
 import pandas as pd
 import pytest

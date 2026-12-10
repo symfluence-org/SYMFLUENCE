@@ -12,5 +12,6 @@ def _svc() -> ModuleType:
     """Return the ``acquisition_service`` module for patch-compatible symbol lookup."""
     mod = sys.modules.get("symfluence.data.acquisition.acquisition_service")
     if mod is None:
-        import symfluence.data.acquisition.acquisition_service as mod  # type: ignore[no-redef]
+        import symfluence.data.acquisition.acquisition_service as svc_mod
+        return svc_mod
     return mod

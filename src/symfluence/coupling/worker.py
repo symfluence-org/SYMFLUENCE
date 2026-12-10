@@ -265,6 +265,7 @@ class DCouplerWorker(BaseWorker):
         Returns None when the simulation start is not configured.
         """
         import pandas as pd
+
         from symfluence.core.mixins.config import resolve_config_value
         start = resolve_config_value(config, lambda: config.domain.time_start, None, "EXPERIMENT_TIME_START")
         if not start and self.config is not None:

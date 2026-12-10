@@ -72,10 +72,11 @@ def write_glacvol(state: Path, vol: np.ndarray, ns: int = 0) -> None:
 def ice_basins(geodata: pd.DataFrame, is_glacier: pd.Series) -> pd.Series:
     """subid -> root subid: follow maindown while the next subbasin also has glacier."""
     down = geodata.set_index('subid').maindown.astype(int)
-    glac = set(is_glacier[is_glacier].index.astype(int))
-    root = {}
+    glac: set[int] = {int(i) for i in is_glacier[is_glacier].index}
+    root: dict[int, int] = {}
     for s in glac:
-        path, cur = [], s
+        path: list[int] = []
+        cur = s
         while True:
             if cur in root:
                 r = root[cur]

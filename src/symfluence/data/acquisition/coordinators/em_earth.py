@@ -6,9 +6,8 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
-import pandas as pd
 import xarray as xr
 
 from ._facade import _svc
@@ -159,7 +158,6 @@ class EMEarthAcquisitionMixin:
 
     def _process_em_earth_data(self, prcp_file: str, tmean_file: str, output_file: str, bbox: str):
         """Process EM-Earth precipitation and temperature data for a specific bounding box."""
-        import xarray as xr
 
         bbox_parts = bbox.split('/')
         if len(bbox_parts) != 4:

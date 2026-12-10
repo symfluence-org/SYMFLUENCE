@@ -4,10 +4,7 @@
 """Observation data acquisition coordinator mixin."""
 from __future__ import annotations
 
-import sys
-from datetime import datetime
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Tuple
 
 import pandas as pd
 
@@ -255,7 +252,6 @@ class ObservationAcquisitionMixin:
         snow evaluator force-converts inches->mm by magnitude; the rest already match
         the evaluator's expected unit.
         """
-        import pandas as pd
 
         from symfluence.data.observation import paths as _obs_paths
 
