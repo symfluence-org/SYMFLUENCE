@@ -22,6 +22,7 @@ from .build_snippets import (
     get_safe_build_path,
     get_udunits2_detection_and_build,
 )
+from .recipe_loader import load_build_recipe
 
 __all__ = [
     'BuildSnippetCatalog',
@@ -35,4 +36,5 @@ __all__ = [
     'get_netcdf_lib_detection',
     'get_safe_build_path',
     'get_udunits2_detection_and_build',
+    'load_build_recipe',
 ]
