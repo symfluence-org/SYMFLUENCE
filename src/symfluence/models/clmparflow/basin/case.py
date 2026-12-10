@@ -96,6 +96,15 @@ class BasinParameters:
     k_zone_factor: float = 1.0
     k_zone_soil: bool = False
     lake_manning: Optional[float] = None
+    # solver / start (defaults leave the run unchanged)
+    residual_tol: float = 1e-6
+    initial_pressure: Optional[str] = None  # PFB pressure field (same grid, nz and P x Q) for the first segment
+    # cell-wise maps (.npy, [ny, nx] with j = 0 at the south edge, like the grid arrays)
+    aquifer_k_map: Optional[str] = None  # multiplier of the aquifer K
+    soil_k_map: Optional[str] = None  # multiplier of the soil K (not glacier-bed cells)
+    k_tensor_map: Optional[str] = None  # bool: apply k_tensor only in these cells
+    aquifer_vg_alpha: Optional[float] = None  # van Genuchten alpha / n below the CLM layers (default: vg_alpha / vg_n)
+    aquifer_vg_n: Optional[float] = None
 
     @property
     def nz(self) -> int:
@@ -110,8 +119,20 @@ class BasinParameters:
         return out
 
 
-OPTIONAL_DEFAULTS: Dict[str, object] = {'k_tensor': None, 'k_zone_factor': 1.0, 'k_zone_soil': False,
-                                        'lake_manning': None, 'temp_offset': 0.0}
+OPTIONAL_DEFAULTS: Dict[str, object] = {
+    'k_tensor': None,
+    'k_zone_factor': 1.0,
+    'k_zone_soil': False,
+    'lake_manning': None,
+    'temp_offset': 0.0,
+    'residual_tol': 1e-6,
+    'initial_pressure': None,
+    'aquifer_k_map': None,
+    'soil_k_map': None,
+    'k_tensor_map': None,
+    'aquifer_vg_alpha': None,
+    'aquifer_vg_n': None,
+}
 
 
 def parflow_keys(grid: BasinGrid, params: BasinParameters, name: str, hours: int, P: int = 1, Q: int = 1,
@@ -157,9 +178,11 @@ def parflow_keys(grid: BasinGrid, params: BasinParameters, name: str, hours: int
         'Phase.RelPerm.Type': 'VanGenuchten', 'Phase.RelPerm.GeomNames': 'domain soil',
         'Phase.Saturation.Type': 'VanGenuchten', 'Phase.Saturation.GeomNames': 'domain soil',
     })
-    for g in ('domain', 'soil'):
-        k.update({f'Geom.{g}.RelPerm.Alpha': params.vg_alpha, f'Geom.{g}.RelPerm.N': params.vg_n,
-                  f'Geom.{g}.Saturation.Alpha': params.vg_alpha, f'Geom.{g}.Saturation.N': params.vg_n,
+    for g in ('domain', 'soil'):  # 'soil' (the CLM layers) overrides 'domain' there; domain = aquifer below
+        a = params.aquifer_vg_alpha if g == 'domain' and params.aquifer_vg_alpha else params.vg_alpha
+        n = params.aquifer_vg_n if g == 'domain' and params.aquifer_vg_n else params.vg_n
+        k.update({f'Geom.{g}.RelPerm.Alpha': a, f'Geom.{g}.RelPerm.N': n,
+                  f'Geom.{g}.Saturation.Alpha': a, f'Geom.{g}.Saturation.N': n,
                   f'Geom.{g}.Saturation.SRes': params.s_res, f'Geom.{g}.Saturation.SSat': 1.})
     k.update({
         'Wells.Names': '', 'Cycle.Names': 'constant', 'Cycle.constant.Names': 'alltime',
@@ -179,7 +202,7 @@ def parflow_keys(grid: BasinGrid, params: BasinParameters, name: str, hours: int
         'PhaseSources.water.Type': 'Constant', 'PhaseSources.water.GeomNames': 'domain',
         'PhaseSources.water.Geom.domain.Value': 0., 'KnownSolution': 'NoKnownSolution', 'Solver': 'Richards',
         'Solver.TerrainFollowingGrid': True, 'Solver.MaxIter': 10000000, 'Solver.Nonlinear.MaxIter': 100,
-        'Solver.Nonlinear.ResidualTol': 1e-6, 'Solver.Nonlinear.EtaChoice': 'EtaConstant',
+        'Solver.Nonlinear.ResidualTol': params.residual_tol, 'Solver.Nonlinear.EtaChoice': 'EtaConstant',
         'Solver.Nonlinear.EtaValue': .001, 'Solver.Nonlinear.UseJacobian': True,
         'Solver.Nonlinear.DerivativeEpsilon': 1e-16, 'Solver.Nonlinear.StepTol': 1e-20,
         'Solver.Nonlinear.Globalization': 'LineSearch', 'Solver.Linear.KrylovDimension': 70,
@@ -249,6 +272,13 @@ def _zone(grid: BasinGrid, params: BasinParameters) -> Optional[np.ndarray]:
     return grid.kzone
 
 
+def _map(path: str, grid: BasinGrid) -> np.ndarray:
+    a = np.load(path)
+    if a.shape != grid.shape:
+        raise ConfigurationError(f'{path}: map shape {a.shape} is not the grid shape {grid.shape}')
+    return a
+
+
 def permeability(grid: BasinGrid, params: BasinParameters) -> np.ndarray:
     """3-D permeability [z, y, x] (z = 0 at the base): aquifer, soil in the 10 CLM layers, glacier bed; the
     K zone scales the aquifer (and optionally the soil of non-glacier cells) by ``k_zone_factor``."""
@@ -258,6 +288,13 @@ def permeability(grid: BasinGrid, params: BasinParameters) -> np.ndarray:
     K[nz - 10:] = params.soil_k
     if params.glacier_bed_k is not None:
         K[nz - 10:, grid.ice] = params.glacier_bed_k
+    if params.aquifer_k_map:
+        K[:nz - 10] *= _map(params.aquifer_k_map, grid)[None]
+    if params.soil_k_map:
+        m = _map(params.soil_k_map, grid)
+        if params.glacier_bed_k is not None:
+            m = np.where(grid.ice, 1.0, m)
+        K[nz - 10:] *= m[None]
     zone = _zone(grid, params)
     if zone is not None:
         K[:nz - 10, zone] *= params.k_zone_factor
@@ -273,10 +310,11 @@ def tensor_multipliers(grid: BasinGrid, params: BasinParameters) -> Tuple[np.nda
         raise ConfigurationError('the permeability tensor needs three multipliers (kx, ky, kz)')
     ny, nx = grid.shape
     nz = params.nz
+    where = _map(params.k_tensor_map, grid).astype(bool) if params.k_tensor_map else np.ones((ny, nx), bool)
     out = []
     for value in params.k_tensor:
         a = np.ones((nz, ny, nx))
-        a[:nz - 10] = float(value)
+        a[:nz - 10, where] = float(value)
         out.append(a)
     return out[0], out[1], out[2]
 
@@ -430,6 +468,10 @@ def write_segment(run: Path, name: str, grid: BasinGrid, params: BasinParameters
         ic = 'ic_press.pfb'
         for r in range(P * Q):
             shutil.copy(prev / f'clm.rst.00000.{r}', run / f'clm.rst.00000.{r}')
+    elif params.initial_pressure:  # warm subsurface start (e.g. a groundwater-only steady state), CLM cold start
+        shutil.copy(params.initial_pressure, run / 'ic_press.pfb')
+        shutil.copy(str(params.initial_pressure) + '.dist', run / 'ic_press.pfb.dist')
+        ic = 'ic_press.pfb'
     write_clm_files(run, grid, params, start, end, restart=prev is not None, ranks=P * Q)
     pfio.write_pfidb(run / f'{name}.pfidb', parflow_keys(grid, params, name, hours, P, Q, ic_file=ic))
     meta = dict(seg=name, start=start, end=end, hours=hours, prev=prev.name if prev else None, P=P, Q=Q,
