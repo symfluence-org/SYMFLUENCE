@@ -86,19 +86,22 @@ class CouplingGraphBuilder:
         )
 
         # Read config values: typed config first, dict fallback
-        if isinstance(config, dict):
-            conservation_mode = config.get("CONSERVATION_MODE")
-            model_name = config.get("HYDROLOGICAL_MODEL", "")
-            routing_name = config.get("ROUTING_MODEL", "")
-            gw_name = config.get("GROUNDWATER_MODEL", "")
-            snow_module = config.get("SNOW_MODULE", "")
-        else:
-            _model = getattr(config, 'model', None)
-            conservation_mode = getattr(_model, 'conservation_mode', None)
-            model_name = getattr(_model, 'hydrological_model', None) or ""
-            routing_name = getattr(_model, 'routing_model', None) or ""
-            gw_name = getattr(_model, 'groundwater_model', None) or ""
-            snow_module = getattr(_model, 'snow_module', None) or ""
+        from symfluence.core.mixins.config import resolve_config_value
+        conservation_mode = resolve_config_value(
+            config, lambda: config.model.conservation_mode, None, "CONSERVATION_MODE"
+        )
+        model_name = resolve_config_value(
+            config, lambda: config.model.hydrological_model, "", "HYDROLOGICAL_MODEL"
+        ) or ""
+        routing_name = resolve_config_value(
+            config, lambda: config.model.routing_model, "", "ROUTING_MODEL"
+        ) or ""
+        gw_name = resolve_config_value(
+            config, lambda: config.model.groundwater_model, "", "GROUNDWATER_MODEL"
+        ) or ""
+        snow_module = resolve_config_value(
+            config, lambda: config.model.snow_module, "", "SNOW_MODULE"
+        ) or ""
 
         graph = CouplingGraph(conservation_mode=conservation_mode)
         model_name = (model_name if isinstance(model_name, str) else str(model_name or "")).upper()
@@ -210,12 +213,10 @@ class CouplingGraphBuilder:
 
         Looks for HRU-to-reach mapping in the topology file.
         """
-        if isinstance(config, dict):
-            topology_file = config.get("TOPOLOGY_FILE")
-        else:
-            topology_file = getattr(
-                getattr(config, 'model', None), 'topology_file', None
-            )
+        from symfluence.core.mixins.config import resolve_config_value
+        topology_file = resolve_config_value(
+            config, lambda: config.model.topology_file, None, "TOPOLOGY_FILE"
+        )
         if topology_file is None:
             return None
 

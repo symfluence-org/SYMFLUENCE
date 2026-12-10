@@ -404,7 +404,7 @@ class SUMMAWorker(BaseWorker):
                 # redirects SUMMA output but mizuRoute still writes to simulations/)
                 if not list(mizuroute_dir.glob('*.nc')):
                     experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, '', 'EXPERIMENT_ID')
-                    data_dir = config.get('SYMFLUENCE_DATA_DIR', '')
+                    data_dir = resolve_config_value(config, lambda: config.system.data_dir, '', 'SYMFLUENCE_DATA_DIR')
                     domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
                     if experiment_id and data_dir and domain_name:
                         fallback = Path(data_dir) / f"domain_{domain_name}" / 'simulations' / experiment_id / 'mizuRoute'
@@ -417,7 +417,9 @@ class SUMMAWorker(BaseWorker):
 
             # Ensure return is a dict
             if isinstance(metrics, (int, float)):
-                metric_name = config.get('CALIBRATION_METRIC', 'KGE').lower()
+                metric_name = str(resolve_config_value(
+                    config, lambda: config.optimization.metric, 'KGE', 'OPTIMIZATION_METRIC'
+                ) or 'KGE').lower()
                 return {metric_name: float(metrics)}
 
             return metrics or {'kge': self.penalty_score}
@@ -562,14 +564,14 @@ class SUMMAWorker(BaseWorker):
         """Auto-generate gauge-segment mapping if it doesn't exist."""
         lamah_path = resolve_config_value(config, lambda: config.evaluation.lamah_ice.path, None, 'LAMAH_ICE_PATH')
         if not lamah_path:
-            data_dir = config.get('SYMFLUENCE_DATA_DIR')
+            data_dir = resolve_config_value(config, lambda: config.system.data_dir, None, 'SYMFLUENCE_DATA_DIR')
             if data_dir:
                 lamah_path = Path(data_dir) / 'lamah_ice'
         if not lamah_path:
             return None
         lamah_path = Path(lamah_path)
         if lamah_path.name == 'default':
-            data_dir = config.get('SYMFLUENCE_DATA_DIR')
+            data_dir = resolve_config_value(config, lambda: config.system.data_dir, None, 'SYMFLUENCE_DATA_DIR')
             if data_dir:
                 lamah_path = Path(data_dir) / 'lamah_ice'
 

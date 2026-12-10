@@ -17,18 +17,8 @@ class PCRGLOBWBModelOptimizer(BaseModelOptimizer):
     """Optimizer for PCR-GLOBWB model calibration."""
 
     def __init__(self, config, logger, optimization_settings_dir=None, reporting_manager=None):
-        self.pcrglobwb_setup_dir = self.project_dir / 'settings' / 'PCRGLOBWB' if hasattr(self, 'project_dir') else None
         super().__init__(config, logger, optimization_settings_dir, reporting_manager)
-        if self.pcrglobwb_setup_dir is None:
-            data_dir = self._get_config_value(
-                lambda: self.config.system.data_dir,
-                default='.', dict_key='SYMFLUENCE_DATA_DIR',
-            )
-            domain = self._get_config_value(
-                lambda: self.config.domain.name,
-                default='', dict_key='DOMAIN_NAME',
-            )
-            self.pcrglobwb_setup_dir = Path(data_dir) / f'domain_{domain}' / 'settings' / 'PCRGLOBWB'
+        self.pcrglobwb_setup_dir = self.project_dir / 'settings' / 'PCRGLOBWB'
 
     def _get_model_name(self) -> str:
         return 'PCRGLOBWB'
@@ -38,7 +28,8 @@ class PCRGLOBWBModelOptimizer(BaseModelOptimizer):
 
     def _create_parameter_manager(self):
         from .parameter_manager import PCRGLOBWBParameterManager
-        return PCRGLOBWBParameterManager(self.config, self.logger, self.pcrglobwb_setup_dir)
+        setup_dir = getattr(self, 'pcrglobwb_setup_dir', None) or (self.project_dir / 'settings' / 'PCRGLOBWB')
+        return PCRGLOBWBParameterManager(self.config, self.logger, setup_dir)
 
     def _check_routing_needed(self) -> bool:
         return False

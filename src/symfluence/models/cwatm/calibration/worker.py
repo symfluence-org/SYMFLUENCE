@@ -98,7 +98,7 @@ class CWatMWorker(StreamflowWorker):
         return None
 
     def _get_original_settings_dir(self) -> Path:
-        data_dir = self.config.get('SYMFLUENCE_DATA_DIR', '.')
+        data_dir = resolve_config_value(self.config, lambda: self.config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR')
         domain = resolve_config_value(self.config, lambda: self.config.domain.name, '', 'DOMAIN_NAME')
         return Path(data_dir) / f'domain_{domain}' / 'settings' / 'CWATM'
 

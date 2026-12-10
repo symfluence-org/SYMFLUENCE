@@ -578,15 +578,24 @@ def _run_mizuroute_worker(task_data: Dict, mizuroute_dir: Path, logger, debug_in
         ))
 
         # Get mizuRoute executable (canonical keys first, then deprecated aliases)
-        mizu_path = config.get('MIZUROUTE_INSTALL_PATH',
-                               config.get('INSTALL_PATH_MIZUROUTE', 'default'))
+        mizu_path = resolve_config_value(
+            config,
+            lambda: config.model.mizuroute.install_path,
+            default=None,
+            dict_key='MIZUROUTE_INSTALL_PATH',
+        ) or resolve_config_value(config, lambda: None, 'default', 'INSTALL_PATH_MIZUROUTE')
         if mizu_path == 'default':
             mizu_path = Path(resolve_config_value(config, lambda: config.system.data_dir, None, 'SYMFLUENCE_DATA_DIR')) / 'installs' / 'mizuRoute' / 'route' / 'bin'
         else:
             mizu_path = Path(mizu_path)
 
-        mizu_exe = mizu_path / config.get('MIZUROUTE_EXE',
-                                          config.get('EXE_NAME_MIZUROUTE', 'mizuRoute.exe'))
+        mizu_exe_name = resolve_config_value(
+            config,
+            lambda: config.model.mizuroute.exe,
+            default=None,
+            dict_key='MIZUROUTE_EXE',
+        ) or resolve_config_value(config, lambda: None, 'mizuRoute.exe', 'EXE_NAME_MIZUROUTE')
+        mizu_exe = mizu_path / mizu_exe_name
         control_file = Path(task_data['mizuroute_settings_dir']) / 'mizuroute.control'
 
         # Verify files exist

@@ -241,7 +241,8 @@ def _calculate_metrics_with_target(summa_dir: Path, mizuroute_dir: Path, config:
 
         # Use provided project_dir, or reconstruct from config if not provided
         if project_dir is None:
-            project_dir = PathType(config.get('SYMFLUENCE_DATA_DIR', '.')) / f"domain_{resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')}"
+            data_dir = resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR')
+            project_dir = PathType(data_dir) / f"domain_{resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')}"
         else:
             project_dir = PathType(project_dir)
 

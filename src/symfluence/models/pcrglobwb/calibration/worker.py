@@ -216,7 +216,7 @@ class PCRGLOBWBWorker(StreamflowWorker):
         return pd.Series(np.maximum(q_out, 0.0), index=q.index, name=q.name)
 
     def _get_original_settings_dir(self) -> Path:
-        data_dir = self.config.get('SYMFLUENCE_DATA_DIR', '.')
+        data_dir = resolve_config_value(self.config, lambda: self.config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR')
         domain = resolve_config_value(self.config, lambda: self.config.domain.name, '', 'DOMAIN_NAME')
         return Path(data_dir) / f'domain_{domain}' / 'settings' / 'PCRGLOBWB'
 

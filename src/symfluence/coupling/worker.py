@@ -239,7 +239,8 @@ class DCouplerWorker(BaseWorker):
         parses as dates (value column: the second column, or the first data
         column), otherwise a dateless 1-D tensor of the second column.
         """
-        obs_file = config.get("OBSERVATIONS_FILE")
+        from symfluence.core.mixins.config import resolve_config_value
+        obs_file = resolve_config_value(config, lambda: None, None, "OBSERVATIONS_FILE")
         if obs_file is None:
             return None
         try:
@@ -264,9 +265,10 @@ class DCouplerWorker(BaseWorker):
         Returns None when the simulation start is not configured.
         """
         import pandas as pd
-        start = config.get("EXPERIMENT_TIME_START")
-        if not start and isinstance(self.config, dict):
-            start = self.config.get("EXPERIMENT_TIME_START")
+        from symfluence.core.mixins.config import resolve_config_value
+        start = resolve_config_value(config, lambda: config.domain.time_start, None, "EXPERIMENT_TIME_START")
+        if not start and self.config is not None:
+            start = resolve_config_value(self.config, lambda: self.config.domain.time_start, None, "EXPERIMENT_TIME_START")
         if not start:
             return None
         try:
@@ -292,7 +294,8 @@ class DCouplerWorker(BaseWorker):
         obs = self._load_observations(config)
         if obs is None:
             return None
-        warmup_days = int(config.get('WARMUP_DAYS', 0) or 0)
+        from symfluence.core.mixins.config import resolve_config_value
+        warmup_days = int(resolve_config_value(config, lambda: None, 0, 'WARMUP_DAYS') or 0)
         n_sim = int(sim.shape[0])
 
         sim_index = None

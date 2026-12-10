@@ -152,7 +152,9 @@ class JobSchedulerService(BaseService):
         # Auto-generate job name if not provided
         if not slurm_options.get("job_name"):
             if symfluence_instance and hasattr(symfluence_instance, "config"):
-                domain = symfluence_instance.config.get("DOMAIN_NAME", "symfluence")
+                from symfluence.core.mixins.config import resolve_config_value
+                cfg = symfluence_instance.config
+                domain = resolve_config_value(cfg, lambda: cfg.domain.name, "symfluence", "DOMAIN_NAME")
             else:
                 domain = "symfluence"
 

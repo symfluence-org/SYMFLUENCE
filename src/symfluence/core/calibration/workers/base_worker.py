@@ -719,8 +719,10 @@ class BaseWorker(ABC):
 
         # Debug log to trace metric configuration
         self.logger.debug(
-            f"Primary metric extraction: OPTIMIZATION_METRIC={config.get('OPTIMIZATION_METRIC')}, "
-            f"CALIBRATION_METRIC={config.get('CALIBRATION_METRIC')}, using metric_name={metric_name}"
+            "Primary metric extraction: OPTIMIZATION_METRIC=%s, CALIBRATION_METRIC=%s, using metric_name=%s",
+            resolve_config_value(config, lambda: config.optimization.metric, None, 'OPTIMIZATION_METRIC'),
+            resolve_config_value(config, lambda: None, None, 'CALIBRATION_METRIC'),
+            metric_name,
         )
 
         source_metric = metric_name

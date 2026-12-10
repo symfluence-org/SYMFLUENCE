@@ -74,7 +74,7 @@ class CLMWorker(StreamflowWorker):
 
             config = kwargs.get('config', self.config) or {}
             domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
-            data_dir_raw = config.get('SYMFLUENCE_DATA_DIR', '.')
+            data_dir_raw = resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR')
             self.logger.debug(
                 f"CLM worker config: DOMAIN_NAME={domain_name}, "
                 f"SYMFLUENCE_DATA_DIR={data_dir_raw}, "

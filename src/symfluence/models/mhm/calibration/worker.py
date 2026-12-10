@@ -24,6 +24,7 @@ from symfluence.core.calibration.workers.base_worker import (
 )
 from symfluence.core.calibration.workers.streamflow_worker import StreamflowWorker
 from symfluence.core.exceptions import ConfigurationError, ModelExecutionError
+from symfluence.core.mixins.config import resolve_config_value
 from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
 
@@ -87,8 +88,8 @@ class MHMWorker(StreamflowWorker):
 
             # Always copy fresh namelists from the original settings location
             config = kwargs.get('config', self.config) or {}
-            domain_name = config.get('DOMAIN_NAME', '')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
             original_settings_dir = data_dir / f'domain_{domain_name}' / 'settings' / 'MHM'
 
             if original_settings_dir.exists() and original_settings_dir.resolve() != settings_dir.resolve():
@@ -121,7 +122,10 @@ class MHMWorker(StreamflowWorker):
                 self._localise_outputs(mhm_nml, out_dir)
 
             forcing_params = {k: v for k, v in params.items() if k in FORCING_PARAMS}
-            if (forcing_params or config.get('MHM_GLACIER_MB_TARGET') is not None) \
+            mb_target_cfg = resolve_config_value(
+                config, lambda: config.model.mhm.glacier_mb_target, None, 'MHM_GLACIER_MB_TARGET'
+            )
+            if (forcing_params or mb_target_cfg is not None) \
                     and not self._write_adjusted_precip(
                         settings_dir, data_dir / f'domain_{domain_name}', params, config):
                 return False
@@ -199,12 +203,19 @@ class MHMWorker(StreamflowWorker):
             config = config or {}
             summary: Dict[str, Any] = {k: float(params[k]) for k in FORCING_PARAMS if k in params}
             morph = project_dir / 'settings' / 'MHM' / 'morph'
-            mb_target = config.get('MHM_GLACIER_MB_TARGET')
+            mb_target = resolve_config_value(
+                config, lambda: config.model.mhm.glacier_mb_target, None, 'MHM_GLACIER_MB_TARGET'
+            )
             if (morph / 'glacier_mask.asc').exists() and (
                     'glacierIceDDF' in params or mb_target is not None):
                 glacier = np.loadtxt(morph / 'glacier_mask.asc', skiprows=6) == 1
                 weight = np.ones(int(glacier.sum()))
-                if config.get('MHM_GLACIER_AREA_FROM_OUTLINE'):
+                if resolve_config_value(
+                    config,
+                    lambda: config.model.mhm.glacier_area_from_outline,
+                    False,
+                    'MHM_GLACIER_AREA_FROM_OUTLINE',
+                ):
                     weight = np.loadtxt(morph / 'glacier_fraction.asc', skiprows=6)[glacier]
                 with nc4.Dataset(base_dir / 'tavg.nc') as ds:
                     tavg = np.ma.filled(ds['tavg'][:], np.nan)
@@ -281,7 +292,9 @@ class MHMWorker(StreamflowWorker):
     def _calibration_water_years(cls, config: Dict[str, Any],
                                  index: pd.DatetimeIndex) -> list:
         """Water years lying entirely inside CALIBRATION_PERIOD."""
-        period = str(config.get('CALIBRATION_PERIOD', ''))
+        period = str(resolve_config_value(
+            config, lambda: config.domain.calibration_period, '', 'CALIBRATION_PERIOD'
+        ) or '')
         if ',' not in period:
             raise ConfigurationError('MHM_GLACIER_MB_TARGET needs CALIBRATION_PERIOD')
         start, end = (pd.Timestamp(p.strip()) for p in period.split(',')[:2])
@@ -380,7 +393,7 @@ class MHMWorker(StreamflowWorker):
             True if model ran successfully
         """
         try:
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
 
             # Use sim_dir for output if provided
             mhm_output_dir = Path(kwargs.get('sim_dir', output_dir))
@@ -408,7 +421,7 @@ class MHMWorker(StreamflowWorker):
             env['MallocStackLogging'] = '0'
 
             # Run with timeout
-            timeout = config.get('MHM_TIMEOUT', 300)
+            timeout = resolve_config_value(config, lambda: config.model.mhm.timeout, 300, 'MHM_TIMEOUT')
 
             stdout_file = mhm_output_dir / 'mhm_stdout.log'
             stderr_file = mhm_output_dir / 'mhm_stderr.log'
@@ -445,8 +458,8 @@ class MHMWorker(StreamflowWorker):
 
             if not output_files:
                 # mHM namelist may point to settings/MHM/output directory
-                domain_name = config.get('DOMAIN_NAME', '')
-                data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+                domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
+                data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
                 mhm_input_output = data_dir / f'domain_{domain_name}' / 'settings' / 'MHM' / 'output'
                 if mhm_input_output.exists():
                     output_files = list(mhm_input_output.glob('discharge*.nc'))
@@ -465,8 +478,8 @@ class MHMWorker(StreamflowWorker):
 
     def _get_mhm_executable(self, config: Dict[str, Any], data_dir: Path) -> Path:
         """Get mHM executable path."""
-        install_path = config.get('MHM_INSTALL_PATH', 'default')
-        exe_name = config.get('MHM_EXE', 'mhm')
+        install_path = resolve_config_value(config, lambda: config.model.mhm.install_path, 'default', 'MHM_INSTALL_PATH')
+        exe_name = resolve_config_value(config, lambda: config.model.mhm.exe, 'mhm', 'MHM_EXE')
 
         if install_path == 'default':
             exe = data_dir / "installs" / "mhm" / "bin" / exe_name
@@ -524,7 +537,7 @@ class MHMWorker(StreamflowWorker):
         # mHM handles warmup internally via warming_Days in the namelist, so
         # output already excludes the warmup period. MHM_WORKER_WARMUP_DAYS
         # allows an optional extra skip if needed.
-        warmup_days = int(config.get('MHM_WORKER_WARMUP_DAYS', 0))
+        warmup_days = int(resolve_config_value(config, lambda: None, 0, 'MHM_WORKER_WARMUP_DAYS') or 0)
         if warmup_days > 0 and len(sim_series) > warmup_days:
             sim_series = sim_series.iloc[warmup_days:]
             self.logger.debug(f"Skipped {warmup_days} warmup days for metric calculation")

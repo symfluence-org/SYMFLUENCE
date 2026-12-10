@@ -612,7 +612,7 @@ class HYPEGeoDataManager:
         try:
             from symfluence.core.modeling.model_ready import open_canonical_attributes
 
-            data_dir = self.config.get('SYMFLUENCE_DATA_DIR')
+            data_dir = resolve_config_value(self.config, lambda: self.config.system.data_dir, None, 'SYMFLUENCE_DATA_DIR')
             domain = resolve_config_value(self.config, lambda: self.config.domain.name, None, 'DOMAIN_NAME')
             if not data_dir or not domain:
                 return None
