@@ -89,6 +89,14 @@ class BaseModelOptimizer(
     DEFAULT_POPULATION_SIZE = 30
     DEFAULT_PENALTY_SCORE = ModelDefaults.PENALTY_SCORE
 
+    # Declarative subclass metadata — set these on subclasses to avoid
+    # overriding __init__, _get_model_name, _get_final_file_manager_path,
+    # _check_routing_needed, or run_final_evaluation with boilerplate.
+    MODEL_NAME: Optional[str] = None
+    SETUP_DIR_ATTR: Optional[str] = None
+    DEFAULT_FILE_MANAGER_NAME: Optional[str] = None
+    USE_WORKER_FINAL_EVALUATION: bool = False
+
     def __init__(
         self,
         config: Union['SymfluenceConfig', Dict[str, Any]],
@@ -145,6 +153,10 @@ class BaseModelOptimizer(
             self.optimization_settings_dir = (
                 self.project_dir / 'settings' / model_name
             )
+
+        # Model-specific setup directory & path hooks (runs before component
+        # creation so _create_parameter_manager can rely on self.<model>_setup_dir).
+        self._init_model_paths()
 
         # Results directory - now includes model name to avoid overwrites between models
         algorithm = self._get_config_value(
@@ -359,23 +371,54 @@ class BaseModelOptimizer(
         return self._factory.get_settings_directory(self._get_model_name())
 
     # =========================================================================
-    # Abstract methods - must be implemented by subclasses
+    # Declarative hooks & defaults (subclasses set class attrs or override)
     # =========================================================================
 
-    @abstractmethod
+    def _default_setup_dir(self) -> Path:
+        """Default model settings directory (overridable for custom layouts)."""
+        return self.project_dir / 'settings' / self._get_model_name()
+
+    def _init_model_paths(self) -> None:
+        """Populate model-specific setup-dir attribute before component creation."""
+        if self.SETUP_DIR_ATTR:
+            setattr(self, self.SETUP_DIR_ATTR, self._default_setup_dir())
+
     def _get_model_name(self) -> str:
         """Return the name of the model being optimized."""
-        pass
+        if self.MODEL_NAME:
+            return self.MODEL_NAME
+        raise NotImplementedError(
+            f"{type(self).__name__} must set MODEL_NAME or override _get_model_name()"
+        )
 
-    @abstractmethod
+    def _check_routing_needed(self) -> bool:
+        """Return whether external routing (e.g. mizuRoute) is needed."""
+        return False
+
     def _run_model_for_final_evaluation(self, output_dir: Path) -> bool:
-        """Run the model for final evaluation (model-specific implementation)."""
-        pass
+        """Run the model for final evaluation using the worker by default."""
+        setup_dir = (
+            getattr(self, self.SETUP_DIR_ATTR, None)
+            if self.SETUP_DIR_ATTR else None
+        ) or self.optimization_settings_dir
+        best_result = self.get_best_result()
+        best_params = best_result.get('params')
+        if best_params:
+            self.worker.apply_parameters(best_params, setup_dir, config=self.config)
+        return self.worker.run_model(self.config, setup_dir, output_dir)
 
-    @abstractmethod
     def _get_final_file_manager_path(self) -> Path:
         """Get path to the file manager used for final evaluation."""
-        pass
+        if self.DEFAULT_FILE_MANAGER_NAME:
+            setup_dir = (
+                getattr(self, self.SETUP_DIR_ATTR, None)
+                if self.SETUP_DIR_ATTR else None
+            ) or self.optimization_settings_dir
+            return setup_dir / self.DEFAULT_FILE_MANAGER_NAME
+        raise NotImplementedError(
+            f"{type(self).__name__} must set DEFAULT_FILE_MANAGER_NAME or override "
+            "_get_final_file_manager_path()"
+        )
 
 
     def _load_best_previous_params(self) -> Optional[Dict[str, float]]:
@@ -2015,7 +2058,8 @@ class BaseModelOptimizer(
         """Run final evaluation with best parameters over full experiment period.
 
         Evaluates the model on both calibration and evaluation windows, then restores
-        settings for reproducibility. Subclasses may override for custom behavior.
+        settings for reproducibility. Subclasses may override for custom behavior or
+        set ``USE_WORKER_FINAL_EVALUATION = True`` to score via ``self.worker``.
 
         Args:
             best_params: Best parameters from optimization (physical units)
@@ -2024,6 +2068,9 @@ class BaseModelOptimizer(
             Dict with 'final_metrics', 'calibration_metrics', 'evaluation_metrics',
             'success', 'best_params', or None if failed
         """
+        if self.USE_WORKER_FINAL_EVALUATION:
+            return self._run_worker_final_evaluation(best_params)
+
         self.logger.info("=" * 60)
         self.logger.info("RUNNING FINAL EVALUATION")
         self.logger.info("=" * 60)
@@ -2251,6 +2298,70 @@ class BaseModelOptimizer(
     ) -> None:
         """Log final evaluation results. Delegates to FinalEvaluationOrchestrator."""
         self.final_orchestrator.log_results(calib_metrics, eval_metrics, test_metrics, period_warning)
+
+    def _run_worker_final_evaluation(self, best_params: Dict[str, float]) -> Optional[Dict[str, Any]]:
+        """Split-sample final evaluation scored directly through ``self.worker``.
+
+        Shared by models whose final evaluation executes ``_run_model_for_final_evaluation``
+        and scores both ``CALIBRATION_PERIOD`` and ``EVALUATION_PERIOD`` via
+        ``self.worker.calculate_metrics``.
+        """
+        model_name = self._get_model_name()
+        self.logger.info("=" * 60)
+        self.logger.info(f"RUNNING {model_name} FINAL EVALUATION")
+        self.logger.info("=" * 60)
+
+        try:
+            final_output_dir = self.results_dir / 'final_evaluation'
+            final_output_dir.mkdir(parents=True, exist_ok=True)
+
+            if not self._run_model_for_final_evaluation(final_output_dir):
+                self.logger.error(f"{model_name} run failed during final evaluation")
+                return None
+
+            cal_config = self.config.to_dict() if hasattr(self.config, 'to_dict') else dict(self.config)
+            cal_raw = self.worker.calculate_metrics(
+                final_output_dir, cal_config, sim_dir=final_output_dir
+            )
+            cal_kge = cal_raw.get('kge', cal_raw.get('KGE', -999)) if cal_raw else -999
+            if not cal_raw or cal_kge <= -999:
+                self.logger.error("Failed to calculate calibration-period metrics")
+                return None
+
+            calib_metrics = {"KGE_Calib": cal_kge}
+            self.logger.info(f"Calibration period KGE: {cal_kge:.4f}")
+
+            eval_metrics: Dict[str, float] = {}
+            eval_period = self._get_config_value(
+                lambda: self.config.domain.evaluation_period,
+                default='',
+                dict_key='EVALUATION_PERIOD',
+            )
+            if eval_period and ',' in str(eval_period):
+                eval_cfg = self.config.to_dict() if hasattr(self.config, 'to_dict') else dict(self.config)
+                eval_cfg['CALIBRATION_PERIOD'] = eval_period
+                eval_raw = self.worker.calculate_metrics(
+                    final_output_dir, eval_cfg, sim_dir=final_output_dir
+                )
+                eval_kge = eval_raw.get('kge', eval_raw.get('KGE', -999)) if eval_raw else -999
+                if eval_raw and eval_kge > -999:
+                    eval_metrics = {"KGE_Eval": eval_kge}
+                    self.logger.info(f"Evaluation period KGE: {eval_kge:.4f}")
+                else:
+                    self.logger.warning("Evaluation-period metrics could not be computed")
+            else:
+                self.logger.info("No EVALUATION_PERIOD configured; skipping split-sample validation")
+
+            return {
+                'final_metrics': cal_raw,
+                'calibration_metrics': calib_metrics,
+                'evaluation_metrics': eval_metrics,
+                'success': True,
+                'best_params': best_params,
+            }
+        except Exception as e:  # noqa: BLE001 — calibration resilience
+            self.logger.error(f"Error in final evaluation: {e}", exc_info=True)
+            return None
 
     def _update_file_manager_for_final_run(self) -> None:
         """Update file manager for full experiment period. Delegates to FinalEvaluationOrchestrator."""

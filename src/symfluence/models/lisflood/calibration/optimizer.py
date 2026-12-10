@@ -10,7 +10,6 @@ from typing import Any, Dict, Optional
 from xml.etree import ElementTree as ET  # nosec B405
 
 from symfluence.core.calibration.optimizers.base_model_optimizer import BaseModelOptimizer
-from symfluence.core.mixins.config import resolve_config_value
 from symfluence.core.modeling.utilities.periods import split_period
 from symfluence.core.registries import R
 
@@ -21,16 +20,8 @@ from .worker import LisfloodWorker  # noqa: F401
 class LisfloodModelOptimizer(BaseModelOptimizer):
     """LISFLOOD-specific optimizer using the unified BaseModelOptimizer framework."""
 
-    def __init__(self, config, logger, optimization_settings_dir=None, reporting_manager=None):
-        self.experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, None, 'EXPERIMENT_ID')
-        self.data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, ".", 'SYMFLUENCE_DATA_DIR'))
-        self.domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
-        self.project_dir = self.data_dir / f"domain_{self.domain_name}"
-        self.lisflood_setup_dir = self.project_dir / "settings" / "LISFLOOD"
-        super().__init__(config, logger, optimization_settings_dir, reporting_manager=reporting_manager)
-
-    def _get_model_name(self) -> str:
-        return "LISFLOOD"
+    MODEL_NAME = "LISFLOOD"
+    SETUP_DIR_ATTR = "lisflood_setup_dir"
 
     def _get_final_file_manager_path(self) -> Path:
         settings_file = self._get_config_value(
@@ -43,9 +34,6 @@ class LisfloodModelOptimizer(BaseModelOptimizer):
         from .parameter_manager import LisfloodParameterManager
 
         return LisfloodParameterManager(self.config, self.logger, self.lisflood_setup_dir)
-
-    def _check_routing_needed(self) -> bool:
-        return False
 
     def _run_model_for_final_evaluation(self, output_dir: Path) -> bool:
         """Run LISFLOOD with best params, directing output to output_dir."""

@@ -8,13 +8,10 @@ GR-specific optimizer inheriting from BaseModelOptimizer.
 """
 from __future__ import annotations
 
-import logging
 from pathlib import Path
-from typing import Any, Dict, Optional
 
 from symfluence.core.calibration.optimizers.base_model_optimizer import BaseModelOptimizer
 from symfluence.core.file_utils import copy_file
-from symfluence.core.mixins.config import resolve_config_value
 from symfluence.core.registries import R
 
 from .worker import GRWorker  # noqa: F401 - Import to trigger worker registration
@@ -22,46 +19,16 @@ from .worker import GRWorker  # noqa: F401 - Import to trigger worker registrati
 
 @R.optimizers.add('GR')
 class GRModelOptimizer(BaseModelOptimizer):
-    """
-    GR-specific optimizer using the unified BaseModelOptimizer framework.
-    """
+    """GR-specific optimizer using the unified BaseModelOptimizer framework."""
 
-    def __init__(
-        self,
-        config: Dict[str, Any],
-        logger: logging.Logger,
-        optimization_settings_dir: Optional[Path] = None,
-        reporting_manager: Optional[Any] = None
-    ):
-        self.experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, None, 'EXPERIMENT_ID')
-        self.data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, None, 'SYMFLUENCE_DATA_DIR'))
-        self.domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
-        self.project_dir = self.data_dir / f"domain_{self.domain_name}"
-
-        self.gr_setup_dir = self.project_dir / 'settings' / 'GR'
-
-        super().__init__(config, logger, optimization_settings_dir, reporting_manager=reporting_manager)
-
-        self.logger.debug("GRModelOptimizer initialized")
-
-    def _get_model_name(self) -> str:
-        """Return model name."""
-        return 'GR'
-
-    def _get_final_file_manager_path(self) -> Path:
-        """Get path to GR configuration (dummy for GR)."""
-        # GR doesn't use a file manager in the same way as SUMMA/FUSE.
-        # We return a placeholder path in the setup directory.
-        return self.gr_setup_dir / 'gr_config.txt'
+    MODEL_NAME = 'GR'
+    SETUP_DIR_ATTR = 'gr_setup_dir'
+    DEFAULT_FILE_MANAGER_NAME = 'gr_config.txt'
 
     def _create_parameter_manager(self):
         """Create GR parameter manager."""
         from symfluence.models.gr.calibration.parameter_manager import GRParameterManager
-        return GRParameterManager(
-            self.config,
-            self.logger,
-            self.gr_setup_dir
-        )
+        return GRParameterManager(self.config, self.logger, self.gr_setup_dir)
 
     def _check_routing_needed(self) -> bool:
         """Determine if routing is needed based on configuration."""

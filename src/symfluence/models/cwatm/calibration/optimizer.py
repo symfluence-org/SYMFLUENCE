@@ -15,23 +15,13 @@ from symfluence.core.registries import R
 class CWatMModelOptimizer(BaseModelOptimizer):
     """Optimizer for CWatM model calibration."""
 
-    def __init__(self, config, logger, optimization_settings_dir=None, reporting_manager=None):
-        super().__init__(config, logger, optimization_settings_dir, reporting_manager)
-        self.cwatm_setup_dir = self.project_dir / 'settings' / 'CWATM'
-
-    def _get_model_name(self) -> str:
-        return 'CWATM'
-
-    def _get_final_file_manager_path(self) -> Path:
-        return self.cwatm_setup_dir / 'settings.ini'
+    MODEL_NAME = 'CWATM'
+    SETUP_DIR_ATTR = 'cwatm_setup_dir'
+    DEFAULT_FILE_MANAGER_NAME = 'settings.ini'
 
     def _create_parameter_manager(self):
         from .parameter_manager import CWatMParameterManager
-        setup_dir = getattr(self, 'cwatm_setup_dir', None) or (self.project_dir / 'settings' / 'CWATM')
-        return CWatMParameterManager(self.config, self.logger, setup_dir)
-
-    def _check_routing_needed(self) -> bool:
-        return False
+        return CWatMParameterManager(self.config, self.logger, self.cwatm_setup_dir)
 
     def _run_model_for_final_evaluation(self, output_dir: Path) -> bool:
         return self.worker.run_model(self.config_dict, self.cwatm_setup_dir, output_dir)

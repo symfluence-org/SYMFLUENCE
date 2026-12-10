@@ -10,9 +10,8 @@ perimeter calibration.
 """
 from __future__ import annotations
 
-import logging
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Dict
 
 from symfluence.core.calibration.optimizers.base_model_optimizer import BaseModelOptimizer
 from symfluence.core.registries import R
@@ -22,45 +21,19 @@ from .worker import IGNACIOWorker  # noqa: F401 - trigger worker registration
 
 @R.optimizers.add('IGNACIO')
 class IGNACIOModelOptimizer(BaseModelOptimizer):
-    """
-    IGNACIO-specific optimizer using the unified BaseModelOptimizer framework.
+    """IGNACIO-specific optimizer using the unified BaseModelOptimizer framework."""
 
-    Supports evolutionary algorithms (DDS, PSO, SCE, DE) for calibrating
-    FBP parameters against observed fire perimeters. No gradient-based
-    methods supported.
+    MODEL_NAME = 'IGNACIO'
+    SETUP_DIR_ATTR = 'ignacio_input_dir'
+    DEFAULT_FILE_MANAGER_NAME = 'ignacio_config.yaml'
 
-    Example:
-        optimizer = IGNACIOModelOptimizer(config, logger)
-        results_path = optimizer.run_dds()
-    """
-
-    def __init__(
-        self,
-        config: Dict[str, Any],
-        logger: logging.Logger,
-        optimization_settings_dir: Optional[Path] = None,
-        reporting_manager: Optional[Any] = None
-    ):
-        self.data_dir = Path(self._get_config_value(lambda: self.config.system.data_dir, dict_key='SYMFLUENCE_DATA_DIR'))
-        self.domain_name = self._get_config_value(lambda: self.config.domain.name, default=None, dict_key='DOMAIN_NAME')
-        self.project_dir = self.data_dir / f"domain_{self.domain_name}"
-        self.ignacio_input_dir = self.project_dir / 'IGNACIO_input'
-
-        super().__init__(config, logger, optimization_settings_dir, reporting_manager)
-
-    def _get_model_name(self) -> str:
-        return 'IGNACIO'
+    def _default_setup_dir(self) -> Path:
+        return self.project_dir / 'IGNACIO_input'
 
     def _create_parameter_manager(self):
         """Create IGNACIO parameter manager."""
         from .parameter_manager import IGNACIOParameterManager
-        return IGNACIOParameterManager(
-            self.config_dict, self.logger, self.ignacio_input_dir
-        )
-
-    def _check_routing_needed(self) -> bool:
-        """IGNACIO does not use routing."""
-        return False
+        return IGNACIOParameterManager(self.config_dict, self.logger, self.ignacio_input_dir)
 
     def _apply_best_parameters_for_final(self, best_params: Dict[str, float]) -> bool:
         """Apply best FBP parameters for final evaluation."""
@@ -77,10 +50,6 @@ class IGNACIOModelOptimizer(BaseModelOptimizer):
                 self.get_simulation_dir('IGNACIO', self._get_config_value(lambda: self.config.domain.experiment_id, default='default', dict_key='EXPERIMENT_ID')),
             )
         return False
-
-    def _get_final_file_manager_path(self) -> Path:
-        """Return path for final evaluation file manager."""
-        return self.ignacio_input_dir / 'ignacio_config.yaml'
 
     def _setup_parallel_dirs(self) -> None:
         """Set up parallel directories for IGNACIO calibration."""

@@ -8,13 +8,11 @@ CRHM-specific optimizer inheriting from BaseModelOptimizer.
 """
 from __future__ import annotations
 
-import logging
 import shutil
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from symfluence.core.calibration.optimizers.base_model_optimizer import BaseModelOptimizer
-from symfluence.core.mixins.config import resolve_config_value
 from symfluence.core.registries import R
 
 from .worker import CRHMWorker  # noqa: F401 - Import to trigger worker registration
@@ -22,37 +20,10 @@ from .worker import CRHMWorker  # noqa: F401 - Import to trigger worker registra
 
 @R.optimizers.add('CRHM')
 class CRHMModelOptimizer(BaseModelOptimizer):
-    """
-    CRHM-specific optimizer using the unified BaseModelOptimizer framework.
+    """CRHM-specific optimizer using the unified BaseModelOptimizer framework."""
 
-    Supports all standard optimization algorithms:
-    - run_dds(): Dynamically Dimensioned Search
-    - run_pso(): Particle Swarm Optimization
-    - run_sce(): Shuffled Complex Evolution
-    - run_de(): Differential Evolution
-    """
-
-    def __init__(
-        self,
-        config: Dict[str, Any],
-        logger: logging.Logger,
-        optimization_settings_dir: Optional[Path] = None,
-        reporting_manager: Optional[Any] = None
-    ):
-        self.experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, None, 'EXPERIMENT_ID')
-        self.data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, None, 'SYMFLUENCE_DATA_DIR'))
-        self.domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
-        self.project_dir = self.data_dir / f"domain_{self.domain_name}"
-
-        self.crhm_setup_dir = self.project_dir / 'settings' / 'CRHM'
-
-        super().__init__(config, logger, optimization_settings_dir, reporting_manager=reporting_manager)
-
-        self.logger.debug("CRHMModelOptimizer initialized")
-
-    def _get_model_name(self) -> str:
-        """Return model name."""
-        return 'CRHM'
+    MODEL_NAME = 'CRHM'
+    SETUP_DIR_ATTR = 'crhm_setup_dir'
 
     def _get_final_file_manager_path(self) -> Path:
         """Get path to CRHM project file."""
@@ -62,11 +33,7 @@ class CRHMModelOptimizer(BaseModelOptimizer):
     def _create_parameter_manager(self):
         """Create CRHM parameter manager."""
         from .parameter_manager import CRHMParameterManager
-        return CRHMParameterManager(
-            self.config,
-            self.logger,
-            self.crhm_setup_dir
-        )
+        return CRHMParameterManager(self.config, self.logger, self.crhm_setup_dir)
 
     def _check_routing_needed(self) -> bool:
         """Determine if routing is needed for CRHM.

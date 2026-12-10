@@ -8,12 +8,9 @@ Noah-MP-specific optimizer inheriting from BaseModelOptimizer.
 """
 from __future__ import annotations
 
-import logging
 from pathlib import Path
-from typing import Any, Dict, Optional
 
 from symfluence.core.calibration.optimizers.base_model_optimizer import BaseModelOptimizer
-from symfluence.core.mixins.config import resolve_config_value
 from symfluence.core.registries import R
 
 from .parameter_manager import NoahMPParameterManager  # noqa: F401 — trigger registration
@@ -22,61 +19,24 @@ from .worker import NoahMPWorker  # noqa: F401 — Import to trigger worker regi
 
 @R.optimizers.add('NOAHMP')
 class NoahMPModelOptimizer(BaseModelOptimizer):
-    """
-    Noah-MP-specific optimizer using the unified BaseModelOptimizer framework.
+    """Noah-MP-specific optimizer using the unified BaseModelOptimizer framework."""
 
-    Supports all standard optimization algorithms:
-    - run_dds(): Dynamically Dimensioned Search
-    - run_pso(): Particle Swarm Optimization
-    - run_sce(): Shuffled Complex Evolution
-    - run_de(): Differential Evolution
-    """
+    MODEL_NAME = 'NOAHMP'
+    SETUP_DIR_ATTR = 'noahmp_setup_dir'
+    DEFAULT_FILE_MANAGER_NAME = 'namelist.input'
 
-    def __init__(
-        self,
-        config: Dict[str, Any],
-        logger: logging.Logger,
-        optimization_settings_dir: Optional[Path] = None,
-        reporting_manager: Optional[Any] = None,
-    ):
-        self.experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, None, 'EXPERIMENT_ID')
-        self.data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, None, 'SYMFLUENCE_DATA_DIR'))
-        self.domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
-        self.project_dir = self.data_dir / f"domain_{self.domain_name}"
-
+    def _init_model_paths(self) -> None:
+        super()._init_model_paths()
         self.noahmp_sim_dir = self.project_dir / 'simulations' / 'NOAHMP'
-        self.noahmp_setup_dir = self.project_dir / 'settings' / 'NOAHMP'
-
-        super().__init__(
-            config, logger, optimization_settings_dir,
-            reporting_manager=reporting_manager,
-        )
-
-        self.logger.debug("NoahMPModelOptimizer initialized")
-
-    def _get_model_name(self) -> str:
-        return 'NOAHMP'
-
-    def _get_final_file_manager_path(self) -> Path:
-        """Get path to Noah-MP namelist.input."""
-        return self.noahmp_setup_dir / 'namelist.input'
 
     def _create_parameter_manager(self):
-        return NoahMPParameterManager(
-            self.config,
-            self.logger,
-            self.noahmp_setup_dir,
-        )
-
-    def _check_routing_needed(self) -> bool:
-        return False
+        return NoahMPParameterManager(self.config, self.logger, self.noahmp_setup_dir)
 
     def _run_model_for_final_evaluation(self, output_dir: Path) -> bool:
         import re
 
         best_result = self.get_best_result()
         best_params = best_result.get('params')
-
         if not best_params:
             self.logger.warning("No best parameters found for final evaluation")
             return False
@@ -92,15 +52,8 @@ class NoahMPModelOptimizer(BaseModelOptimizer):
             )
             nl_path.write_text(content)
 
-        self.worker.apply_parameters(
-            best_params, self.noahmp_setup_dir, config=self.config
-        )
-
-        return self.worker.run_model(
-            self.config,
-            self.noahmp_setup_dir,
-            output_dir,
-        )
+        self.worker.apply_parameters(best_params, self.noahmp_setup_dir, config=self.config)
+        return self.worker.run_model(self.config, self.noahmp_setup_dir, output_dir)
 
     def _setup_parallel_dirs(self) -> None:
         algorithm = self._get_config_value(

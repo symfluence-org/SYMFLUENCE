@@ -10,12 +10,9 @@ Manning's roughness, and domain geometry via DDS or other algorithms.
 """
 from __future__ import annotations
 
-import logging
 from pathlib import Path
-from typing import Any, Dict, Optional
 
 from symfluence.core.calibration.optimizers.base_model_optimizer import BaseModelOptimizer
-from symfluence.core.mixins.config import resolve_config_value
 from symfluence.core.registries import R
 
 from .targets import ParFlowStreamflowTarget  # noqa: F401 - triggers target registration
@@ -24,36 +21,10 @@ from .worker import ParFlowWorker  # noqa: F401 - triggers worker registration
 
 @R.optimizers.add('PARFLOW')
 class ParFlowModelOptimizer(BaseModelOptimizer):
-    """
-    ParFlow-specific optimizer using the unified BaseModelOptimizer framework.
+    """ParFlow-specific optimizer using the unified BaseModelOptimizer framework."""
 
-    Calibrates integrated variably-saturated subsurface + overland flow parameters
-    by iteratively updating the .pfidb database file and re-running ParFlow.
-    """
-
-    def __init__(
-        self,
-        config: Dict[str, Any],
-        logger: logging.Logger,
-        optimization_settings_dir: Optional[Path] = None,
-        reporting_manager: Optional[Any] = None,
-    ):
-        self.experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, None, 'EXPERIMENT_ID')
-        self.data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, None, 'SYMFLUENCE_DATA_DIR'))
-        self.domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
-        self.project_dir = self.data_dir / f"domain_{self.domain_name}"
-
-        self.parflow_setup_dir = self.project_dir / 'settings' / 'PARFLOW'
-
-        super().__init__(
-            config, logger, optimization_settings_dir,
-            reporting_manager=reporting_manager,
-        )
-
-        self.logger.debug("ParFlowModelOptimizer initialized")
-
-    def _get_model_name(self) -> str:
-        return 'PARFLOW'
+    MODEL_NAME = 'PARFLOW'
+    SETUP_DIR_ATTR = 'parflow_setup_dir'
 
     def _get_final_file_manager_path(self) -> Path:
         """ParFlow uses .pfidb files, not a file manager."""
@@ -65,15 +36,7 @@ class ParFlowModelOptimizer(BaseModelOptimizer):
     def _create_parameter_manager(self):
         """Create ParFlow parameter manager."""
         from .parameter_manager import ParFlowParameterManager
-        return ParFlowParameterManager(
-            self.config,
-            self.logger,
-            self.parflow_setup_dir,
-        )
-
-    def _check_routing_needed(self) -> bool:
-        """ParFlow handles its own overland flow routing; no external routing needed."""
-        return False
+        return ParFlowParameterManager(self.config, self.logger, self.parflow_setup_dir)
 
     def _setup_parallel_dirs(self) -> None:
         """Setup ParFlow-specific parallel directories."""
@@ -81,33 +44,19 @@ class ParFlowModelOptimizer(BaseModelOptimizer):
             lambda: self.config.optimization.algorithm,
             dict_key='ITERATIVE_OPTIMIZATION_ALGORITHM',
         ).lower()
-
         base_dir = self._resolve_sim_base_dir(algorithm)
-        self.parallel_dirs = self.setup_parallel_processing(
-            base_dir, 'PARFLOW', self.experiment_id
-        )
-
-        # Copy ParFlow settings (.pfidb, runname.txt) to each parallel directory
+        self.parallel_dirs = self.setup_parallel_processing(base_dir, 'PARFLOW', self.experiment_id)
         if self.parflow_setup_dir.exists():
-            self.copy_base_settings(
-                self.parflow_setup_dir, self.parallel_dirs, 'PARFLOW'
-            )
+            self.copy_base_settings(self.parflow_setup_dir, self.parallel_dirs, 'PARFLOW')
 
     def _run_model_for_final_evaluation(self, output_dir: Path) -> bool:
         """Run ParFlow for final evaluation using best parameters."""
         best_result = self.get_best_result()
         best_params = best_result.get('params')
-
         if not best_params:
             self.logger.warning("No best parameters found for final evaluation")
             return False
-
-        return self.worker.run_model(
-            self.config,
-            self.parflow_setup_dir,
-            output_dir,
-            params=best_params,
-        )
+        return self.worker.run_model(self.config, self.parflow_setup_dir, output_dir, params=best_params)
 
     def _update_file_manager_for_final_run(self) -> None:
         """ParFlow doesn't use a file manager."""

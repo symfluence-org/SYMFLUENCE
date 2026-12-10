@@ -16,23 +16,13 @@ from symfluence.core.registries import R
 class PCRGLOBWBModelOptimizer(BaseModelOptimizer):
     """Optimizer for PCR-GLOBWB model calibration."""
 
-    def __init__(self, config, logger, optimization_settings_dir=None, reporting_manager=None):
-        super().__init__(config, logger, optimization_settings_dir, reporting_manager)
-        self.pcrglobwb_setup_dir = self.project_dir / 'settings' / 'PCRGLOBWB'
-
-    def _get_model_name(self) -> str:
-        return 'PCRGLOBWB'
-
-    def _get_final_file_manager_path(self) -> Path:
-        return self.pcrglobwb_setup_dir / 'setup.ini'
+    MODEL_NAME = 'PCRGLOBWB'
+    SETUP_DIR_ATTR = 'pcrglobwb_setup_dir'
+    DEFAULT_FILE_MANAGER_NAME = 'setup.ini'
 
     def _create_parameter_manager(self):
         from .parameter_manager import PCRGLOBWBParameterManager
-        setup_dir = getattr(self, 'pcrglobwb_setup_dir', None) or (self.project_dir / 'settings' / 'PCRGLOBWB')
-        return PCRGLOBWBParameterManager(self.config, self.logger, setup_dir)
-
-    def _check_routing_needed(self) -> bool:
-        return False
+        return PCRGLOBWBParameterManager(self.config, self.logger, self.pcrglobwb_setup_dir)
 
     def _run_model_for_final_evaluation(self, output_dir: Path) -> bool:
         return self.worker.run_model(self.config_dict, self.pcrglobwb_setup_dir, output_dir)
