@@ -423,9 +423,10 @@ ignore_missing_imports = true
 check_untyped_defs = true
 disallow_untyped_calls = false
 disallow_untyped_defs = false
-# Ignore the most common noisy errors for now
-# These high-volume categories are being enabled incrementally.  Do not add
-# codes here without recording a concrete burn-down plan.
+# Ignore the most common noisy errors for now.
+# Burn-down order (enable via [[tool.mypy.overrides]] per package as each
+# package reaches zero errors): core -> optimization -> evaluation -> project ->
+# data -> models. Do not add codes here.
 disable_error_code = ["attr-defined", "operator", "arg-type", "assignment", "union-attr"]
 exclude = ["examples/", "tests/"]
 

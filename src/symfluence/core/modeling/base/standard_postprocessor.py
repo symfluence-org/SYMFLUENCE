@@ -219,7 +219,7 @@ class StandardModelPostProcessor(BaseModelPostProcessor):
 
         try:
             return self.read_netcdf_streamflow(file_path, variable, **selections)
-        except Exception as e:  # noqa: BLE001 — model execution resilience
+        except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError) as e:
             self.logger.error(f"Error reading NetCDF: {e}", exc_info=True)
             return None
 
@@ -273,7 +273,7 @@ class StandardModelPostProcessor(BaseModelPostProcessor):
 
             return df[flow_column]
 
-        except Exception as e:  # noqa: BLE001 — model execution resilience
+        except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError) as e:
             self.logger.error(f"Error reading text file: {e}", exc_info=True)
             return None
 
@@ -439,7 +439,7 @@ class StandardModelPostProcessor(BaseModelPostProcessor):
                     df['file_id'] = file_id
                     all_streamflow.append(df)
 
-            except Exception as e:  # noqa: BLE001 — model execution resilience
+            except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError) as e:
                 self.logger.warning(f"Error processing {file_path}: {e}", exc_info=True)
                 continue
 
@@ -507,7 +507,7 @@ class StandardModelPostProcessor(BaseModelPostProcessor):
 
             return result
 
-        except Exception as e:  # noqa: BLE001 — model execution resilience
+        except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError) as e:
             self.logger.error(f"Error reading {file_path}: {e}", exc_info=True)
             return None
 
@@ -563,6 +563,6 @@ class RoutedModelPostProcessor(StandardModelPostProcessor):
             ds.close()
             return streamflow
 
-        except Exception as e:  # noqa: BLE001 — model execution resilience
+        except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError) as e:
             self.logger.error(f"Error reading routing output: {e}", exc_info=True)
             return None

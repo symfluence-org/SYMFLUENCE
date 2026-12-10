@@ -143,7 +143,7 @@ class ObservationLoaderMixin:
                 with xr.open_dataset(model_ready_obs, group='streamflow') as _ds:
                     if _ds.data_vars:
                         candidates.append(model_ready_obs)
-            except Exception:  # noqa: BLE001 — model execution resilience
+            except (OSError, ValueError, KeyError, RuntimeError):
                 self.logger.debug(f"Model-ready observations file has no streamflow group: {model_ready_obs}", exc_info=True)
 
         # Strategy 1: Explicit path in config
@@ -197,7 +197,7 @@ class ObservationLoaderMixin:
                     with xr.open_dataset(file_path, group=group) as ds:
                         if ds.data_vars:
                             return ds.to_dataframe().reset_index()
-                except Exception:  # noqa: BLE001 — model execution resilience
+                except (OSError, ValueError, KeyError, RuntimeError):
                     continue
             raise ValueError(f"No readable data in NetCDF file: {file_path}")
         return pd.read_csv(file_path)
@@ -402,7 +402,7 @@ class ObservationLoaderMixin:
                 self.logger.debug(f"Using estimated catchment area: {area_km2:.2f} km2")
                 return area_km2
 
-        except Exception as e:  # noqa: BLE001 — model execution resilience
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as e:
             self.logger.error(f"Could not determine catchment area: {e}", exc_info=True)
 
         return None

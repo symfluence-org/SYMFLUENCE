@@ -166,7 +166,7 @@ class StreamflowMetrics:
 
             return np.asarray(observed.values), cast(pd.DatetimeIndex, observed.index)
 
-        except Exception as e:  # noqa: BLE001 — must-not-raise contract
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as e:
             logger.error(f"Error loading observations: {e}")
             return None, None
 
@@ -229,7 +229,7 @@ class StreamflowMetrics:
                 series = da.to_series().dropna()
                 return series if not series.empty else None
 
-        except Exception as e:  # noqa: BLE001 — must-not-raise; CSV fallback follows
+        except (OSError, ValueError, KeyError, RuntimeError) as e:
             logger.debug(f"Could not read observations store {store_path}: {e}")
             return None
 
@@ -278,7 +278,7 @@ class StreamflowMetrics:
             else:
                 logger.warning(f"Unknown area source: {source}. Using default {default_area} km2")
                 return default_area
-        except Exception as e:  # noqa: BLE001 — must-not-raise contract
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as e:
             logger.warning(f"Error getting catchment area from {source}: {e}. Using default {default_area} km2")
             return default_area
 
@@ -781,13 +781,13 @@ class StreamflowMetrics:
 
                     result[metric] = float(val)
 
-                except Exception as e:  # noqa: BLE001 — must-not-raise contract
+                except (ValueError, TypeError, ZeroDivisionError, FloatingPointError, KeyError, RuntimeError) as e:
                     logger.warning(f"Error calculating {metric}: {e}")
                     result[metric] = failed(metric)
 
             return result
 
-        except Exception as e:  # noqa: BLE001 — must-not-raise contract
+        except (ValueError, TypeError, KeyError, RuntimeError) as e:
             logger.error(f"Error in metric calculation: {e}")
             return {'kge': self.penalty_score}
 

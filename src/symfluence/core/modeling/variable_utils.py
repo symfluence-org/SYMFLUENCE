@@ -1114,7 +1114,7 @@ class VariableHandler:
             with open(filepath, 'w', encoding='utf-8') as f:
                 yaml.dump(mappings, f)
             self.logger.info("Variable mappings saved successfully")
-        except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
+        except (OSError, yaml.YAMLError, TypeError) as e:
             self.logger.error(f"Failed to save mappings: {str(e)}")
             raise
 
@@ -1129,6 +1129,6 @@ class VariableHandler:
             cls.DATASET_MAPPINGS = mappings['dataset_mappings']
             cls.MODEL_REQUIREMENTS = mappings['model_requirements']
             logger.info("Variable mappings loaded successfully")
-        except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
+        except (OSError, yaml.YAMLError, KeyError, TypeError) as e:
             logger.error(f"Failed to load mappings: {str(e)}")
             raise
