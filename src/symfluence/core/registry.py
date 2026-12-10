@@ -205,6 +205,7 @@ class Registry(Generic[T]):
         that cannot be imported are skipped with a debug log, matching the
         tolerance the per-consumer import loops had.
         """
+        self._ensure_seeded()
         for module_path in list(self._modules):
             if module_path in self._loaded_modules:
                 continue
@@ -435,6 +436,9 @@ _SELF_TRAINING_MODELS: set[str] = set()
 
 def self_training_models() -> frozenset[str]:
     """Canonical keys of models that train internally during the run step."""
+    from symfluence.core._bootstrap import ensure_plugins_loaded
+
+    ensure_plugins_loaded()
     return frozenset(_SELF_TRAINING_MODELS)
 
 

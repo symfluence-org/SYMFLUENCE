@@ -607,6 +607,12 @@ def _central_definition(name: str) -> Optional[ParameterInfo]:
     return _EXTENSION_PARAMS.get(name)
 
 
+def _ensure_plugins_loaded() -> None:
+    from symfluence.core._bootstrap import ensure_plugins_loaded
+
+    ensure_plugins_loaded()
+
+
 def bounds_registration_conflicts() -> List[str]:
     """Names a model package redefined with bounds that differ from the winner.
 
@@ -615,6 +621,7 @@ def bounds_registration_conflicts() -> List[str]:
     failure mode as the ``fuse_MBASE`` / Snow-17 ``MBASE`` collision (#368),
     but now across package boundaries rather than within this file.
     """
+    _ensure_plugins_loaded()
     return list(_REGISTRATION_CONFLICTS)
 
 
@@ -679,6 +686,8 @@ def register_model_bounds(
 
 def _registered_bound_set(key: str) -> Optional[Dict[str, Dict[str, float]]]:
     """Resolve a registered composition, or None if the model never registered."""
+    if key not in _MODEL_PARAM_NAMES:
+        _ensure_plugins_loaded()
     names = _MODEL_PARAM_NAMES.get(key)
     if names is None:
         return None
@@ -733,6 +742,7 @@ def get_model_bounds(model: str) -> Dict[str, Dict[str, float]]:
 
 def registered_bound_models() -> List[str]:
     """All model keys servable by :func:`get_model_bounds`."""
+    _ensure_plugins_loaded()
     return sorted(set(_MODEL_PARAM_NAMES) | set(_BUILTIN_MODEL_BOUNDS))
 
 

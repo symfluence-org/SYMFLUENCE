@@ -195,8 +195,15 @@ def register_model_spatial_capability(
     dict.__setitem__(_SPATIAL_CAPABILITIES, key, capability)
 
 
+def _ensure_plugins_loaded() -> None:
+    from symfluence.core._bootstrap import ensure_plugins_loaded
+
+    ensure_plugins_loaded()
+
+
 def registered_spatial_capability_models() -> List[str]:
     """Model keys with a declared spatial capability."""
+    _ensure_plugins_loaded()
     return sorted(_SPATIAL_CAPABILITIES)
 
 
@@ -206,6 +213,7 @@ def spatial_capabilities() -> Dict[str, ModelSpatialCapability]:
     A detached copy: mutating it does not change the registry. Use
     :func:`register_model_spatial_capability` to contribute a declaration.
     """
+    _ensure_plugins_loaded()
     return dict(_SPATIAL_CAPABILITIES)
 
 
@@ -223,6 +231,7 @@ def __getattr__(name: str):
     :func:`register_model_spatial_capability` for writes.
     """
     if name == "MODEL_SPATIAL_CAPABILITIES":
+        _ensure_plugins_loaded()
         return _SPATIAL_CAPABILITIES
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
@@ -281,6 +290,7 @@ def validate_spatial_mode(
     Returns:
         Tuple of (is_valid, warning_message)
     """
+    _ensure_plugins_loaded()
     model_name = model_name.upper()
 
     capability = _SPATIAL_CAPABILITIES.get(model_name)
@@ -325,4 +335,5 @@ def get_model_capabilities(model_name: str) -> Optional[ModelSpatialCapability]:
         ``None`` means "no declaration", not "no capabilities" — see
         :func:`validate_spatial_mode`.
     """
+    _ensure_plugins_loaded()
     return _SPATIAL_CAPABILITIES.get(model_name.upper())

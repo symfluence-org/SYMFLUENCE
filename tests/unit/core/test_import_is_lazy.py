@@ -44,3 +44,37 @@ def test_gr_runner_import_does_not_start_r():
         [sys.executable, "-c", code], capture_output=True, text=True, check=True,
     ).stdout.split()
     assert out == ["True", "False"]
+
+
+def test_import_does_not_eagerly_load_heavy_stacks_or_plugins():
+    """`import symfluence` must defer xarray, pyproj, geopandas, netCDF4, dask, jax and plugins."""
+    code = textwrap.dedent("""
+        import json, sys
+        import symfluence  # noqa: F401
+        from symfluence.core import _bootstrap
+        from symfluence.core.registries import R
+
+        heavy = sorted(
+            m for m in ('xarray', 'pyproj', 'geopandas', 'netCDF4', 'dask', 'jax', 'rpy2')
+            if m in sys.modules
+        )
+        before = _bootstrap._plugins_discovered
+        # Reading a plugin-populated registry triggers discovery on demand
+        summa_runner = R.runners.get('SUMMA')
+        after = _bootstrap._plugins_discovered
+        print(json.dumps({
+            'heavy': heavy,
+            'before': before,
+            'after': after,
+            'summa_found': summa_runner is not None,
+        }))
+    """)
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True,
+    ).stdout
+    import json
+    payload = json.loads(out.strip().splitlines()[-1])
+    assert payload["heavy"] == [], f"heavy modules imported eagerly: {payload['heavy']}"
+    assert payload["before"] is False, "plugin discovery ran eagerly on import symfluence"
+    assert payload["after"] is True, "plugin discovery did not trigger on R.runners.get()"
+    assert payload["summa_found"] is True

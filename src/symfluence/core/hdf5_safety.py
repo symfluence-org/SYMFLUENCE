@@ -98,14 +98,17 @@ def configure_hdf5_safety(disable_tqdm_monitor: bool = True) -> None:
         else:
             os.environ.setdefault(key, value)
 
-    # Configure xarray to minimize file caching
-    try:
-        import xarray as xr
-        xr.set_options(
-            file_cache_maxsize=1,  # Minimal file cache
-        )
-    except (ImportError, AttributeError):
-        pass  # xarray not yet imported or doesn't support this option
+    # Configure xarray to minimize file caching only if it is already loaded;
+    # importing xarray eagerly here adds ~235 ms of numpy/pandas/xarray overhead
+    # to every CLI invocation (e.g. `symfluence --version`). Callers that open
+    # NetCDF files apply the option via prepare_for_netcdf_operation().
+    if 'xarray' in sys.modules:
+        try:
+            sys.modules['xarray'].set_options(
+                file_cache_maxsize=1,  # Minimal file cache
+            )
+        except AttributeError:
+            pass
 
     # Check for conflicting HDF5 library builds (e.g. pip h5py + pip netCDF4
     # each bundling their own libhdf5).  Must run BEFORE any h5py/h5netcdf

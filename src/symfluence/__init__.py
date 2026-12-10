@@ -204,28 +204,10 @@ warnings.filterwarnings(
     category=UserWarning,
 )
 
-try:
-    import pyproj
-
-    _orig_transform = pyproj.transformer.Transformer.transform
-
-    def _warnless_transform(self, *args, **kwargs):
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message="(?s).*Conversion of an array with ndim > 0 to a scalar is deprecated.*",
-                category=DeprecationWarning,
-            )
-            return _orig_transform(self, *args, **kwargs)
-
-    pyproj.transformer.Transformer.transform = _warnless_transform
-except ImportError:
-    pass
-
 # ============================================================================
 # Unified registry bootstrap
 # Populate static registrations (delineation aliases, BMI lazy imports, etc.)
-# before model modules are imported.
+# and attach lazy seeders — plugins and model stacks load on first lookup.
 # ============================================================================
 from symfluence.core._bootstrap import bootstrap as _bootstrap_registries
 

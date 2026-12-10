@@ -20,6 +20,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 _bootstrapped = False
+_plugins_discovered = False
 
 #: Entry-point group that external packages use to register plugins.
 PLUGIN_ENTRY_POINT_GROUP = "symfluence.plugins"
@@ -33,8 +34,18 @@ PLUGIN_ENTRY_POINT_GROUP = "symfluence.plugins"
 _FAILED_PLUGIN_ENTRY_POINTS: list[tuple[str, str]] = []
 
 
+def ensure_plugins_loaded() -> None:
+    """Run entry-point plugin discovery once, on demand."""
+    global _plugins_discovered
+    if _plugins_discovered:
+        return
+    _plugins_discovered = True
+    _discover_plugins()
+
+
 def failed_plugin_entry_points() -> tuple[tuple[str, str], ...]:
     """Entry points that raised during discovery, as ``(name, value)`` pairs."""
+    ensure_plugins_loaded()
     return tuple(_FAILED_PLUGIN_ENTRY_POINTS)
 
 
@@ -77,13 +88,22 @@ def bootstrap() -> None:
     # entries appear only once some consumer happens to drain the declarations,
     # which made `R.build_instructions.get(...)` depend on what ran first.
     R.build_instructions.set_seeder(_seed_build_instructions)
-    _discover_plugins()
+
+    # Deferred: entry-point plugin discovery (in-tree models + external
+    # plugins like jhbv/droute/community services) runs on first read of any
+    # plugin-populated registry instead of eagerly at `import symfluence`.
+    # Keeps CLI startup (`--version`, `--help`) fast and free of heavy stacks
+    # (jax, geopandas, netCDF4, xarray).
+    for reg_name, reg in R.all_registries().items():
+        if reg._seeder is None and reg_name != "bmi_adapters":
+            reg.set_seeder(ensure_plugins_loaded)
 
 
 def _seed_acquisition_handlers() -> None:
     """Import the acquisition package so its handler decorators register."""
     import importlib
 
+    ensure_plugins_loaded()
     importlib.import_module("symfluence.data.acquisition")
 
 
@@ -91,6 +111,7 @@ def _seed_observation_handlers() -> None:
     """Import the observation package so its handler decorators register."""
     import importlib
 
+    ensure_plugins_loaded()
     importlib.import_module("symfluence.data.observation")
 
 
@@ -98,6 +119,7 @@ def _seed_build_instructions() -> None:
     """Drain the build-instruction modules packages have declared."""
     from symfluence.core.registries import R
 
+    ensure_plugins_loaded()
     R.build_instructions.load_modules()
 
 
@@ -116,6 +138,8 @@ def _seed_evaluators() -> None:
 def _seed_model_optimizers() -> None:
     """Import the in-tree model optimizers so their decorators register."""
     import importlib
+
+    ensure_plugins_loaded()
     importlib.import_module("symfluence.optimization.model_optimizers")
 
     # COUPLED is framework composition machinery living in core, but its
@@ -245,9 +269,9 @@ def _bootstrap_model_aliases(R: type) -> None:
     )
     for alias_key, canonical in model_aliases.items():
         for registry in component_registries:
-            # Never let an alias shadow a real registration of the same name.
-            if alias_key.upper() in registry.keys():
-                continue
+            # Registry._resolve_alias gives real registrations precedence over
+            # aliases regardless of order; avoid calling registry.keys() here
+            # so lazy seeders are not triggered at bootstrap time.
             registry.alias(alias_key, canonical)
 
 
