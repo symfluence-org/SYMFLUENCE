@@ -146,7 +146,7 @@ def test_daily_mean_if_subdaily():
 
 @pytest.mark.parametrize('model', [
     'WFLOW', 'LISFLOOD', 'PCRGLOBWB', 'CWATM', 'PRMS', 'GSFLOW', 'MHM', 'WATFLOOD',
-    'CRHM', 'VIC', 'PIHM', 'NOAHMP', 'SWAT', 'CLM', 'WRFHYDRO',
+    'CRHM', 'VIC', 'PIHM', 'NOAHMP', 'SWAT', 'CLM', 'WRFHYDRO', 'RHESSYS',
 ])
 def test_converted_workers_share_the_scoring_tail(model):
     from symfluence.core.registries import R
@@ -154,3 +154,45 @@ def test_converted_workers_share_the_scoring_tail(model):
     worker_cls = R.workers.get(model)
     assert issubclass(worker_cls, StreamflowWorker)
     assert worker_cls.calculate_metrics is StreamflowWorker.calculate_metrics
+
+
+def test_observations_are_cached_across_evaluations(tmp_path, config, monkeypatch):
+    """Repeated evaluations on the same worker reuse cached observations."""
+    worker = _Worker(_sim(), config=config)
+    calls = 0
+    orig_load = worker._streamflow_metrics.load_observations
+
+    def counting_load(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_load(*args, **kwargs)
+
+    monkeypatch.setattr(worker._streamflow_metrics, 'load_observations', counting_load)
+    m1 = worker.calculate_metrics(tmp_path, config)
+    m2 = worker.calculate_metrics(tmp_path, config)
+    assert calls == 1
+    assert m1['kge'] == pytest.approx(m2['kge'])
+
+
+def test_calculate_metrics_via_target_helper(tmp_path, config):
+    """BaseWorker.calculate_metrics_via_target delegates and handles errors."""
+    seen = {}
+
+    class _FakeTarget:
+        def __init__(self, cfg, project_dir, logger, **kw):
+            seen.update(project_dir=project_dir, kw=kw)
+
+        def calculate_metrics(self, output_dir, calibration_only=True):
+            return {'kge': 0.85, 'nse': 0.80}
+
+    worker = _Worker(_sim(), config=config)
+    out = worker.calculate_metrics_via_target(_FakeTarget, tmp_path, config, settings_dir=tmp_path)
+    assert out == {'kge': 0.85, 'nse': 0.80}
+    assert seen['kw'] == {'settings_dir': tmp_path}
+
+    class _FailingTarget:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("boom")
+
+    err = worker.calculate_metrics_via_target(_FailingTarget, tmp_path, config)
+    assert err == {'kge': worker.penalty_score}

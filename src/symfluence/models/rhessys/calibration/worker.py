@@ -18,19 +18,18 @@ from typing import Any, Dict, Optional
 import numpy as np
 import pandas as pd
 
-from symfluence.core.calibration.workers.base_worker import BaseWorker, run_worker_task
+from symfluence.core.calibration.workers.base_worker import run_worker_task
+from symfluence.core.calibration.workers.streamflow_worker import StreamflowWorker
 from symfluence.core.exceptions import ModelExecutionError
 from symfluence.core.logging_utils import log_once
-from symfluence.core.metrics import StreamflowMetrics
 from symfluence.core.mixins.config import resolve_config_value
-from symfluence.core.modeling.utilities.periods import split_period
 from symfluence.core.path_resolver import resolve_install_executable
 from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
 
 
 @R.workers.add('RHESSys')
-class RHESSysWorker(BaseWorker):
+class RHESSysWorker(StreamflowWorker):
     """
     Worker for RHESSys model calibration.
 
@@ -50,9 +49,6 @@ class RHESSysWorker(BaseWorker):
             logger: Logger instance
         """
         super().__init__(config, logger)
-
-    # Shared utilities
-    _streamflow_metrics = StreamflowMetrics()
 
     def apply_parameters(
         self,
@@ -792,190 +788,80 @@ class RHESSysWorker(BaseWorker):
         if files_removed > 0:
             self.logger.debug(f"Cleaned up {files_removed} stale RHESSys output files from {output_dir}")
 
-    def calculate_metrics(
+    def read_simulated_streamflow(
         self,
         output_dir: Path,
         config: Dict[str, Any],
         **kwargs
-    ) -> Dict[str, Any]:
-        """
-        Calculate metrics from RHESSys output.
+    ) -> Optional[pd.Series]:
+        """Read simulated RHESSys daily discharge (m3/s), auto-trimming spinup if no period is set."""
+        sim_dir = Path(kwargs.get('sim_dir', output_dir))
+        experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, 'run_1', 'EXPERIMENT_ID')
+        possible_paths = [
+            sim_dir / 'rhessys_basin.daily',
+            sim_dir / 'simulations' / experiment_id / 'RHESSys' / 'rhessys_basin.daily',
+        ]
+        sim_file = next((p for p in possible_paths if p.exists()), None)
+        if sim_file is None:
+            found = list(sim_dir.glob('**/rhessys_basin.daily'))
+            sim_file = found[0] if found else None
+        if sim_file is None:
+            raise ModelExecutionError(f"rhessys_basin.daily not found in {sim_dir}")
 
-        Args:
-            output_dir: Directory containing model outputs
-            config: Configuration dictionary
-            **kwargs: Additional arguments
+        sim_df = pd.read_csv(sim_file, sep=r'\s+', header=0)
+        self.logger.debug(f"Read {len(sim_df)} rows from {sim_file}")
 
-        Returns:
-            Dictionary of metric names to values
-        """
-        try:
-            # Get simulation directory
-            sim_dir = Path(kwargs.get('sim_dir', output_dir))
+        # Prefer unrouted 'streamflow' for lumped calibration; fall back to 'routedstreamflow'.
+        if 'streamflow' in sim_df.columns:
+            streamflow_mm = sim_df['streamflow'].values
+        elif 'routedstreamflow' in sim_df.columns:
+            streamflow_mm = sim_df['routedstreamflow'].values
+        else:
+            raise ModelExecutionError("No streamflow column found in basin.daily")
 
-            # Read RHESSys output - robustly locate the file
-            # RHESSys produces output in a nested structure: [sim_dir]/simulations/[experiment_id]/RHESSys/
-            experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, 'run_1', 'EXPERIMENT_ID')
-            possible_paths = [
-                sim_dir / 'rhessys_basin.daily',
-                sim_dir / 'simulations' / experiment_id / 'RHESSys' / 'rhessys_basin.daily',
-            ]
-
-            sim_file = None
-            for path in possible_paths:
-                if path.exists():
-                    sim_file = path
-                    break
-
-            if not sim_file:
-                # Last resort: try recursive glob
-                found = list(sim_dir.glob('**/rhessys_basin.daily'))
-                if found:
-                    sim_file = found[0]
-
-            if not sim_file:
-                self.logger.error(f"rhessys_basin.daily not found in {sim_dir}")
-                return {'kge': self.penalty_score, 'error': 'rhessys_basin.daily not found'}
-
-            sim_df = pd.read_csv(sim_file, sep=r'\s+', header=0)
-            self.logger.debug(f"Read {len(sim_df)} rows from {sim_file}")
-
-            # Get streamflow in mm/day
-            # Use unrouted 'streamflow' for calibration. The 'routedstreamflow'
-            # column applies a gamma-function routing that artificially damps
-            # peak flows in single-patch (lumped) models where there is no
-            # spatial network to route through. This causes low variability
-            # ratio (alpha) in KGE. For distributed models, routedstreamflow
-            # would be more appropriate but for lumped calibration, the raw
-            # hillslope streamflow is the correct signal.
-            if 'streamflow' in sim_df.columns:
-                streamflow_mm = sim_df['streamflow'].values
-            elif 'routedstreamflow' in sim_df.columns:
-                streamflow_mm = sim_df['routedstreamflow'].values
-            else:
-                self.logger.error("No streamflow column found in basin.daily")
-                return {'kge': self.penalty_score, 'error': 'No streamflow column'}
-
-            # Convert to m³/s using catchment area from shared utility
-            domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
-            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
-            project_dir = data_dir / f'domain_{domain_name}'
-
-            # Cache catchment area to avoid repeated shapefile reads
-            cache_key = f"_cached_area_{domain_name}"
-            if hasattr(self, cache_key):
-                area_km2 = getattr(self, cache_key)
-            else:
-                area_km2 = self._streamflow_metrics.get_catchment_area(
-                    config, project_dir, domain_name, source='shapefile'
-                )
-                setattr(self, cache_key, area_km2)
-                self.logger.debug(f"Cached catchment area: {area_km2:.2f} km²")
-            area_m2 = area_km2 * 1e6  # Convert km² to m²
-
-            # Q (m³/s) = Q (mm/day) * area (m²) / 86400 / 1000
-            streamflow_m3s = streamflow_mm * area_m2 / 86400 / 1000
-
-            # Check for NaN values in simulation
-            nan_count = pd.isna(streamflow_m3s).sum()
-            if nan_count > 0:
-                log_once(
-                    self.logger, logging.WARNING,
-                    key='rhessys-output-nan',
-                    message=f"RHESSys output contains {nan_count} NaN values out of {len(streamflow_m3s)} timesteps",
-                )
-
-            # Check for zero discharge (model didn't produce runoff)
-            if streamflow_m3s.sum() == 0:
-                log_once(
-                    self.logger, logging.WARNING,
-                    key='rhessys-zero-streamflow',
-                    message="RHESSys simulation produced zero streamflow - check model parameters",
-                )
-                return {'kge': self.penalty_score, 'error': 'Zero streamflow from model'}
-
-            # Create dates
-            sim_dates = pd.to_datetime(
-                sim_df.apply(
-                    lambda r: f"{int(r['year'])}-{int(r['month']):02d}-{int(r['day']):02d}",
-                    axis=1
-                )
+        project_dir, domain_name = self._project_location(config)
+        cache_key = f"_cached_area_{domain_name}"
+        if hasattr(self, cache_key):
+            area_km2 = getattr(self, cache_key)
+        else:
+            area_km2 = self._streamflow_metrics.get_catchment_area(
+                config, project_dir, domain_name, source='shapefile'
             )
-            sim_series = pd.Series(streamflow_m3s, index=sim_dates)
+            setattr(self, cache_key, area_km2)
+            self.logger.debug(f"Cached catchment area: {area_km2:.2f} km²")
 
-            # Load observations - cache to avoid repeated CSV reads
-            obs_cache_key = f"_cached_obs_{domain_name}"
-            if hasattr(self, obs_cache_key):
-                obs_values, obs_index = getattr(self, obs_cache_key)
-            else:
-                obs_values, obs_index = self._streamflow_metrics.load_observations(
-                    config, project_dir, domain_name, resample_freq='D'
-                )
-                if obs_values is not None:
-                    setattr(self, obs_cache_key, (obs_values, obs_index))
-                    self.logger.debug(f"Cached {len(obs_values)} observations")
-            if obs_values is None:
-                self.logger.error("Observations not found for metric calculation")
-                return {'kge': self.penalty_score, 'error': 'Observations not found'}
+        streamflow_m3s = streamflow_mm * (area_km2 * 1e6) / 86400 / 1000
 
-            obs_series = pd.Series(obs_values, index=obs_index)
+        nan_count = int(pd.isna(streamflow_m3s).sum())
+        if nan_count > 0:
+            log_once(
+                self.logger, logging.WARNING,
+                key='rhessys-output-nan',
+                message=f"RHESSys output contains {nan_count} NaN values out of {len(streamflow_m3s)} timesteps",
+            )
+        if streamflow_m3s.sum() == 0:
+            log_once(
+                self.logger, logging.WARNING,
+                key='rhessys-zero-streamflow',
+                message="RHESSys simulation produced zero streamflow - check model parameters",
+            )
+            raise ModelExecutionError("Zero streamflow from model")
 
-            # Align and calculate metrics
-            try:
-                # Parse calibration period if specified
-                calib_period_tuple = None
-                calib_period_str = resolve_config_value(config, lambda: config.domain.calibration_period, '', 'CALIBRATION_PERIOD')
-                if calib_period_str:
-                    try:
-                        calib_period_tuple = split_period(calib_period_str, strict=True)
-                    except (ValueError, IndexError) as e:
-                        log_once(self.logger, logging.WARNING, key='rhessys-calib-period-parse',
-                                 message=f"Could not parse calibration period '{calib_period_str}': {e}")
+        sim_dates = pd.to_datetime(sim_df[['year', 'month', 'day']])
+        sim_series = pd.Series(streamflow_m3s, index=sim_dates)
 
-                # Auto-exclude spinup: if no calibration period is set, skip the
-                # first year of simulation to avoid initial condition transients
-                if calib_period_tuple is None and len(sim_dates) > 365:
-                    spinup_days = int(config.get('RHESSYS_SPINUP_DAYS', 365))
-                    spinup_end = sim_dates.min() + pd.Timedelta(days=spinup_days)
-                    calib_period_tuple = (
-                        spinup_end.strftime('%Y-%m-%d'),
-                        sim_dates.max().strftime('%Y-%m-%d')
-                    )
-                    log_once(
-                        self.logger, logging.INFO,
-                        key='rhessys-auto-spinup',
-                        message=(
-                            f"No CALIBRATION_PERIOD set; auto-excluding {spinup_days}-day spinup. "
-                            f"Evaluating from {calib_period_tuple[0]} to {calib_period_tuple[1]}"
-                        ),
-                    )
+        # Auto-exclude spinup when no CALIBRATION_PERIOD / explicit period is configured
+        if self.scoring_period(config, **kwargs) is None and len(sim_dates) > 365:
+            spinup_days = int(resolve_config_value(config, lambda: None, 365, 'RHESSYS_SPINUP_DAYS') or 365)
+            spinup_end = sim_dates.min() + pd.Timedelta(days=spinup_days)
+            sim_series = sim_series.loc[sim_series.index >= spinup_end]
+            log_once(
+                self.logger, logging.INFO,
+                key='rhessys-auto-spinup',
+                message=f"No CALIBRATION_PERIOD set; auto-excluding {spinup_days}-day spinup.",
+            )
 
-                # Let StreamflowMetrics handle alignment and period filtering
-                obs_aligned, sim_aligned = self._streamflow_metrics.align_timeseries(
-                    sim_series, obs_series, calibration_period=calib_period_tuple
-                )
-
-                # Log streamflow statistics for diagnostics
-                self.logger.debug(
-                    f"RHESSys metrics: n={len(obs_aligned)}, "
-                    f"obs_mean={np.nanmean(obs_aligned):.2f}, obs_std={np.nanstd(obs_aligned):.2f}, "
-                    f"sim_mean={np.nanmean(sim_aligned):.2f}, sim_std={np.nanstd(sim_aligned):.2f}"
-                )
-
-                results = self._streamflow_metrics.calculate_metrics(
-                    obs_aligned, sim_aligned, metrics=self._requested_metrics(config)
-                )
-                return results
-
-            except ValueError as e:
-                self.logger.error(f"Alignment error: {e}")
-                return {'kge': self.penalty_score, 'error': str(e)}
-
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error calculating RHESSys metrics: {e}", exc_info=True)
-            import traceback
-            self.logger.error(traceback.format_exc())
-            return {'kge': self.penalty_score}
+        return sim_series
 
     @staticmethod
     def evaluate_worker_function(task_data: Dict[str, Any]) -> Dict[str, Any]:

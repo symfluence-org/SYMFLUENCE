@@ -394,6 +394,33 @@ class BaseWorker(ABC):
         """
         pass
 
+    def calculate_metrics_via_target(
+        self,
+        target_cls: Any,
+        output_dir: Path,
+        config: Dict[str, Any],
+        *,
+        label: Optional[str] = None,
+        calibration_only: bool = True,
+        **target_kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Shared target-delegating metric calculation for workers backed by a CalibrationTarget."""
+        model_label = label or type(self).__name__.removesuffix('Worker')
+        try:
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
+            domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
+            project_dir = data_dir / f"domain_{domain_name}"
+
+            target = target_cls(config, project_dir, self.logger, **target_kwargs)
+            metrics = target.calculate_metrics(output_dir, calibration_only=calibration_only)
+            if metrics:
+                return metrics
+            self.logger.warning(f"{model_label} calibration target returned empty metrics")
+            return {'kge': self.penalty_score}
+        except Exception as e:  # noqa: BLE001 — calibration resilience
+            self.logger.error(f"Error calculating {model_label} metrics via target: {e}", exc_info=True)
+            return {'kge': self.penalty_score}
+
     @abstractmethod
     def calculate_metrics(
         self,

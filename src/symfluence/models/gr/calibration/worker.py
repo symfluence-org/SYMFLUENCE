@@ -148,56 +148,9 @@ class GRWorker(BaseWorker):
         config: Dict[str, Any],
         **kwargs
     ) -> Dict[str, Any]:
-        """
-        Calculate performance metrics from GR model output.
-
-        Uses GRStreamflowTarget to extract simulated streamflow, align with
-        observations, and calculate performance metrics (KGE, NSE, RMSE, MAE).
-
-        Args:
-            output_dir: Path to directory containing GR model output
-            config: Configuration dictionary with observation settings
-            **kwargs: Additional arguments (unused)
-
-        Returns:
-            Dictionary of metric names to values, e.g.:
-            {'kge': 0.75, 'nse': 0.72, 'rmse': 10.5, 'mae': 8.2}
-            Returns {'kge': penalty_score} if calculation fails
-
-        Note:
-            - Automatically filters to calibration period specified in config
-            - Handles unit conversions (mm/day to cms if needed)
-            - Returns penalty score (-9999) if metrics cannot be calculated
-            - Primary metric (KGE) used for optimization objective
-        """
-        try:
-            from symfluence.models.gr.calibration.targets import GRStreamflowTarget
-
-            # Resolve project directory
-            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
-            domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
-            project_dir = data_dir / f"domain_{domain_name}"
-
-            # Initialize target
-            target = GRStreamflowTarget(config, project_dir, self.logger)
-
-            # Calculate metrics (handles period filtering and unit conversion internally)
-            metrics = target.calculate_metrics(
-                output_dir,
-                calibration_only=True
-            )
-
-            if metrics:
-                return metrics
-            else:
-                self.logger.warning("GR calibration target returned empty metrics")
-                return {'kge': self.penalty_score}
-
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error calculating GR metrics via target: {e}", exc_info=True)
-            import traceback
-            self.logger.debug(f"Traceback: {traceback.format_exc()}")
-            return {'kge': self.penalty_score}
+        """Calculate performance metrics from GR model output via GRStreamflowTarget."""
+        from symfluence.models.gr.calibration.targets import GRStreamflowTarget
+        return self.calculate_metrics_via_target(GRStreamflowTarget, output_dir, config, label='GR')
 
     @staticmethod
     def evaluate_worker_function(task_data: Dict[str, Any]) -> Dict[str, Any]:

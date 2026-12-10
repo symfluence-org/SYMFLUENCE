@@ -165,32 +165,12 @@ class CLMParFlowWorker(BaseWorker):
         config: Dict[str, Any],
         **kwargs,
     ) -> Dict[str, Any]:
-        """Calculate performance metrics from CLMParFlow output."""
-        try:
-            from .targets import CLMParFlowStreamflowTarget
-
-            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
-            domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
-            project_dir = data_dir / f"domain_{domain_name}"
-
-            settings_dir = kwargs.get('settings_dir')
-            target = CLMParFlowStreamflowTarget(
-                config, project_dir, self.logger,
-                settings_dir=settings_dir,
-            )
-            metrics = target.calculate_metrics(output_dir, calibration_only=True)
-
-            if metrics:
-                return metrics
-            else:
-                self.logger.warning("CLMParFlow target returned empty metrics")
-                return {'kge': self.penalty_score}
-
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error calculating CLMParFlow metrics: {e}", exc_info=True)
-            import traceback
-            self.logger.debug(traceback.format_exc())
-            return {'kge': self.penalty_score}
+        """Calculate performance metrics from CLMParFlow output via CLMParFlowStreamflowTarget."""
+        from .targets import CLMParFlowStreamflowTarget
+        return self.calculate_metrics_via_target(
+            CLMParFlowStreamflowTarget, output_dir, config,
+            label='CLMParFlow', settings_dir=kwargs.get('settings_dir'),
+        )
 
     @staticmethod
     def evaluate_worker_function(task_data: Dict[str, Any]) -> Dict[str, Any]:

@@ -129,6 +129,30 @@ class StreamflowWorker(BaseWorker):
     def _failed(self, reason: str) -> Dict[str, Any]:
         return {'kge': self.penalty_score, 'error': reason}
 
+    def _load_observations_cached(
+        self,
+        config: Dict[str, Any],
+        project_dir: Path,
+        domain_name: Optional[str],
+    ) -> Tuple[Any, Any]:
+        """Load observed streamflow once per worker instance for a given project/config."""
+        obs_path = resolve_config_value(
+            config, lambda: config.paths.observations_path, 'default', 'OBSERVATIONS_PATH'
+        )
+        cache_key = (str(project_dir), domain_name, str(obs_path), self.OBSERVATION_FREQUENCY)
+        cache = getattr(self, '_obs_cache', None)
+        if cache is None:
+            cache = {}
+            self._obs_cache = cache
+        if cache_key in cache:
+            return cache[cache_key]
+        obs_values, obs_index = self._streamflow_metrics.load_observations(
+            config, project_dir, domain_name, resample_freq=self.OBSERVATION_FREQUENCY
+        )
+        if obs_values is not None:
+            cache[cache_key] = (obs_values, obs_index)
+        return obs_values, obs_index
+
     def calculate_metrics(
         self,
         output_dir: Path,
@@ -145,8 +169,8 @@ class StreamflowWorker(BaseWorker):
                 return self._failed('No streamflow data')
 
             project_dir, domain_name = self._project_location(config)
-            obs_values, obs_index = self._streamflow_metrics.load_observations(
-                config, project_dir, domain_name, resample_freq=self.OBSERVATION_FREQUENCY
+            obs_values, obs_index = self._load_observations_cached(
+                config, project_dir, domain_name
             )
             if obs_values is None:
                 return self._failed('No observations')
