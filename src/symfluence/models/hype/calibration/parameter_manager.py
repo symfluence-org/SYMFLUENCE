@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from symfluence.core.calibration.parameters.base_parameter_manager import BaseParameterManager
 from symfluence.core.calibration.parameters.parameter_bounds_registry import get_hype_bounds
+from symfluence.core.exceptions import ConfigurationError
 from symfluence.core.mixins.config import resolve_config_value
 from symfluence.core.registries import R
 
@@ -116,6 +117,12 @@ class HYPEParameterManager(BaseParameterManager):
         config_bounds = self._get_config_value(lambda: self.config.model.hype.param_bounds, default={}, dict_key='HYPE_PARAM_BOUNDS')
         if config_bounds:
             self._apply_config_bounds_override(bounds, config_bounds)
+        missing = [name for name in self.hype_params if name not in bounds]
+        if missing:
+            raise ConfigurationError(
+                f"No calibration bounds for requested HYPE parameters: {missing}. "
+                "Register their bounds or supply HYPE_PARAM_BOUNDS."
+            )
         return bounds
 
     @property

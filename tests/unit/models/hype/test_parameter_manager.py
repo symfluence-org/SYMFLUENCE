@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from symfluence.core.exceptions import ConfigurationError
 from symfluence.models.hype.calibration.parameter_manager import HYPEParameterManager
 
 
@@ -56,6 +57,33 @@ class TestHYPEParameterManager:
         manager = HYPEParameterManager(hype_config, logger, temp_dir)
         param_names = manager._get_parameter_names()
         assert param_names == ['ttmp', 'cmlt', 'cevp', 'lp', 'rrcs1']
+
+    def test_outlet_lake_parameters_survive_calibration(self, hype_config, logger, temp_dir):
+        """Requested lake ratings must reach par.txt rather than be dropped for missing bounds."""
+        hype_config['HYPE_PARAMS_TO_CALIBRATE'] = 'gratk,gratp'
+        manager = HYPEParameterManager(hype_config, logger, temp_dir)
+        settings = temp_dir / 'par.txt'
+        settings.write_text('gratk\t100.0\ngratp\t1.5\n')
+        manager.par_file_path = settings
+        params = {'gratk': 30.0, 'gratp': 2.0}
+        trial = manager.denormalize_parameters(manager.normalize_parameters(params))
+        assert trial == pytest.approx(params)
+        assert manager.param_bounds['gratk']['transform'] == 'log'
+        assert manager.update_model_files(trial)
+        lines = dict(line.split() for line in settings.read_text().splitlines())
+        assert {k: float(v) for k, v in lines.items()} == pytest.approx(params)
+
+    def test_missing_bounds_fail_instead_of_silently_skipping(self, hype_config, logger, temp_dir):
+        hype_config['HYPE_PARAMS_TO_CALIBRATE'] = 'unregistered_rating'
+        manager = HYPEParameterManager(hype_config, logger, temp_dir)
+        with pytest.raises(ConfigurationError, match='unregistered_rating'):
+            manager.denormalize_parameters([0.5])
+
+    def test_explicit_custom_bounds_allow_additional_parameters(self, hype_config, logger, temp_dir):
+        hype_config['HYPE_PARAMS_TO_CALIBRATE'] = 'custom_rating'
+        hype_config['HYPE_PARAM_BOUNDS'] = {'custom_rating': [1.0, 3.0]}
+        manager = HYPEParameterManager(hype_config, logger, temp_dir)
+        assert manager.denormalize_parameters([0.5]) == {'custom_rating': 2.0}
 
     def test_load_bounds(self, hype_config, logger, temp_dir):
         """Test that parameter bounds can be loaded from registry."""

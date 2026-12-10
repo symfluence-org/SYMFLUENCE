@@ -70,3 +70,55 @@ def test_worker_excludes_precip_mult_from_trial_params(tmp_path):
 
 def test_split_forcing_params():
     assert split_forcing_params(['k_soil', 'precip_mult']) == (['k_soil'], ['precip_mult'])
+
+
+def _with_elevation(tmp_path, z=(500., 1000., 1500.), area=(1., 1., 2.)):
+    settings, forcing = _domain(tmp_path)
+    for name in ['a.nc', 'b.nc']:
+        with nc.Dataset(forcing / name, 'r+') as ds:
+            ds.createVariable('hruId', 'i4', ('hru',))[:] = [3, 1, 2]  # forcing order differs from attributes
+    with nc.Dataset(settings / 'attributes.nc', 'w') as ds:
+        ds.createDimension('hru', 3)
+        ds.createVariable('hruId', 'i4', ('hru',))[:] = [1, 2, 3]
+        ds.createVariable('elevation', 'f8', ('hru',))[:] = z
+        ds.createVariable('HRUarea', 'f8', ('hru',))[:] = area
+    fm = settings / 'fileManager.txt'
+    fm.write_text(fm.read_text() + "attributeFile        'attributes.nc'\n")
+    return settings, forcing
+
+
+def test_elevation_gradient_tilts_by_hru_elevation(tmp_path):
+    settings, forcing = _with_elevation(tmp_path)
+    original, _ = _ppt(forcing / 'a.nc')
+    assert apply_precip_multiplier(settings, 1.2, elev_grad=-0.4)
+    z_mean = (500 + 1000 + 2 * 1500) / 4  # area-weighted, 1125 m
+    z_by_forcing_order = np.array([1500., 500., 1000.])  # hruId 3, 1, 2
+    expected = 1.2 * (1 - 0.4 * (z_by_forcing_order - z_mean) / 1000)
+    np.testing.assert_allclose(_ppt(tmp_path / SCALED_DIR_NAME / 'a.nc')[0], original * expected)
+    # Changing only the gradient must rewrite the scaled files; zero gradient restores the uniform factor.
+    assert apply_precip_multiplier(settings, 1.2, elev_grad=0.0)
+    np.testing.assert_allclose(_ppt(tmp_path / SCALED_DIR_NAME / 'a.nc')[0], original * 1.2)
+
+
+def test_elevation_gradient_factor_is_clipped(tmp_path):
+    settings, forcing = _with_elevation(tmp_path, z=(0., 0., 5000.))
+    original, _ = _ppt(forcing / 'a.nc')
+    assert apply_precip_multiplier(settings, 1.0, elev_grad=-0.6)
+    scaled = _ppt(tmp_path / SCALED_DIR_NAME / 'a.nc')[0]
+    np.testing.assert_allclose(scaled[1:, 0] / original[1:, 0], 0.25)  # hruId 3 at 5000 m: 1 - 0.6 * 2.5 < 0.25
+
+
+def test_worker_applies_gradient_without_trial_params(tmp_path):
+    settings, forcing = _with_elevation(tmp_path)
+    original, _ = _ppt(forcing / 'b.nc')
+    debug = {'errors': [], 'files_checked': []}
+    assert _apply_parameters_worker({'precip_mult': np.array([1.0]), 'precip_elev_grad': np.array([0.2])},
+                                    {'config': {}}, settings, logging.getLogger('test'), debug)
+    scaled = _ppt(tmp_path / SCALED_DIR_NAME / 'b.nc')[0]
+    assert scaled[:, 0].sum() > original[:, 0].sum()  # highest HRU gets more with a positive gradient
+    assert not (settings / 'trialParams.nc').exists()
+
+
+def test_split_forcing_params_includes_gradient():
+    assert split_forcing_params(['k_soil', 'precip_elev_grad', 'precip_mult']) == (
+        ['k_soil'], ['precip_elev_grad', 'precip_mult'])

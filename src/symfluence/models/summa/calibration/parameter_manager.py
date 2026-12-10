@@ -28,6 +28,7 @@ from symfluence.core.registries import R
 from .forcing_scaling import (
     FORCING_PARAM_BOUNDS,
     FORCING_PARAM_DEFAULTS,
+    PRECIP_GRAD_PARAM,
     PRECIP_MULT_PARAM,
     apply_precip_multiplier,
     split_forcing_params,
@@ -589,13 +590,19 @@ class SUMMAParameterManager(BaseParameterManager):
         try:
             success = True
             success = success and self._generate_trial_params_file(params)
-            if PRECIP_MULT_PARAM in forcing_values:
+            if forcing_values:
                 file_manager = self._get_config_value(
                     lambda: self.config.model.summa.filemanager,
+                    default='fileManager.txt',
                     dict_key='SETTINGS_SUMMA_FILEMANAGER',
                 )
                 success = success and apply_precip_multiplier(
-                    self.settings_dir, forcing_values[PRECIP_MULT_PARAM], self.logger, file_manager)
+                    self.settings_dir,
+                    forcing_values.get(PRECIP_MULT_PARAM, 1.0),
+                    self.logger,
+                    file_manager,
+                    elev_grad=forcing_values.get(PRECIP_GRAD_PARAM, 0.0),
+                )
             if self.depth_params:
                 success = success and self._update_soil_depths(params)
             if self.mizuroute_params:

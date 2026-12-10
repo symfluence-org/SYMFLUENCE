@@ -414,6 +414,11 @@ def _evaluate_parameters_worker(task_data: Dict) -> Dict:
                 config = task_data['config']
                 if resolve_config_value(config, lambda: config.model.summa.glacier_mb_observations, None, 'SUMMA_GLACIER_MB_OBSERVATIONS'):
                     metrics.update(_glacier_constraint(summa_dir, config))
+                composite_weights = resolve_config_value(config, lambda: config.optimization.composite_metric, None, 'COMPOSITE_METRIC') or {}
+                if str(task_data['target_metric']).upper() == 'COMPOSITE' and \
+                        any(str(k).upper() == 'REGIME_SCORE' for k in composite_weights):
+                    metrics.update(_regime_constraint(mizuroute_dir if needs_routing else summa_dir,
+                                                      config, logger, task_data.get('project_dir')))
 
                 # Extract target metric
                 target_metric = task_data['target_metric']
@@ -512,6 +517,62 @@ def _glacier_constraint(summa_dir, config: Dict) -> Dict[str, float]:
                              ))
     result['GLACIER_SCORE'] = result['glacier_score']
     return result
+
+
+REGIME_ERROR_SCALE = 0.2  # RMS relative monthly-volume error that scores 0
+
+
+def regime_score(sim, obs, period, scale: float = REGIME_ERROR_SCALE) -> Dict[str, float]:
+    """Flow-regime score: ``1 - RMS/scale`` of the relative error in the 12 monthly mean flows.
+
+    Monthly means are pooled over the calibration period (days with both series only),
+    so the score targets the seasonal distribution of volume, which KGE leaves free
+    to trade between seasons. 1 is a perfect regime, 0 an RMS error of ``scale``;
+    ``REGIME_RMS`` and ``REGIME_RATIO_<m>`` are reported.
+    """
+    import pandas as pd
+
+    sim = sim.copy()
+    obs = obs.copy()
+    sim.index = pd.to_datetime(sim.index)
+    obs.index = pd.to_datetime(obs.index)
+    if sim.index.tz is not None:
+        sim.index = sim.index.tz_localize(None)
+    if obs.index.tz is not None:
+        obs.index = obs.index.tz_localize(None)
+    sim = sim.resample('D').mean()
+    obs = obs.resample('D').mean()
+    start, end = (pd.Timestamp(period[0]), pd.Timestamp(period[1])) if period and period[0] else (None, None)
+    both = pd.concat({'sim': sim, 'obs': obs}, axis=1).dropna()
+    if start is not None:
+        both = both[(both.index >= start) & (both.index <= end + pd.Timedelta(days=1))]
+    clim = both.groupby(both.index.month).mean()
+    if len(clim) < 12 or (clim['obs'] <= 0).any():
+        raise EvaluationError(f'REGIME_SCORE needs all 12 months with positive observed flow; got {len(clim)}')
+    ratio = clim['sim'] / clim['obs']
+    rms = float(np.sqrt(np.mean((ratio - 1) ** 2)))
+    result = {'REGIME_SCORE': 1 - rms / scale, 'REGIME_RMS': rms}
+    result.update({f'REGIME_RATIO_{int(m):02d}': float(r) for m, r in ratio.items()})
+    return result
+
+
+def _regime_constraint(output_dir, config, logger, project_dir) -> Dict[str, float]:
+    """REGIME_SCORE for the calibration period from the routed (or SUMMA) streamflow."""
+    from symfluence.core.calibration.targets import create_calibration_target
+
+    if project_dir is None:
+        data_dir = resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR')
+        domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
+        project_dir = Path(data_dir) / f"domain_{domain_name}"
+    target = create_calibration_target('streamflow', config, Path(project_dir), logger)
+    files = target.get_simulation_files(Path(output_dir))
+    if not files:
+        raise EvaluationError(f'REGIME_SCORE: no simulation files in {output_dir}')
+    sim = target.extract_simulated_data(files)
+    obs = target._load_observed_data()
+    if sim is None or obs is None:
+        raise EvaluationError('REGIME_SCORE: simulated or observed streamflow missing')
+    return regime_score(sim, obs, target.calibration_period)
 
 
 def _composite_score(metrics: Dict, weights: Dict[str, float]) -> float:

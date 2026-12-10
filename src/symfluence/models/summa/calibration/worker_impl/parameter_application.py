@@ -17,7 +17,7 @@ from typing import Dict, List, Optional
 
 from symfluence.core.mixins.config import resolve_config_value
 
-from ..forcing_scaling import PRECIP_MULT_PARAM, apply_precip_multiplier
+from ..forcing_scaling import FORCING_PARAMS, PRECIP_GRAD_PARAM, PRECIP_MULT_PARAM, apply_precip_multiplier
 from ..parameter_files import (
     has_depth_params,
     resolve_settings_file_names,
@@ -69,9 +69,10 @@ def _apply_parameters_worker(params: Dict, task_data: Dict, settings_dir: Path, 
                 return False
 
         # 3. Rescale forcing precipitation (pseudo-parameter, not in trialParams)
-        if PRECIP_MULT_PARAM in params:
+        if any(p in params for p in FORCING_PARAMS):
             file_manager = resolve_config_value(config, lambda: config.model.summa.filemanager, None, 'SETTINGS_SUMMA_FILEMANAGER') or 'fileManager.txt'
-            if not apply_precip_multiplier(settings_dir, params[PRECIP_MULT_PARAM], logger, file_manager):
+            if not apply_precip_multiplier(settings_dir, params.get(PRECIP_MULT_PARAM, 1.0), logger, file_manager,
+                                           elev_grad=params.get(PRECIP_GRAD_PARAM, 0.0)):
                 debug_info['errors'].append(f"Failed to apply {PRECIP_MULT_PARAM}")
                 return False
 
