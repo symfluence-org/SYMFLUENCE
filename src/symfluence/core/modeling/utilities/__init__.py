@@ -18,6 +18,7 @@ from .base_topology_generator import BaseTopologyGenerator, TopologyData
 from .data_quality_handler import DataQualityHandler
 from .dataset_alignment_manager import DatasetAlignmentManager, align_forcing_datasets
 from .forcing_data_processor import ForcingDataProcessor
+from .forcing_repair import NOLEAP_CALENDARS, STANDARD_CALENDARS, ForcingRepairMixin
 from .periods import parse_period, split_period, to_pydatetime
 from .routing_decider import RoutingDecider
 from .runoff_loader import (
@@ -31,6 +32,9 @@ from .time_window_manager import TimeWindowManager
 
 __all__ = [
     'ForcingDataProcessor',
+    'ForcingRepairMixin',
+    'STANDARD_CALENDARS',
+    'NOLEAP_CALENDARS',
     'DataQualityHandler',
     'DatasetAlignmentManager',
     'BaseForcingProcessor',
