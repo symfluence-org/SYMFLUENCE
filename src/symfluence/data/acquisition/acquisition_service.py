@@ -120,12 +120,38 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Tuple, Union
 
 from symfluence.core.mixins import ConfigurableMixin
+from symfluence.core.mixins.project import resolve_data_subdir as resolve_data_subdir
 from symfluence.core.modeling.variable_utils import VariableHandler
+from symfluence.data.acquisition.cloud_downloader import (
+    CloudForcingDownloader as CloudForcingDownloader,
+)
+from symfluence.data.acquisition.cloud_downloader import (
+    check_cloud_access_availability as check_cloud_access_availability,
+)
 from symfluence.data.acquisition.coordinators import (
     AttributeAcquisitionMixin,
     EMEarthAcquisitionMixin,
     ForcingAcquisitionMixin,
     ObservationAcquisitionMixin,
+)
+from symfluence.data.acquisition.maf_pipeline import (
+    datatoolRunner as datatoolRunner,
+)
+from symfluence.data.acquisition.maf_pipeline import (
+    gistoolRunner as gistoolRunner,
+)
+from symfluence.data.acquisition.registry import (
+    AcquisitionRegistry as AcquisitionRegistry,
+)
+from symfluence.data.acquisition.request_planning import (
+    expected_forcing_times as expected_forcing_times,
+)
+from symfluence.data.acquisition.request_planning import (
+    forcing_request_facts as forcing_request_facts,
+)
+from symfluence.data.cache import RawForcingCache as RawForcingCache
+from symfluence.geospatial.raster_utils import (
+    calculate_landcover_mode as calculate_landcover_mode,
 )
 
 if TYPE_CHECKING:
