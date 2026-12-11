@@ -52,6 +52,6 @@ def test_build_recipe_passes_bash_syntax_check(recipe: Path):
 def test_migrated_build_instructions_resolve_through_registry(tool: str):
     provider = R.build_instructions.get(tool)
     assert provider is not None
-    spec = provider()
+    spec = provider() if callable(provider) else provider
     assert isinstance(spec, dict)
     assert spec.get("build_commands"), f"{tool} returned empty build_commands"

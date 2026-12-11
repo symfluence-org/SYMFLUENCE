@@ -251,6 +251,7 @@ class TestPluginKeysAccepted:
             assert find_unknown_keys({"FAKEVALPLUGIN_EXE": "y"}, known) == []
         finally:
             R.config_schemas.remove("FAKEVALPLUGIN")
+            R.config_adapters.remove("FAKEVALPLUGIN")
             transformers._AUTO_GENERATED_MAP = None
 
 

@@ -62,11 +62,15 @@ def test_import_does_not_eagerly_load_heavy_stacks_or_plugins():
         # Reading a plugin-populated registry triggers discovery on demand
         summa_runner = R.runners.get('SUMMA')
         after = _bootstrap._plugins_discovered
+        # Importing xarray later must still get file_cache_maxsize=1 via hook
+        import xarray as xr
+        cache_maxsize = xr.core.options.OPTIONS.get('file_cache_maxsize')
         print(json.dumps({
             'heavy': heavy,
             'before': before,
             'after': after,
             'summa_found': summa_runner is not None,
+            'cache_maxsize': cache_maxsize,
         }))
     """)
     out = subprocess.run(
@@ -78,3 +82,4 @@ def test_import_does_not_eagerly_load_heavy_stacks_or_plugins():
     assert payload["before"] is False, "plugin discovery ran eagerly on import symfluence"
     assert payload["after"] is True, "plugin discovery did not trigger on R.runners.get()"
     assert payload["summa_found"] is True
+    assert payload["cache_maxsize"] == 1

@@ -29,6 +29,8 @@ Usage:
 from __future__ import annotations
 
 import gc
+import importlib.abc
+import importlib.util
 import json
 import logging
 import os
@@ -68,6 +70,42 @@ THREAD_ENV_VARS: Dict[str, str] = {
 hdf5_library_conflict: bool = False
 
 
+def _apply_xarray_file_cache_limit(xr_module) -> None:
+    """Apply minimal xarray file cache size to prevent HDF5/Windows file locks."""
+    try:
+        xr_module.set_options(file_cache_maxsize=1)
+    except AttributeError:
+        pass
+
+
+class _XarrayOptionsFinder(importlib.abc.MetaPathFinder):
+    """One-shot import hook that configures xarray file caching on first import."""
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname != 'xarray':
+            return None
+        try:
+            sys.meta_path.remove(self)
+        except ValueError:
+            pass
+        spec = importlib.util.find_spec(fullname)
+        if spec is not None and spec.loader is not None:
+            orig_exec = spec.loader.exec_module
+
+            def _wrapped_exec(module):
+                orig_exec(module)
+                _apply_xarray_file_cache_limit(module)
+
+            spec.loader.exec_module = _wrapped_exec  # type: ignore[method-assign]
+        return spec
+
+
+def _install_xarray_import_hook() -> None:
+    """Install the one-shot xarray options hook if not already present."""
+    if not any(isinstance(f, _XarrayOptionsFinder) for f in sys.meta_path):
+        sys.meta_path.insert(0, _XarrayOptionsFinder())
+
+
 # =============================================================================
 # Configuration Functions
 # =============================================================================
@@ -98,17 +136,15 @@ def configure_hdf5_safety(disable_tqdm_monitor: bool = True) -> None:
         else:
             os.environ.setdefault(key, value)
 
-    # Configure xarray to minimize file caching only if it is already loaded;
-    # importing xarray eagerly here adds ~235 ms of numpy/pandas/xarray overhead
-    # to every CLI invocation (e.g. `symfluence --version`). Callers that open
-    # NetCDF files apply the option via prepare_for_netcdf_operation().
+    # Configure xarray to minimize file caching without eagerly importing it at
+    # startup (~235 ms of numpy/pandas/xarray overhead on CLI invocations like
+    # `symfluence --version`). When xarray is not yet loaded, install a one-shot
+    # meta_path hook so file_cache_maxsize=1 is applied the moment anything
+    # imports xarray (preventing Windows file-handle locks on NetCDF overwrites).
     if 'xarray' in sys.modules:
-        try:
-            sys.modules['xarray'].set_options(
-                file_cache_maxsize=1,  # Minimal file cache
-            )
-        except AttributeError:
-            pass
+        _apply_xarray_file_cache_limit(sys.modules['xarray'])
+    else:
+        _install_xarray_import_hook()
 
     # Check for conflicting HDF5 library builds (e.g. pip h5py + pip netCDF4
     # each bundling their own libhdf5).  Must run BEFORE any h5py/h5netcdf

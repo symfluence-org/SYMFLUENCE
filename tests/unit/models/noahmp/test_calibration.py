@@ -15,8 +15,8 @@ class TestNoahMPCalibrationRegistration:
 
     def test_optimizer_model_name(self):
         from symfluence.models.noahmp.calibration.optimizer import NoahMPModelOptimizer
-        # Verify the class method returns 'NOAHMP'
-        assert NoahMPModelOptimizer._get_model_name(None) == 'NOAHMP'
+        assert NoahMPModelOptimizer.MODEL_NAME == 'NOAHMP'
+        assert NoahMPModelOptimizer.__new__(NoahMPModelOptimizer)._get_model_name() == 'NOAHMP'
 
     def test_worker_registered(self):
         from symfluence.models.noahmp.calibration import NoahMPWorker  # noqa: F401

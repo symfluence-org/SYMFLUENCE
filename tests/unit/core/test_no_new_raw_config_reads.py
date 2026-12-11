@@ -45,18 +45,15 @@ BASELINE = {
     "core/calibration/coupled/optimizer.py": 1,
     "core/calibration/coupled/worker.py": 1,
     "core/calibration/regionalization/strategies.py": 1,  # TRANSFER_FUNCTION_PARAM_CONFIG (no field)
-    "core/calibration/workers/base_worker.py": 5,  # workers receive flat dicts
+    "core/calibration/workers/base_worker.py": 3,  # workers receive flat dicts
     "core/metrics/streamflow_metrics.py": 1,  # FIXED_CATCHMENT_AREA (no field)
     "core/modeling/utilities/forcing_data_processor.py": 4,
     "core/path_resolver.py": 7,
     "data/acquisition/handlers/daymet.py": 3,
     "geospatial/geofabric/processors/taudem_executor.py": 1,  # MPI_LAUNCHER (no field)
-    "optimization/calibration_targets/base.py": 1,
     "project/pour_point_workflow.py": 1,
     # models/: see the module docstring for the categories left unconverted.
-    "models/clm/calibration/worker.py": 1,  # SYMFLUENCE_DATA_DIR as str
     "models/crhm/calibration/worker.py": 1,  # CRHM_WARMUP_DAYS (no field)
-    "models/cwatm/calibration/worker.py": 1,  # SYMFLUENCE_DATA_DIR as str
     "models/fuse/calibration/metrics_calculation.py": 2,  # OPTIMIZATION_METRIC/CALIBRATION_METRIC chain
     "models/fuse/calibration/optimizer.py": 1,  # SYMFLUENCE_DATA_DIR as str
     "models/fuse/calibration/parameter_application.py": 1,  # PARAMETER_REGIONALIZATION (maps to model.fuse)
@@ -64,20 +61,15 @@ BASELINE = {
     "models/fuse/utilities/mizuroute_converter.py": 1,  # SYMFLUENCE_DATA_DIR as str
     "models/hype/calibration/parameter_manager.py": 5,  # HYPE_* param configs (no fields), PARAMETER_REGIONALIZATION
     "models/hype/calibration/worker.py": 8,  # explicit dict / config_dict branches, SYMFLUENCE_DATA_DIR as str
-    "models/hype/geodata_manager.py": 1,  # SYMFLUENCE_DATA_DIR as str
     "models/mesh/calibration/worker.py": 10,  # flat key falling back to the mesh sub-dict; SYMFLUENCE_DATA_DIR
     "models/mesh/preprocessing/forcing_processor.py": 2,  # SUB_GRID/DOMAIN_DISCRETIZATION chain
     "models/modflow/land_adapters.py": 1,  # LAND_SURFACE_MODEL (no field)
     "models/ngen/extractor.py": 1,  # explicit dict branch
-    "models/pcrglobwb/calibration/worker.py": 1,  # SYMFLUENCE_DATA_DIR as str
     "models/raven/adapter.py": 8,  # config['KEY'] (KeyError semantics)
-    "models/rhessys/calibration/worker.py": 7,  # RHESSYS_* worker options (no fields)
+    "models/rhessys/calibration/worker.py": 6,  # RHESSYS_* worker options (no fields)
     "models/rhessys/climate_generator.py": 2,  # SUB_GRID/DOMAIN_DISCRETIZATION chain
-    "models/summa/calibration/worker.py": 4,  # SYMFLUENCE_DATA_DIR as str, CALIBRATION_METRIC (no field)
-    "models/summa/calibration/worker_impl/metrics_calculation.py": 2,  # FIXED_CATCHMENT_AREA, SYMFLUENCE_DATA_DIR
-    "models/summa/calibration/worker_impl/model_execution.py": 4,  # mizuRoute alias chains
+    "models/summa/calibration/worker_impl/metrics_calculation.py": 1,  # FIXED_CATCHMENT_AREA
     "models/summa/calibration/worker_impl/worker_orchestration.py": 1,  # config['KEY']
-    "models/swat/calibration/optimizer.py": 1,  # SWAT_FINAL_EVAL_RETRIES (no field)
     "models/swat/calibration/worker.py": 2,  # SWAT_MAX_RETRIES, TIME_START (no fields)
     "models/vic/calibration/worker.py": 1,  # VIC_WARMUP_DAYS (no field)
     "models/wflow/calibration/worker.py": 2,  # config['KEY'], explicit dict branch, DATA_DIR
