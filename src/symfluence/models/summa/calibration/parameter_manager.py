@@ -590,7 +590,10 @@ class SUMMAParameterManager(BaseParameterManager):
         try:
             success = True
             success = success and self._generate_trial_params_file(params)
-            if forcing_values:
+            if success and forcing_values:
+                from .tributary import apply_group_multipliers
+                success = apply_group_multipliers(self.settings_dir, forcing_values, self.logger)
+            if PRECIP_MULT_PARAM in forcing_values or PRECIP_GRAD_PARAM in forcing_values:
                 file_manager = self._get_config_value(
                     lambda: self.config.model.summa.filemanager,
                     default='fileManager.txt',

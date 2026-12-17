@@ -31,12 +31,23 @@ import numpy as np
 
 from symfluence.core.exceptions import ValidationError
 
+from .tributary import group_multiplier_specs as _group_specs
+
 PRECIP_MULT_PARAM = 'precip_mult'
 PRECIP_GRAD_PARAM = 'precip_elev_grad'
-FORCING_PARAMS = (PRECIP_MULT_PARAM, PRECIP_GRAD_PARAM)
-FORCING_PARAM_BOUNDS = {PRECIP_MULT_PARAM: {'min': 0.7, 'max': 1.6}, PRECIP_GRAD_PARAM: {'min': -0.6, 'max': 0.6}}
-FORCING_PARAM_DEFAULTS = {PRECIP_MULT_PARAM: 1.0, PRECIP_GRAD_PARAM: 0.0}
+FORCING_PARAMS: Tuple[str, ...] = (PRECIP_MULT_PARAM, PRECIP_GRAD_PARAM)
+FORCING_PARAM_BOUNDS: Dict[str, Dict[str, float]] = {
+    PRECIP_MULT_PARAM: {'min': 0.7, 'max': 1.6},
+    PRECIP_GRAD_PARAM: {'min': -0.6, 'max': 0.6},
+}
+FORCING_PARAM_DEFAULTS: Dict[str, float] = {PRECIP_MULT_PARAM: 1.0, PRECIP_GRAD_PARAM: 0.0}
 GRAD_FACTOR_BOUNDS = (0.25, 4.0)
+
+# GRU-group multipliers (tributary.py) are pseudo-parameters like precip_mult: never in trialParams.
+for _name, _s in _group_specs().items():
+    FORCING_PARAMS = FORCING_PARAMS + (_name,)
+    FORCING_PARAM_BOUNDS[_name] = {'min': float(_s['bounds'][0]), 'max': float(_s['bounds'][1])}
+    FORCING_PARAM_DEFAULTS[_name] = 1.0
 
 SOURCE_RECORD = 'precip_mult_source.json'
 SCALED_DIR_NAME = 'forcing_precip_scaled'

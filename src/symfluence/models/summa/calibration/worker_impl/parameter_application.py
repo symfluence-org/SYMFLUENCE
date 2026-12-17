@@ -17,7 +17,7 @@ from typing import Dict, List, Optional
 
 from symfluence.core.mixins.config import resolve_config_value
 
-from ..forcing_scaling import FORCING_PARAMS, PRECIP_GRAD_PARAM, PRECIP_MULT_PARAM, apply_precip_multiplier
+from ..forcing_scaling import PRECIP_GRAD_PARAM, PRECIP_MULT_PARAM, apply_precip_multiplier
 from ..parameter_files import (
     has_depth_params,
     resolve_settings_file_names,
@@ -69,7 +69,7 @@ def _apply_parameters_worker(params: Dict, task_data: Dict, settings_dir: Path, 
                 return False
 
         # 3. Rescale forcing precipitation (pseudo-parameter, not in trialParams)
-        if any(p in params for p in FORCING_PARAMS):
+        if PRECIP_MULT_PARAM in params or PRECIP_GRAD_PARAM in params:
             file_manager = resolve_config_value(config, lambda: config.model.summa.filemanager, None, 'SETTINGS_SUMMA_FILEMANAGER') or 'fileManager.txt'
             if not apply_precip_multiplier(settings_dir, params.get(PRECIP_MULT_PARAM, 1.0), logger, file_manager,
                                            elev_grad=params.get(PRECIP_GRAD_PARAM, 0.0)):
@@ -83,6 +83,9 @@ def _apply_parameters_worker(params: Dict, task_data: Dict, settings_dir: Path, 
         if hydrological_params:
             logger.debug(f"Generating trial parameters file with: {list(hydrological_params.keys())} (consistent)")
             if not _generate_trial_params_worker(hydrological_params, settings_dir, logger, debug_info, config=config):
+                return False
+            from ..tributary import apply_group_multipliers
+            if not apply_group_multipliers(settings_dir, params, logger):
                 return False
 
         logger.debug("Parameter application completed successfully (consistent)")

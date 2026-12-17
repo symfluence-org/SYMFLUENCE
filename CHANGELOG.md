@@ -45,8 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CLMPARFLOW_BASIN_K_TENSOR_MAP`), and separate aquifer van Genuchten parameters
   (`CLMPARFLOW_BASIN_AQUIFER_VG_ALPHA`, `CLMPARFLOW_BASIN_AQUIFER_VG_N`).
 - **SUMMA & HYPE calibration enhancements**: SUMMA `precip_elev_grad` elevation-tilted precipitation
-  scaling and `REGIME_SCORE` monthly-volume composite objective component; HYPE `kc`, `gratk` (log-space),
-  and `gratp` parameter bounds with fail-fast validation when requested parameters lack registered bounds.
+  scaling, `REGIME_SCORE` monthly-volume composite objective component, and tributary multi-gauge /
+  GRU-group multiplier calibration (`models/summa/calibration/tributary.py`, `glacier_mb_grus` filter via
+  `SYMFLUENCE_SUMMA_TRIB_SPEC`); HYPE `kc`, `gratk` (log-space), and `gratp` parameter bounds with fail-fast
+  validation when requested parameters lack registered bounds.
 - **Source-to-reference forcing correction** (`data/preprocessing/forcing_source_correction.py`): fit additive or
   multiplicative factors (annual, seasonal or monthly pooling, stored as twelve monthly values) from paired values
   of a forcing source (e.g. NWP forecasts) and the reference product a model was calibrated on, choose the pooling

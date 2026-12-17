@@ -35,7 +35,17 @@ def glacier_metrics(output_dir, observations, period, scale=1.0):
     for path in sorted(Path(output_dir).glob('*.nc')):
         with xr.open_dataset(path) as ds:
             if 'basin__GlacierStorage' in ds:
-                storage = ds['basin__GlacierStorage'].sum('gru').to_series()
+                gs = ds['basin__GlacierStorage']
+                # Restrict to the glaciers the balance series describes (tributary spec
+                # 'glacier_mb_grus', e.g. Vatnajokull GRUs only; other ice caps excluded).
+                from symfluence.models.summa.calibration.tributary import load_spec
+                mb_grus = load_spec().get('glacier_mb_grus')
+                if mb_grus:
+                    keep = np.isin(ds['gruId'].values.astype(int), [int(g) for g in mb_grus])
+                    if not keep.any():
+                        raise EvaluationError(f'glacier_mb_grus {mb_grus} not in SUMMA output')
+                    gs = gs.isel(gru=np.flatnonzero(keep))
+                storage = gs.sum('gru').to_series()
                 break
     if storage is None:
         raise ModelExecutionError(f'basin__GlacierStorage not found in SUMMA output under {output_dir}')

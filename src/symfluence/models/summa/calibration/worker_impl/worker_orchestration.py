@@ -419,11 +419,14 @@ def _evaluate_parameters_worker(task_data: Dict) -> Dict:
                         any(str(k).upper() == 'REGIME_SCORE' for k in composite_weights):
                     metrics.update(_regime_constraint(mizuroute_dir if needs_routing else summa_dir,
                                                       config, logger, task_data.get('project_dir')))
+                from ..tributary import log_trial, tributary_metrics
+                metrics.update(tributary_metrics(summa_dir, mizuroute_dir if needs_routing else None))
 
                 # Extract target metric
                 target_metric = task_data['target_metric']
                 if str(target_metric).upper() == 'COMPOSITE':
                     metrics['COMPOSITE'] = _composite_score(metrics, resolve_config_value(config, lambda: config.optimization.composite_metric, None, 'COMPOSITE_METRIC') or {})
+                    log_trial(params, metrics)
                 score = metrics.get(target_metric) or metrics.get(f'Calib_{target_metric}')
 
                 if score is None:
