@@ -23,13 +23,13 @@ dependencies = [
   "numpy>=2.0.0,<3.0.0",
   "pandas>=2.0.0,<3.0.0",
   "scipy>=1.10.0,<2.0.0",
-  "xarray>=2023.0.0,<2026.0.0",
+  "xarray>=2023.0.0,<2027.0.0",
   "pint_xarray",
-  "distributed",
+  # dask backs xarray's chunked/lazy reads (open_mfdataset, zarr) and is
+  # imported directly for scheduler selection in data/acquisition. Only the
+  # local schedulers are used, so the `distributed` cluster package is not needed.
+  "dask",
   "pyviscous",
-  # Machine learning - PyTorch major version constrained
-  "torch>=2.0.0,<3.0.0",
-  "scikit-learn>=1.2.0,<2.0.0",
   # Geospatial - GDAL is optional; system installs (brew, apt, conda) are auto-detected
   "geopandas>=0.13.0,<2.0.0",
   "rasterio>=1.3.0,<2.0.0",
@@ -44,14 +44,12 @@ dependencies = [
   "cdo>=1.6.0,<3.0.0",
   # Visualization
   "seaborn>=0.12.0,<1.0.0",
-  "plotly>=5.0.0,<6.0.0",
   "matplotlib>=3.7.0,<4.0.0",
-  "contextily",
   # Cloud and data access
   "gcsfs>=2023.0.0",
-  "intake-xarray",
   "netCDF4>=1.6.0,<2.0.0",
   "h5netcdf>=1.1.0,<2.0.0",
+  "zarr>=2.18.0,<4.0.0",
   # DAP2 client for NASA Hyrax OPeNDAP endpoints (gridded Daymet). The
   # libnetcdf DAP route cannot authenticate via Earthdata sessions and the
   # Hyrax deployment rejects plain DAP4 constraints, so pydap is required.
@@ -66,33 +64,53 @@ dependencies = [
   "cftime>=1.6.0,<2.0.0",
   # Hydrology specific
   "hydrobm",
-  # Note: baseflow is optional due to Python version constraints (see [project.optional-dependencies])
   # Utilities
-  "SALib>=1.4.0,<2.0.0",
   "psutil>=5.9.0,<6.0.0",
   "tqdm>=4.64.0,<5.0.0",
   "pyyaml>=6.0.0,<7.0.0",
   "requests>=2.28.0,<3.0.0",
-  "numexpr>=2.8.0,<3.0.0",
+  # Required, although never imported directly: xarray's ffill/bfill (used by
+  # the forcing gap-filling paths) raise ModuleNotFoundError without it.
   "bottleneck>=1.3.0,<2.0.0",
   "networkx>=3.0.0,<4.0.0",
   # CLI
   "rich>=13.0.0,<14.0.0",
   # Configuration models
   "pydantic>=2.0.0,<3.0.0",
-  # Differentiable coupling framework
-  "dcoupler>=0.2.0",
 ]
 
 [project.optional-dependencies]
+# Design-based global sensitivity analysis (Morris and Sobol). Without it the
+# sensitivity step can only write the trajectory-correlation diagnostic.
+#   pip install "symfluence[sensitivity]"
+sensitivity = [
+  "SALib>=1.4.0,<2.0.0",
+]
+# CONUS404 access through the HyTEST Intake catalog. Intake 2.0.9 currently
+# has an unfixed advisory, so it is isolated from the default installation.
+conus404 = [
+  "intake-xarray",
+]
+# PyTorch-based features: LSTM and GNN models, and the dCoupler differentiable
+# coupling framework. Optional: a plain install stays ~1 GB lighter; the LSTM/
+# GNN plugins and dCoupler graph coupling activate when this extra is present.
+#   pip install "symfluence[ml]"
+ml = [
+  "torch>=2.0.0,<3.0.0",
+  "scikit-learn>=1.2.0,<2.0.0",
+  "dcoupler>=0.2.0",
+]
 # JAX-based model plugins (Snow-17, SAC-SMA, Xinanjiang, HBV, HEC-HMS, TOPMODEL).
 # Optional: only needed to run those models, discovered via entry points at runtime.
 #   pip install "symfluence[jax]"
 # Floors require the *PostProcessor-spelling plugin releases (the old
 # *Postprocessor base-class aliases were removed pre-1.0, RTI item 23).
 jax = [
+  # jax itself: the plugin packages keep it optional (NumPy fallback), but the
+  # differentiable-calibration experiments (ADAM/L-BFGS, autodiff) require it.
+  "jax>=0.4.26",
   "jsnow17>=0.1.0",
-  "jsacsma>=0.2.3",
+  "jsacsma>=0.2.4",
   "jxaj>=0.2.3",
   "jhbv>=0.2.4",
   "jhechms>=0.2.3",
@@ -117,10 +135,6 @@ gdal = [
 # Install manually:
 #   uv pip install git+https://github.com/kasra-keshavarz/hydrant.git
 #   uv pip install git+https://github.com/CH-Earth/meshflow.git@main
-# Baseflow separation (requires Python <3.10 due to numba constraints)
-baseflow = [
-  "baseflow",
-]
 # R integration (requires R and libgcc to be installed)
 r = [
   "rpy2>=3.5.0,<4.0.0",
@@ -140,26 +154,26 @@ climate-classification = [
 #   cas  — zonal attributes     (CAS_DATASETS: ... in any attribute profile)
 #   csfs — streamflow obs       (ADDITIONAL_OBSERVATIONS: csfs + CSFS_STATION_ID: ...)
 # Install via: uv pip install "symfluence[community]" (or cfs/cas/csfs singly)
-# Upper bound is intentional: the acquisition-backend contract is pre-1.0,
-# where a MINOR bump is a BREAKING change (contract PROTOCOL_VERSION, enforced
-# by is_compatible). Each package version tracks the contract minor it targets;
-# the in-tree contract is currently 0.5.0 (source-kind / dataset-artifact tier
-# on top of 0.4.0's license posture), so a `<0.6.0` cap admits 0.3.x–0.5.x
-# packages (additive-compatible) while blocking the next breaking boundary.
-# Bump the cap when the contract minor advances.
+# The services release independently — no upper cap, the resolver selects
+# each newest release. Compatibility is enforced at registration time by the
+# contract's is_compatible guard (data/backends/contract.py): a service
+# targeting a newer contract minor than this framework ships is cleanly
+# declined, never silently claimed compatible. Each floor is the newest
+# PUBLISHED release line for that service (they lag the in-tree contract
+# unevenly); raise a floor when its service publishes a newer surface.
 cfs = [
-  "community-forcing-service>=0.3.0,<0.6.0",
+  "community-forcing-service>=0.6.0",
 ]
 cas = [
-  "community-attribute-service>=0.3.0,<0.6.0",
+  "community-attribute-service>=0.4.0",
 ]
 csfs = [
-  "community-streamflow-service>=0.3.0,<0.6.0",
+  "community-streamflow-service>=0.4.0",
 ]
 community = [
-  "community-forcing-service>=0.3.0,<0.6.0",
-  "community-attribute-service>=0.3.0,<0.6.0",
-  "community-streamflow-service>=0.3.0,<0.6.0",
+  "community-forcing-service>=0.6.0",
+  "community-attribute-service>=0.4.0",
+  "community-streamflow-service>=0.4.0",
 ]
 # Development tools
 dev = [
@@ -174,9 +188,16 @@ test = [
   "pytest-cov>=4.0.0",
   "pytest-timeout>=2.0.0",
   "hypothesis>=6.0.0,<7.0.0",
-  # The test suite imports the JAX plugins, so the full test extra pulls in that
-  # optional group (the baseline install does not).
+  # Independent optimizer implementation used as an external reference in
+  # tests/integration/optimization/test_optimizer_external_reference.py
+  # (SCE-UA cross-check).
+  "spotpy>=1.5.0",
+  # The test suite imports the JAX plugins and the torch-based LSTM/GNN/
+  # coupling stack, so the full test extra pulls in those optional groups
+  # (the baseline install does not).
   "symfluence[jax]",
+  "symfluence[ml]",
+  "symfluence[sensitivity]",
 ]
 # Documentation tools
 docs = [
@@ -209,9 +230,11 @@ alos = [
 hpc = [
   "mpi4py>=3.0.0,<4.0.0",
 ]
-# All development dependencies
-all = [
-  "symfluence[r,dev,test,docs,notebook,gui,tui,alos,jax]",
+# Complete supported development environment. Platform/system integrations
+# (GDAL, MPI/HPC, dRoute) and independently released community services remain
+# explicit opt-ins because they need external libraries or release separately.
+dev-all = [
+  "symfluence[r,dev,test,docs,notebook,gui,tui,alos]",
 ]
 
 [project.scripts]
@@ -268,6 +291,7 @@ symfluence_pihm = "symfluence.models.pihm:register"
 symfluence_wmfire = "symfluence.models.wmfire:register"
 symfluence_gsflow = "symfluence.models.gsflow:register"
 symfluence_watflood = "symfluence.models.watflood:register"
+symfluence_raven = "symfluence.models.raven:register"
 symfluence_wflow = "symfluence.models.wflow:register"
 symfluence_lisflood = "symfluence.models.lisflood:register"
 symfluence_pcrglobwb = "symfluence.models.pcrglobwb:register"
@@ -286,8 +310,13 @@ include = [
   "README.md",
   "LICENSE",
   "MANIFEST.in",
-  "requirements.txt",
   "examples/"
+]
+exclude = [
+  "/.*",
+  "/venv/",
+  "/repro_runs_native/",
+  "/domain_*/",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -298,6 +327,18 @@ packages = ["src/symfluence"]
 
 [tool.hatch.version]
 path = "src/symfluence/symfluence_version.py"
+
+# Linux and Windows CI/development use PyTorch's CPU wheels. macOS uses PyPI,
+# where the native wheel does not carry the Linux CUDA dependency stack.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+  { index = "pytorch-cpu", marker = "sys_platform != 'darwin'" },
+]
 
 [tool.ruff]
 # Target Python 3.11
@@ -369,21 +410,25 @@ skips = [
     "B404",  # subprocess import - required for external model execution
     "B603",  # subprocess calls - required for external model execution
     "B607",  # partial paths - safe for known system commands
-    "B608",  # SQL string construction - controlled API queries (gSSURGO SDA), not user input
 ]
 
 [tool.mypy]
 python_version = "3.11"
 show_error_codes = true
 warn_return_any = false
+warn_redundant_casts = true
+strict_equality = true
 warn_unused_configs = true
 ignore_missing_imports = true
 check_untyped_defs = true
 disallow_untyped_calls = false
 disallow_untyped_defs = false
-# Ignore the most common noisy errors for now
-disable_error_code = ["attr-defined", "no-any-return", "operator", "arg-type", "assignment", "union-attr"]
-exclude = ["examples/", "tests/", "src/symfluence/cli\\.py$"]
+# Ignore the most common noisy errors for now.
+# Burn-down order (enable via [[tool.mypy.overrides]] per package as each
+# package reaches zero errors): core -> optimization -> evaluation -> project ->
+# data -> models. Do not add codes here.
+disable_error_code = ["attr-defined", "operator", "arg-type", "assignment", "union-attr"]
+exclude = ["examples/", "tests/"]
 
 [tool.coverage.run]
 source = ["src/symfluence"]
@@ -413,6 +458,6 @@ exclude_lines = [
     "if TYPE_CHECKING:",
     "raise NotImplementedError",
     "if __name__ == .__main__.",
-    "pass",
+    "^\\s*pass\\s*$",
     "@(abc\\.)?abstractmethod",
 ]

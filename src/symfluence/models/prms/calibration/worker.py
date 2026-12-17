@@ -11,20 +11,25 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import pandas as pd
 
-from symfluence.core.constants import ModelDefaults
+from symfluence.core.calibration.workers.base_worker import (
+    MACOS_MALLOC_QUIET_ENV,
+    run_worker_task,
+)
+from symfluence.core.calibration.workers.streamflow_worker import StreamflowWorker
+from symfluence.core.exceptions import ConfigurationError, ModelExecutionError
+from symfluence.core.mixins.config import resolve_config_value
+from symfluence.core.path_resolver import resolve_install_executable
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.evaluation.utilities import StreamflowMetrics
-from symfluence.optimization.workers.base_worker import BaseWorker, WorkerTask
 
 
 @R.workers.add('PRMS')
-class PRMSWorker(BaseWorker):
+class PRMSWorker(StreamflowWorker):
     """
     Worker for PRMS model calibration.
 
@@ -38,8 +43,6 @@ class PRMSWorker(BaseWorker):
         logger: Optional[logging.Logger] = None
     ):
         super().__init__(config, logger)
-
-    _streamflow_metrics = StreamflowMetrics()
 
     def apply_parameters(
         self,
@@ -67,8 +70,8 @@ class PRMSWorker(BaseWorker):
             self.logger.debug(f"Applying PRMS parameters to {settings_dir}")
 
             config = kwargs.get('config', self.config) or {}
-            domain_name = config.get('DOMAIN_NAME', '')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
             original_settings_dir = data_dir / f'domain_{domain_name}' / 'settings' / 'PRMS'
 
             if original_settings_dir.exists() and original_settings_dir.resolve() != settings_dir.resolve():
@@ -84,7 +87,11 @@ class PRMSWorker(BaseWorker):
                 return False
 
             # Find parameter file
-            param_file_name = config.get('PRMS_PARAMETER_FILE', 'params.dat')
+            param_file_name = resolve_config_value(
+                config,
+                lambda: config.model.prms.parameter_file,
+                dict_key='PRMS_PARAMETER_FILE',
+            )
             param_file = settings_dir / param_file_name
             if not param_file.exists():
                 # Try any .dat file that isn't control or data
@@ -100,6 +107,8 @@ class PRMSWorker(BaseWorker):
             params = self._enforce_constraints(params)
             return self._update_parameter_file(param_file, params)
 
+        except ConfigurationError:
+            raise
         except Exception as e:  # noqa: BLE001 — calibration resilience
             self.logger.error(f"Error applying PRMS parameters: {e}", exc_info=True)
             import traceback
@@ -110,83 +119,28 @@ class PRMSWorker(BaseWorker):
         """
         Update PRMS parameter file with new values.
 
-        Parses the ####-delimited block format and replaces value lines
-        for each calibration parameter.
-
         Args:
             param_file: Path to params.dat
             params: Parameters to update
 
         Returns:
             True if successful
+
+        Raises:
+            ConfigurationError: a parameter has no block in the file (e.g.
+                ``soil_rechr_max`` under PRMS5, ``rain_cbh_adj`` in station
+                mode); it would otherwise be calibrated without any effect.
         """
         try:
-            content = param_file.read_text(encoding='utf-8')
-            blocks = content.split('####\n')
-
-            updated_blocks = []
-            for block in blocks:
-                updated_block = block
-                for param_name, value in params.items():
-                    lines = block.strip().split('\n')
-                    for line in lines:
-                        if line.strip() == param_name:
-                            updated_block = self._replace_block_values(
-                                block, param_name, value
-                            )
-                            self.logger.debug(
-                                f"Updated {param_name} = {value:.6f}"
-                            )
-                            break
-                updated_blocks.append(updated_block)
-
-            param_file.write_text('####\n'.join(updated_blocks), encoding='utf-8')
+            from ..parameter_file import update_parameter_file
+            update_parameter_file(param_file, params)
             return True
 
+        except ConfigurationError:
+            raise
         except Exception as e:  # noqa: BLE001 — calibration resilience
             self.logger.error(f"Error updating PRMS parameter file: {e}", exc_info=True)
             return False
-
-    def _replace_block_values(self, block: str, param_name: str, value: float) -> str:
-        """Replace value lines in a PRMS parameter block.
-
-        Preserves leading/trailing whitespace in the block so that
-        #### delimiters remain properly separated when blocks are rejoined.
-        """
-        stripped = block.strip()
-        lines = stripped.split('\n')
-
-        param_idx = None
-        for i, line in enumerate(lines):
-            if line.strip() == param_name:
-                param_idx = i
-                break
-
-        if param_idx is None:
-            return block
-
-        # Structure: name, ndim, dim_name, dim_size, type_code, values...
-        try:
-            dim_size = int(lines[param_idx + 3].strip())
-        except (IndexError, ValueError):
-            dim_size = 1
-
-        value_start = param_idx + 5  # name + 4 metadata lines
-        formatted = f"{value:.6f}"
-
-        new_lines = lines[:value_start]
-        for _ in range(dim_size):
-            new_lines.append(formatted)
-
-        remaining = value_start + dim_size
-        if remaining < len(lines):
-            new_lines.extend(lines[remaining:])
-
-        result = '\n'.join(new_lines)
-        # Preserve the trailing newline so #### delimiters stay on their own line
-        if block.endswith('\n'):
-            result += '\n'
-        return result
 
     @staticmethod
     def _enforce_constraints(params: Dict[str, float]) -> Dict[str, float]:
@@ -220,7 +174,11 @@ class PRMSWorker(BaseWorker):
             settings_dir: Worker's PRMS settings directory
             config: Configuration dictionary
         """
-        control_file = config.get('PRMS_CONTROL_FILE', 'control.dat')
+        control_file = resolve_config_value(
+            config,
+            lambda: config.model.prms.control_file,
+            dict_key='PRMS_CONTROL_FILE',
+        )
         control_path = settings_dir / control_file
         if not control_path.exists():
             return
@@ -270,7 +228,7 @@ class PRMSWorker(BaseWorker):
             True if model ran successfully
         """
         try:
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
 
             prms_output_dir = Path(kwargs.get('sim_dir', output_dir))
             prms_output_dir.mkdir(parents=True, exist_ok=True)
@@ -282,7 +240,11 @@ class PRMSWorker(BaseWorker):
                 return False
 
             # Get control file
-            control_file = config.get('PRMS_CONTROL_FILE', 'control.dat')
+            control_file = resolve_config_value(
+                config,
+                lambda: config.model.prms.control_file,
+                dict_key='PRMS_CONTROL_FILE',
+            )
             control_path = settings_dir / control_file
             if not control_path.exists():
                 self.logger.error(f"PRMS control file not found: {control_path}")
@@ -294,7 +256,7 @@ class PRMSWorker(BaseWorker):
             env = os.environ.copy()
             env['MallocStackLogging'] = '0'
 
-            timeout = config.get('PRMS_TIMEOUT', 3600)
+            timeout = resolve_config_value(config, lambda: config.model.prms.timeout, dict_key='PRMS_TIMEOUT')
 
             stdout_file = prms_output_dir / 'prms_stdout.log'
             stderr_file = prms_output_dir / 'prms_stderr.log'
@@ -302,7 +264,7 @@ class PRMSWorker(BaseWorker):
             try:
                 with open(stdout_file, 'w', encoding='utf-8') as stdout_f, \
                      open(stderr_file, 'w', encoding='utf-8') as stderr_f:
-                    result = subprocess.run(
+                    result = run_subprocess(
                         cmd,
                         cwd=str(prms_output_dir),
                         env=env,
@@ -335,6 +297,19 @@ class PRMSWorker(BaseWorker):
                 self.logger.error(self._last_error)
                 return False
 
+            tolerance = resolve_config_value(config, lambda: config.model.prms.water_balance_tolerance_mm, None, 'PRMS_WATER_BALANCE_TOLERANCE_MM')
+            if tolerance is not None:
+                from ..balance import check_water_balance
+                check_water_balance(output_files[0], settings_dir / resolve_config_value(
+                    config,
+                    lambda: config.model.prms.parameter_file,
+                    dict_key='PRMS_PARAMETER_FILE',
+                ),
+                                    float(tolerance), bool(resolve_config_value(
+                                        config,
+                                        lambda: config.model.prms.glacier_flag,
+                                        dict_key='PRMS_GLACIER_FLAG',
+                                    )))
             return True
 
         except Exception as e:  # noqa: BLE001 — calibration resilience
@@ -344,143 +319,83 @@ class PRMSWorker(BaseWorker):
 
     def _get_prms_executable(self, config: Dict[str, Any], data_dir: Path) -> Path:
         """Get PRMS executable path."""
-        install_path = config.get('PRMS_INSTALL_PATH', 'default')
-        exe_name = config.get('PRMS_EXE', 'prms')
+        install_path = resolve_config_value(
+            config,
+            lambda: config.model.prms.install_path,
+            dict_key='PRMS_INSTALL_PATH',
+        )
+        exe_name = resolve_config_value(config, lambda: config.model.prms.exe, dict_key='PRMS_EXE')
 
-        if install_path == 'default':
-            return data_dir / "installs" / "prms" / "bin" / exe_name
+        exe = resolve_install_executable(install_path, data_dir, 'installs/prms/bin', exe_name)
+        # Windows builds produce <name>.exe even when the config declares a bare
+        # name; fall back to the .exe variant when the bare path is absent (else
+        # every eval reports "executable not found" -> 100% crash rate).
+        if exe.suffix != '.exe':
+            exe_win = exe.with_suffix('.exe')
+            if exe_win.exists():
+                return exe_win
+        return exe
 
-        install_path = Path(install_path)
-        if install_path.is_dir():
-            return install_path / exe_name
-        return install_path
+    def _find_statvar(self, output_dir: Path, config: Dict[str, Any], **kwargs) -> Path:
+        """This trial's statvar file: the run directory, then the settings directories."""
+        sim_dir = Path(kwargs.get('sim_dir', output_dir))
+        search_dirs = [sim_dir]
+        if kwargs.get('settings_dir'):
+            search_dirs.append(Path(kwargs['settings_dir']))
+        search_dirs.append(self._project_location(config)[0] / 'settings' / 'PRMS')
+        for directory in search_dirs:
+            matches = list(directory.glob('statvar*'))
+            if matches:
+                return matches[0]
+        raise ModelExecutionError(f"No PRMS statvar files found in {sim_dir}")
 
-    def calculate_metrics(
+    def read_simulated_streamflow(
         self,
         output_dir: Path,
         config: Dict[str, Any],
         **kwargs
+    ) -> Optional[pd.Series]:
+        """Basin streamflow (m3/s) from the PRMS statvar file.
+
+        Uses the shared reader (:mod:`symfluence.models.prms.statvar`) so
+        calibration and the postprocessor's results CSV read the same
+        variable (basin_cfs, else seg_outflow) from the same column.
+        """
+        from symfluence.models.prms.statvar import read_statvar_streamflow
+        statvar_file = self._find_statvar(output_dir, config, **kwargs)
+        return read_statvar_streamflow(statvar_file).rename('PRMS_discharge_cms')
+
+    def additional_metrics(
+        self,
+        output_dir: Path,
+        config: Dict[str, Any],
+        *,
+        project_dir: Path,
+        **kwargs
     ) -> Dict[str, Any]:
-        """
-        Calculate metrics from PRMS output.
-
-        Extracts streamflow from statvar output, loads observations,
-        aligns time series, and computes KGE/NSE.
-
-        Args:
-            output_dir: Directory containing model outputs
-            config: Configuration dictionary
-            **kwargs: Additional arguments
-
-        Returns:
-            Dictionary of metric names to values
-        """
-        try:
-            sim_dir = Path(kwargs.get('sim_dir', output_dir))
-            settings_dir = kwargs.get('settings_dir', None)
-
-            # Find statvar output - search multiple locations
-            output_files = list(sim_dir.glob('statvar*'))
-
-            if not output_files and settings_dir:
-                output_files = list(Path(settings_dir).glob('statvar*'))
-
-            if not output_files:
-                domain_name = config.get('DOMAIN_NAME', '')
-                data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-                prms_settings = data_dir / f'domain_{domain_name}' / 'settings' / 'PRMS'
-                if prms_settings.exists():
-                    output_files = list(prms_settings.glob('statvar*'))
-
-            if not output_files:
-                self.logger.error(f"No PRMS statvar files found in {sim_dir}")
-                return {'kge': self.penalty_score, 'error': 'No output files'}
-
-            statvar_file = output_files[0]
-
-            # Extract streamflow from statvar
-            sim_series = self._extract_streamflow_from_statvar(statvar_file)
-            if sim_series is None or len(sim_series) == 0:
-                return {'kge': self.penalty_score, 'error': 'No streamflow data extracted'}
-
-            # Load observations
-            domain_name = config.get('DOMAIN_NAME')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-            project_dir = data_dir / f'domain_{domain_name}'
-
-            obs_values, obs_index = self._streamflow_metrics.load_observations(
-                config, project_dir, domain_name, resample_freq='D'
-            )
-            if obs_values is None:
-                return {'kge': self.penalty_score, 'error': 'No observations'}
-
-            obs_series = pd.Series(obs_values, index=obs_index)
-
-            # Parse calibration period
-            cal_period_str = config.get('CALIBRATION_PERIOD', '')
-            cal_period_tuple = None
-            if cal_period_str and ',' in str(cal_period_str):
-                parts = str(cal_period_str).split(',')
-                cal_period_tuple = (parts[0].strip(), parts[1].strip())
-
-            # Align and calculate metrics
-            obs_aligned, sim_aligned = self._streamflow_metrics.align_timeseries(
-                sim_series, obs_series, calibration_period=cal_period_tuple
-            )
-
-            results = self._streamflow_metrics.calculate_metrics(
-                obs_aligned, sim_aligned, metrics=['kge', 'nse']
-            )
-            return results
-
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error calculating PRMS metrics: {e}", exc_info=True)
-            import traceback
-            self.logger.debug(traceback.format_exc())
-            return {'kge': self.penalty_score, 'error': str(e)}
-
-    def _extract_streamflow_from_statvar(self, statvar_file: Path) -> Optional[pd.Series]:
-        """
-        Extract streamflow from PRMS statvar text file.
-
-        The statvar file has lines like:
-        ``2 year month day hour min sec nstep seg_outflow_1 hru_actet_1 ...``
-
-        Args:
-            statvar_file: Path to statvar.dat
-
-        Returns:
-            Time series of streamflow in m3/s, or None on failure
-        """
-        try:
-            lines = statvar_file.read_text(encoding='utf-8').strip().split('\n')
-
-            dates = []
-            values = []
-            for line in lines:
-                parts = line.strip().split()
-                if len(parts) >= 9:
-                    try:
-                        year = int(parts[1])
-                        month = int(parts[2])
-                        day = int(parts[3])
-                        # seg_outflow is typically the first output variable (index 7)
-                        streamflow = float(parts[7])
-                        date = pd.Timestamp(year=year, month=month, day=day)
-                        dates.append(date)
-                        # PRMS seg_outflow is in cfs, convert to cms
-                        values.append(streamflow * 0.0283168)
-                    except (ValueError, IndexError):
-                        continue
-
-            if dates:
-                return pd.Series(values, index=dates, name='PRMS_discharge_cms')
-
-            return None
-
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error extracting PRMS streamflow: {e}", exc_info=True)
-            return None
+        """Snow-cover and glacier mass-balance scores when PRMS_CRYOSPHERE_CONSTRAINTS is on."""
+        if not resolve_config_value(
+            config,
+            lambda: config.model.prms.cryosphere_constraints,
+            dict_key='PRMS_CRYOSPHERE_CONSTRAINTS',
+        ):
+            return {}
+        from ..cryosphere import calculate_constraints
+        settings_dir = kwargs.get('settings_dir')
+        parameter_file = Path(settings_dir) / 'params.dat' if settings_dir else project_dir / 'settings/PRMS/params.dat'
+        return calculate_constraints(
+            self._find_statvar(output_dir, config, **kwargs), parameter_file, project_dir,
+            resolve_config_value(config, lambda: config.domain.calibration_period, '', 'CALIBRATION_PERIOD'),
+            resolve_config_value(
+                config,
+                lambda: config.model.prms.snow_cover_error_scale,
+                dict_key='PRMS_SNOW_COVER_ERROR_SCALE',
+            ),
+            resolve_config_value(
+                config,
+                lambda: config.model.prms.glacier_mb_error_scale,
+                dict_key='PRMS_GLACIER_MB_ERROR_SCALE',
+            ))
 
     @staticmethod
     def evaluate_worker_function(task_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -489,49 +404,10 @@ class PRMSWorker(BaseWorker):
 
 
 def _evaluate_prms_parameters_worker(task_data: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Module-level worker function for MPI/ProcessPool execution.
-
-    Args:
-        task_data: Task dictionary
-
-    Returns:
-        Result dictionary
-    """
-    import os
-    import random
-    import signal
-    import time
-    import traceback
-
-    def signal_handler(signum, frame):
-        sys.exit(1)
-
-    try:
-        signal.signal(signal.SIGTERM, signal_handler)
-        signal.signal(signal.SIGINT, signal_handler)
-    except ValueError:
-        pass
-
-    os.environ.update({
-        'OMP_NUM_THREADS': '1',
-        'MKL_NUM_THREADS': '1',
-        'OPENBLAS_NUM_THREADS': '1',
-        'MallocStackLogging': '0',
-    })
-
-    time.sleep(random.uniform(0.1, 0.5))
-
-    try:
-        worker = PRMSWorker(config=task_data.get('config'))
-        task = WorkerTask.from_legacy_dict(task_data)
-        result = worker.evaluate(task)
-        return result.to_legacy_dict()
-    except Exception as e:  # noqa: BLE001 — calibration resilience
-        return {
-            'individual_id': task_data.get('individual_id', -1),
-            'params': task_data.get('params', {}),
-            'score': ModelDefaults.PENALTY_SCORE,
-            'error': f'PRMS worker exception: {str(e)}\n{traceback.format_exc()}',
-            'proc_id': task_data.get('proc_id', -1)
-        }
+    """Module-level worker function for MPI/ProcessPool execution (delegates to ``run_worker_task``)."""
+    return run_worker_task(
+        PRMSWorker,
+        task_data,
+        model_name='PRMS',
+        extra_env=MACOS_MALLOC_QUIET_ENV,
+    )

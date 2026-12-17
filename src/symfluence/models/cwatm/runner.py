@@ -9,8 +9,9 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
+from symfluence.core.modeling.base import BaseModelRunner
+from symfluence.core.path_resolver import resolve_install_dir
 from symfluence.core.registries import R
-from symfluence.models.base import BaseModelRunner
 
 
 @R.runners.add('CWATM')
@@ -28,27 +29,21 @@ class CWatMRunner(BaseModelRunner):
 
         install_path = self._get_config_value(
             lambda: self.config.model.cwatm.install_path,
-            default='default',
+            dict_key='CWATM_INSTALL_PATH',
         )
-        if install_path == 'default' or install_path is None:
-            data_dir = self._get_config_value(
-                lambda: self.config.system.data_dir,
-                default='.', dict_key='SYMFLUENCE_DATA_DIR',
-            )
-            self.cwatm_dir = Path(data_dir) / 'installs' / 'cwatm'
-        else:
-            self.cwatm_dir = Path(install_path)
+        data_dir = self._get_config_value(
+            lambda: self.config.system.data_dir,
+            default='.', dict_key='SYMFLUENCE_DATA_DIR',
+        )
+        self.cwatm_dir = resolve_install_dir(install_path, data_dir, 'installs/cwatm')
 
-        exe_name = self._get_config_value(
-            lambda: self.config.model.cwatm.exe,
-            default='run_cwatm.py',
-        )
+        exe_name = self._get_config_value(lambda: self.config.model.cwatm.exe, dict_key='CWATM_EXE')
         self.runner_script = self.cwatm_dir / exe_name
 
     def run(self, **kwargs) -> Optional[Path]:
         config_file = self._get_config_value(
             lambda: self.config.model.cwatm.config_file,
-            default='settings.ini',
+            dict_key='CWATM_CONFIG_FILE',
         )
         ini_path = self.settings_dir / config_file
         if not ini_path.exists():
@@ -59,15 +54,9 @@ class CWatMRunner(BaseModelRunner):
 
         cmd = [sys.executable, str(self.runner_script), str(ini_path), '-q']
 
-        timeout = self._get_config_value(
-            lambda: self.config.model.cwatm.timeout,
-            default=14400,
-        )
+        timeout = self._get_config_value(lambda: self.config.model.cwatm.timeout, dict_key='CWATM_TIMEOUT')
 
-        log_dir = (
-            self.project_dir / "simulations"
-            / self._get_experiment_id() / "CWATM" / "logs"
-        )
+        log_dir = self.get_simulation_dir('CWATM', self._get_experiment_id()) / 'logs'
         log_dir.mkdir(parents=True, exist_ok=True)
 
         self.logger.info(f"Running CWatM for domain: {self.domain_name}")
@@ -81,10 +70,7 @@ class CWatMRunner(BaseModelRunner):
         if not result.success:
             self.logger.error(f"CWatM simulation failed (rc={result.returncode})")
 
-        output_dir = (
-            self.project_dir / "simulations"
-            / self._get_experiment_id() / "CWATM"
-        )
+        output_dir = self.get_simulation_dir('CWATM', self._get_experiment_id())
         return output_dir if result.success else None
 
     def _get_experiment_id(self) -> str:

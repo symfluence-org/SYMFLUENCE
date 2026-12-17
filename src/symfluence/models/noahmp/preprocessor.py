@@ -22,8 +22,9 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
+from symfluence.core.path_resolver import resolve_install_dir
 from symfluence.core.registries import R
-from symfluence.models.base.base_preprocessor import BaseModelPreProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +58,7 @@ class NoahMPPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         resources/base_settings/NOAH — with the NGEN NOAH BMI module; there is
         no separate ``NOAHMP`` resource directory. Override the default lookup
         (which keys on MODEL_NAME) to use ``NOAH``."""
-        from symfluence.resources import get_base_settings_dir
+        from symfluence.core.modeling.base_settings import get_base_settings_dir
         code_dir_value = self._get_config_value(
             lambda: self.config.system.code_dir, default=None)
         if code_dir_value:
@@ -89,11 +90,13 @@ class NoahMPPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         ``YYYY MM DD HH MM  windspd airtemp spechum airpres SWRad LWRad pptrate RH``
         using a Fortran format of ``(I4.4, 4(1x,I2.2), 8(F17.10))``.
         """
+        # Only the forcing remapped onto this run's HRUs (issue #339).
+        run_files = self._select_run_forcing(sorted(self.forcing_basin_path.glob('*.nc')))
         try:
             self.noahmp_forcing_dir.mkdir(parents=True, exist_ok=True)
 
             # Locate forcing NetCDF
-            forcing_files = sorted(self.forcing_basin_path.glob('*.nc'))
+            forcing_files = run_files
             if not forcing_files:
                 logger.error(f"No forcing NetCDF found in {self.forcing_basin_path}")
                 return
@@ -193,17 +196,13 @@ class NoahMPPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             # Copy parameter lookup tables from install directory
             install_path = self._get_config_value(
                 lambda: self.config.model.noahmp.install_path,
-                default='default',
                 dict_key='NOAHMP_INSTALL_PATH',
             )
-            if install_path == 'default':
-                data_dir = Path(self._get_config_value(
-                    lambda: self.config.system.data_dir,
-                    dict_key='SYMFLUENCE_DATA_DIR',
-                ))
-                install_dir = data_dir / 'installs' / 'noah-owp-modular'
-            else:
-                install_dir = Path(install_path)
+            data_dir = self._get_config_value(
+                lambda: self.config.system.data_dir,
+                dict_key='SYMFLUENCE_DATA_DIR',
+            )
+            install_dir = resolve_install_dir(install_path, data_dir, 'installs/noah-owp-modular')
 
             params_dir = install_dir / 'parameters'
             for tbl in ['GENPARM.TBL', 'SOILPARM.TBL', 'MPTABLE.TBL']:
@@ -249,7 +248,6 @@ class NoahMPPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         # Dynamic vegetation option from config (default 1)
         dynamic_veg = int(self._get_config_value(
             lambda: self.config.model.noahmp.dynamic_veg_option,
-            default=1,
             dict_key='NOAHMP_DYNAMIC_VEG_OPTION',
         ))
 
@@ -341,7 +339,7 @@ class NoahMPPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
     def _get_lat(self) -> float:
         """Get latitude from configuration or default."""
         return float(self._get_config_value(
-            lambda: self.config.domain.latitude,
+            lambda: None,
             default=51.0,
             dict_key='DOMAIN_LATITUDE',
         ))
@@ -349,7 +347,7 @@ class NoahMPPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
     def _get_lon(self) -> float:
         """Get longitude from configuration or default."""
         return float(self._get_config_value(
-            lambda: self.config.domain.longitude,
+            lambda: None,
             default=-116.0,
             dict_key='DOMAIN_LONGITUDE',
         ))

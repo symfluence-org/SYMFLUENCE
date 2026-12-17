@@ -83,7 +83,7 @@ class ERA5LandHandler(BaseObservationHandler):
         """Acquire ERA5-Land data via cloud acquisition."""
         era5_dir = Path(self._get_config_value(lambda: None, default=self.project_observations_dir / "era5_land", dict_key='ERA5_LAND_DIR'))
 
-        force_download = self._get_config_value(lambda: self.config.data.force_download, default=False)
+        force_download = self._get_config_value(lambda: self.config.data.force_download, dict_key='FORCE_DOWNLOAD')
         has_files = era5_dir.exists() and any(era5_dir.glob("*.nc"))
 
         if not has_files or force_download:
@@ -330,7 +330,7 @@ class ERA5LandHandler(BaseObservationHandler):
         # Identify variables that need sum vs mean
         sum_vars = ['precip', 'et', 'pet', 'runoff', 'evaporation']
         # Mean variables used implicitly via else branch below
-        _mean_vars = ['temp', 'soil_moisture', 'snow', 'swe']  # noqa: F841
+        _mean_vars = ['temp', 'soil_moisture', 'snow', 'swe']
 
         result_cols = {}
         for col in df.columns:

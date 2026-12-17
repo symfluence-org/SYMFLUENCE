@@ -23,8 +23,29 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from symfluence.core.calibration.parameters.base_parameter_manager import BaseParameterManager
 from symfluence.core.registries import R
-from symfluence.optimization.core.base_parameter_manager import BaseParameterManager
+
+
+def read_drn_conductance(drn_path: Path) -> Optional[float]:
+    """Conductance of the first cell in a lumped gwf.drn PERIOD block, or None."""
+    try:
+        in_period = False
+        for line in drn_path.read_text().splitlines():
+            tokens = line.split()
+            if not tokens:
+                continue
+            head = tokens[0].upper()
+            if head == 'BEGIN' and len(tokens) > 1 and tokens[1].upper() == 'PERIOD':
+                in_period = True
+            elif head == 'END':
+                in_period = False
+            elif in_period and len(tokens) >= 5:
+                return float(tokens[4])
+    except (OSError, ValueError):
+        return None
+    return None
+
 
 # MODFLOW groundwater parameter bounds
 MODFLOW_DEFAULT_BOUNDS = {
@@ -42,6 +63,47 @@ MODFLOW_DEFAULT_BOUNDS = {
         'min': 1e4, 'max': 1e8,
         'transform': 'log',
         'description': 'Drain conductance (m2/d) — lumped cell total',
+    },
+    # Basin grid mode (MODFLOW_GRID_MODE: basin)
+    'AQUIFER_THICKNESS': {
+        'min': 10.0, 'max': 500.0,
+        'transform': 'log',
+        'description': 'Aquifer thickness below land surface / streambed (m)',
+    },
+    'RIVER_LEAKANCE': {
+        'min': 0.01, 'max': 1000.0,
+        'transform': 'log',
+        'description': 'River drain conductance per reach length (m2/d per m)',
+    },
+    'SEEPAGE_LEAKANCE': {
+        'min': 1e-4, 'max': 10.0,
+        'transform': 'log',
+        'description': 'Land-surface seepage drain conductance per area (1/d)',
+    },
+    'LAKE_LEAKANCE': {
+        'min': 1e-3, 'max': 100.0,
+        'transform': 'log',
+        'description': 'Lake-bed conductance per lake area (1/d)',
+    },
+    'K_ANISOTROPY': {
+        'min': 0.01, 'max': 1.0,
+        'transform': 'log',
+        'description': 'Horizontal anisotropy K22/K (-), K22 across the K_ANGLE direction',
+    },
+    'K_ZONE_FACTOR': {
+        'min': 1e-3, 'max': 1.0,
+        'transform': 'log',
+        'description': 'K multiplier inside the K zone (MODFLOW_K_ZONE_SHAPEFILE)',
+    },
+    'K_ANGLE': {
+        'min': 0.0, 'max': 90.0,
+        'transform': 'linear',
+        'description': 'Direction of K, degrees counter-clockwise from the grid x axis',
+    },
+    'ZONE_RECHARGE_FACTOR': {
+        'min': 0.0, 'max': 1.0,
+        'transform': 'linear',
+        'description': 'Share of recharge kept in MODFLOW_REDUCED_RECHARGE_ZONES (e.g. glacier beds)',
     },
 }
 
@@ -66,11 +128,8 @@ class CoupledGWParameterManager(BaseParameterManager):
         super().__init__(config, logger, settings_dir)
 
         # Determine the land surface model
-        self.land_model_name = self._get_config_value(
-            lambda: None,
-            default='SUMMA',
-            dict_key='LAND_SURFACE_MODEL',
-        ).upper()
+        from ..land_adapters import resolve_land_model
+        self.land_model_name = resolve_land_model(self.config_dict or config)
 
         # Resolve model-specific settings directories
         self.land_settings_dir = settings_dir / self.land_model_name
@@ -180,6 +239,11 @@ class CoupledGWParameterManager(BaseParameterManager):
         try:
             d = self.modflow_settings_dir
 
+            from ..basin_model import apply_basin_parameters, params_from_config
+            mf_cfg = self.config.model.modflow if getattr(self.config, 'model', None) else None
+            if apply_basin_parameters(d, params, params_from_config(mf_cfg)):
+                return True
+
             if 'K' in params:
                 self._write_npf(d, params['K'])
 
@@ -269,6 +333,24 @@ class CoupledGWParameterManager(BaseParameterManager):
             "END PERIOD 1\n"
         )
 
+    def _initial_drain_conductance(self) -> float:
+        """Starting DRAIN_CONDUCTANCE: configured value, else the preprocessed gwf.drn's.
+
+        When MODFLOW_DRAIN_CONDUCTANCE is unset the preprocessor writes an
+        area-scaled value into gwf.drn; start calibration from that, falling
+        back to the lower calibration bound if the file can't be read.
+        """
+        configured = self._get_config_value(
+            lambda: self.config.model.modflow.drain_conductance if self.config.model and self.config.model.modflow else None,
+            default=None
+        )
+        if configured is not None:
+            return float(configured)
+        written = read_drn_conductance(self.modflow_settings_dir / "gwf.drn")
+        if written is not None:
+            return written
+        return float(MODFLOW_DEFAULT_BOUNDS['DRAIN_CONDUCTANCE']['min'])
+
     def get_initial_parameters(self) -> Optional[Dict[str, Any]]:
         """Get initial parameter values from land surface files and MODFLOW defaults."""
         params = self._land_pm.get_initial_parameters() or {}
@@ -282,11 +364,16 @@ class CoupledGWParameterManager(BaseParameterManager):
                 lambda: self.config.model.modflow.sy if self.config.model and self.config.model.modflow else None,
                 default=0.05
             )),
-            'DRAIN_CONDUCTANCE': float(self._get_config_value(
-                lambda: self.config.model.modflow.drain_conductance if self.config.model and self.config.model.modflow else None,
-                default=1e4
-            )),
+            'DRAIN_CONDUCTANCE': self._initial_drain_conductance(),
         }
+        mf = self.config.model.modflow if getattr(self.config, 'model', None) else None
+        if mf is not None:
+            modflow_defaults.update(AQUIFER_THICKNESS=float(mf.aquifer_thickness),
+                                    RIVER_LEAKANCE=float(mf.river_leakance),
+                                    SEEPAGE_LEAKANCE=float(mf.seepage_leakance),
+                                    LAKE_LEAKANCE=float(mf.lake_leakance),
+                                    K_ANISOTROPY=float(mf.k_anisotropy), K_ANGLE=float(mf.k_angle),
+                                    ZONE_RECHARGE_FACTOR=float(mf.zone_recharge_factor))
         for p in self.modflow_params:
             if p in modflow_defaults:
                 params[p] = modflow_defaults[p]

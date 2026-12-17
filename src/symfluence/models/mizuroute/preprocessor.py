@@ -14,9 +14,9 @@ from pathlib import Path
 from shutil import copyfile
 from typing import Any, Dict, List, Optional
 
+from symfluence.core.geometry_utils import GeospatialUtilsMixin
+from symfluence.core.modeling.base import BaseModelPreProcessor
 from symfluence.core.registries import R
-from symfluence.geospatial.geometry_utils import GeospatialUtilsMixin
-from symfluence.models.base import BaseModelPreProcessor
 from symfluence.models.mizuroute.control_writer import ControlFileWriter
 from symfluence.models.mizuroute.mixins import MizuRouteConfigMixin
 
@@ -30,7 +30,7 @@ class MizuRoutePreProcessor(BaseModelPreProcessor, GeospatialUtilsMixin, MizuRou
     network topology file creation, remapping file generation, and control file writing.
     It supports multiple domain discretization strategies (lumped, semi-distributed,
     distributed, grid-based) and integrates with various hydrological models as runoff
-    sources (SUMMA, FUSE, GR, NextGen, HYPE).
+    sources (SUMMA, FUSE, GR, NextGen).
 
     Supported Domain Types:
         Lumped:
@@ -58,7 +58,6 @@ class MizuRoutePreProcessor(BaseModelPreProcessor, GeospatialUtilsMixin, MizuRou
         - FUSE: Framework for Understanding Structural Errors
         - GR: Parsimonious hydrological models (GR4J, GR5J, GR6J)
         - NextGen (NGEN): NOAA modular BMI framework
-        - HYPE: Semi-distributed hydrological model
 
     Processing Workflow:
         1. **Initialization**: Set up directories, handle custom paths for parallel runs
@@ -86,12 +85,11 @@ class MizuRoutePreProcessor(BaseModelPreProcessor, GeospatialUtilsMixin, MizuRou
             _create_grid_topology_file(): Grid-based distributed topology
             _check_if_headwater_basin(): Detect headwater basins with no river network
             _create_synthetic_river_network(): Generate single-segment network for headwaters
-            _fix_routing_cycles(): Graph algorithm to detect and fix cycles (167 lines)
+            _fix_routing_cycles(): Graph algorithm to detect and fix cycles
             _find_closest_segment_to_pour_point(): Locate segment nearest to basin outlet
 
         Remapping (delegated to MizuRouteRemapGenerator):
             create_area_weighted_remap_file(): Area-based weights from delineated catchments
-            create_equal_weight_remap_file(): Uniform weights for all segments
             remap_summa_catchments_to_routing(): Spatial intersection remapping
 
         Control File Generation:
@@ -249,7 +247,7 @@ class MizuRoutePreProcessor(BaseModelPreProcessor, GeospatialUtilsMixin, MizuRou
         - models.mizuroute.remap_generator.MizuRouteRemapGenerator: Remapping file generation
         - models.mizuroute.control_writer.ControlFileWriter: Control file generation
         - models.mizuroute.mixins.MizuRouteConfigMixin: Configuration accessors
-        - geospatial.geometry_utils.GeospatialUtilsMixin: Spatial utilities
+        - core.geometry_utils.GeospatialUtilsMixin: Spatial utilities
         - models.base.BaseModelPreProcessor: Base preprocessor interface
     """
 
@@ -394,7 +392,7 @@ class MizuRoutePreProcessor(BaseModelPreProcessor, GeospatialUtilsMixin, MizuRou
             return super().copy_base_settings(source_dir, file_patterns)
 
         self.logger.info("Copying mizuRoute base settings")
-        from symfluence.resources import get_base_settings_dir
+        from symfluence.core.modeling.base_settings import get_base_settings_dir
         base_settings_path = get_base_settings_dir('mizuRoute')
         self.setup_dir.mkdir(parents=True, exist_ok=True)
 

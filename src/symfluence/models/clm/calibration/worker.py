@@ -13,7 +13,6 @@ import logging
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -21,14 +20,19 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from symfluence.core.constants import ModelDefaults
+from symfluence.core.calibration.workers.base_worker import (
+    MACOS_MALLOC_QUIET_ENV,
+    run_worker_task,
+)
+from symfluence.core.calibration.workers.streamflow_worker import StreamflowWorker
+from symfluence.core.exceptions import ModelExecutionError
+from symfluence.core.logging_utils import log_once
+from symfluence.core.mixins.config import resolve_config_value
 from symfluence.core.registries import R
-from symfluence.evaluation.utilities import StreamflowMetrics
-from symfluence.optimization.workers.base_worker import BaseWorker, WorkerTask
 
 
 @R.workers.add('CLM')
-class CLMWorker(BaseWorker):
+class CLMWorker(StreamflowWorker):
     """
     Worker for CLM5 model calibration.
 
@@ -43,9 +47,7 @@ class CLMWorker(BaseWorker):
         logger: Optional[logging.Logger] = None,
     ):
         super().__init__(config, logger)
-        self._routing_params: Dict[str, float] = {}
 
-    _streamflow_metrics = StreamflowMetrics()
 
     def apply_parameters(
         self,
@@ -71,8 +73,8 @@ class CLMWorker(BaseWorker):
             self.logger.debug(f"Applying CLM parameters to {settings_dir}")
 
             config = kwargs.get('config', self.config) or {}
-            domain_name = config.get('DOMAIN_NAME', '')
-            data_dir_raw = config.get('SYMFLUENCE_DATA_DIR', '.')
+            domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
+            data_dir_raw = resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR')
             self.logger.debug(
                 f"CLM worker config: DOMAIN_NAME={domain_name}, "
                 f"SYMFLUENCE_DATA_DIR={data_dir_raw}, "
@@ -123,23 +125,32 @@ class CLMWorker(BaseWorker):
                     f"Copied CLM settings from {original_settings_dir}"
                 )
 
+            # Shared FORCING_CORRECTION: FC_* values correct a copy of the
+            # DATM forcing for this settings directory; not CLM parameters.
+            from ..forcing_correction import apply_stream_correction, needs_reset, split_params
+            params, forcing_values = split_params(params)
+            if forcing_values or needs_reset(settings_dir):
+                apply_stream_correction(settings_dir, forcing_values, self.logger)
+
             # Reject infeasible parameter combinations early (before file I/O)
             if not self._validate_params(params):
-                self.logger.warning("Parameter combination rejected by feasibility check")
+                log_once(self.logger, logging.WARNING, key='clm-infeasible-params',
+                         message="Parameter combination rejected by feasibility check")
                 return False
 
             # Apply parameters using parameter manager logic
-            from .parameter_manager import CLM_PARAM_DEFS
+            from .parameter_manager import CLM_PARAM_DEFS, check_removed_params
+            check_removed_params(list(params))
 
             # Separate by target
             nl_params = {}
             params_nc = {}
             surfdata_params = {}
-            routing_params = {}
 
             for name, value in params.items():
                 if name not in CLM_PARAM_DEFS:
-                    self.logger.warning(f"Unknown CLM param: {name}")
+                    log_once(self.logger, logging.WARNING, key=f'clm-unknown-param-{name}',
+                             message=f"Unknown CLM param: {name}")
                     continue
                 target = CLM_PARAM_DEFS[name][0]
                 if target == 'namelist':
@@ -148,11 +159,6 @@ class CLMWorker(BaseWorker):
                     params_nc[name] = value
                 elif target == 'surfdata':
                     surfdata_params[name] = value
-                elif target == 'routing':
-                    routing_params[name] = value
-
-            # Store routing params for use in calculate_metrics
-            self._routing_params = routing_params
 
             success = True
 
@@ -352,7 +358,7 @@ class CLMWorker(BaseWorker):
         """
         import netCDF4
 
-        from .parameter_manager import CLM_PARAM_DEFS
+        from .parameter_manager import apply_texture_offsets
 
         surfdata_file = params_dir / 'surfdata_clm.nc'
         if not surfdata_file.exists():
@@ -365,24 +371,20 @@ class CLMWorker(BaseWorker):
 
         ds = netCDF4.Dataset(str(surfdata_file), 'r+')
 
-        for name, value in params.items():
-            if name not in CLM_PARAM_DEFS:
-                continue
-            _, nc_var, _ = CLM_PARAM_DEFS[name]
-
-            if name == 'fmax' and 'FMAX' in ds.variables:
-                ds.variables['FMAX'][:] = value
-            elif name == 'organic_max' and 'ORGANIC' in ds.variables:
-                org = ds.variables['ORGANIC'][:]
-                ds.variables['ORGANIC'][:] = np.minimum(org, value)
-            elif name.endswith('_mult') and nc_var and nc_var in ds.variables:
-                base_vals = ds.variables[nc_var][:].copy()
-                new_vals = base_vals * value
-                if name == 'watsat_mult':
-                    new_vals = np.clip(new_vals, 0.01, 0.95)
-                elif name == 'hksat_mult':
-                    new_vals = np.maximum(new_vals, 1e-10)
-                ds.variables[nc_var][:] = new_vals
+        if 'fmax' in params and 'FMAX' in ds.variables:
+            ds.variables['FMAX'][:] = params['fmax']
+        if 'organic_max' in params and 'ORGANIC' in ds.variables:
+            org = ds.variables['ORGANIC'][:]
+            ds.variables['ORGANIC'][:] = np.minimum(org, params['organic_max'])
+        # Texture is applied to the fresh copy made in apply_parameters, so
+        # offsets never compound across evaluations.
+        if {'sand_offset', 'clay_offset'} & set(params) and \
+                {'PCT_SAND', 'PCT_CLAY'} <= set(ds.variables):
+            sand, clay = apply_texture_offsets(
+                ds.variables['PCT_SAND'][:], ds.variables['PCT_CLAY'][:],
+                params.get('sand_offset', 0.0), params.get('clay_offset', 0.0))
+            ds.variables['PCT_SAND'][:] = sand
+            ds.variables['PCT_CLAY'][:] = clay
 
         ds.close()
         return True
@@ -421,17 +423,6 @@ class CLMWorker(BaseWorker):
             )
             return False
 
-        # Low porosity + high conductivity → numerical instability
-        wm = params.get('watsat_mult')
-        hm = params.get('hksat_mult')
-        if wm is not None and hm is not None:
-            if wm < 0.85 and hm > 5.0:
-                self.logger.debug(
-                    f"Infeasible: watsat_mult={wm:.3f} < 0.85 "
-                    f"with hksat_mult={hm:.3f} > 5.0"
-                )
-                return False
-
         return True
 
     def run_model(
@@ -460,17 +451,21 @@ class CLMWorker(BaseWorker):
             self._cleanup_stale_output(output_dir)
 
             # Get executable
-            install_path = config.get('CLM_INSTALL_PATH', 'default')
+            install_path = resolve_config_value(
+                config,
+                lambda: config.model.clm.install_path,
+                dict_key='CLM_INSTALL_PATH',
+            )
             if install_path == 'default':
                 # Installs are at SYMFLUENCE_CODE_DIR + _data/installs/clm
-                code_dir = Path(config.get('SYMFLUENCE_CODE_DIR', '.'))
+                code_dir = Path(resolve_config_value(config, lambda: config.system.code_dir, '.', 'SYMFLUENCE_CODE_DIR'))
                 install_path = str(code_dir.parent / (code_dir.name + '_data') / 'installs' / 'clm')
                 if not Path(install_path).exists():
                     # Fallback: try standard data dir structure
-                    data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+                    data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
                     install_path = str(data_dir.parent / 'installs' / 'clm')
 
-            exe_name = config.get('CLM_EXE', 'cesm.exe')
+            exe_name = resolve_config_value(config, lambda: config.model.clm.exe, dict_key='CLM_EXE')
             clm_exe = Path(install_path) / 'bin' / exe_name
             if not clm_exe.exists():
                 clm_exe = Path(install_path) / exe_name
@@ -487,6 +482,9 @@ class CLMWorker(BaseWorker):
             ]
             # Create timing dirs that cesm.exe expects
             (output_dir / 'timing' / 'checkpoints').mkdir(parents=True, exist_ok=True)
+            # use_init_interp writes ./init_generated_files/finidat_interp_dest.nc
+            # (fixed path in CTSM 5.3, not a namelist item)
+            (output_dir / 'init_generated_files').mkdir(parents=True, exist_ok=True)
 
             for name in runtime_files:
                 src = settings_dir / name
@@ -495,7 +493,7 @@ class CLMWorker(BaseWorker):
 
             # Execute — use a short timeout since single-point CLM
             # finishes in ~7 min but can hang in ESMF finalization
-            timeout = int(config.get('CLM_TIMEOUT', 900))
+            timeout = int(resolve_config_value(config, lambda: config.model.clm.timeout, dict_key='CLM_TIMEOUT'))
             env = os.environ.copy()
             env.update({
                 'OMP_NUM_THREADS': '1',
@@ -564,7 +562,7 @@ class CLMWorker(BaseWorker):
                 if h0_count >= expected_h0:
                     if all_done_time is None:
                         all_done_time = time.time()
-                        self.logger.info(
+                        self.logger.debug(
                             f"All {h0_count} h0 files written after "
                             f"{elapsed}s, waiting for clean exit..."
                         )
@@ -628,10 +626,14 @@ class CLMWorker(BaseWorker):
 
             if proc.returncode != 0:
                 if len(hist_files) >= min_hist_files:
-                    self.logger.warning(
-                        f"CLM returned rc={proc.returncode} but "
-                        f"{len(hist_files)} history files exist — "
-                        f"treating as success (ESMF finalization issue)"
+                    log_once(
+                        self.logger, logging.WARNING,
+                        key='clm-esmf-finalization-rc',
+                        message=(
+                            f"CLM returned rc={proc.returncode} but "
+                            f"{len(hist_files)} history files exist — "
+                            f"treating as success (ESMF finalization issue)"
+                        ),
                     )
                 else:
                     # Read stderr from file for error reporting
@@ -661,136 +663,64 @@ class CLMWorker(BaseWorker):
             self.logger.debug(traceback.format_exc())
             return False
 
-    def calculate_metrics(
+    def read_simulated_streamflow(
         self,
         output_dir: Path,
-        config: Dict,
-        **kwargs,
-    ) -> Dict:
-        """
-        Calculate streamflow metrics from CLM output.
+        config: Dict[str, Any],
+        **kwargs
+    ) -> Optional[pd.Series]:
+        """Basin discharge (m3/s) from this trial's CLM history files, warm-up removed."""
+        output_dir = Path(output_dir)
 
-        Extracts QRUNOFF (mm/s), converts to m3/s, aligns with
-        observations, and computes KGE/NSE.
-        """
-        try:
-            output_dir = Path(output_dir)
+        # Find and open history files
+        hist_files = sorted(output_dir.glob('*.clm2.h0.*.nc'))
+        if not hist_files:
+            raise ModelExecutionError('No CLM output')
 
-            # Find and open history files
-            hist_files = sorted(output_dir.glob('*.clm2.h0.*.nc'))
-            if not hist_files:
-                return {'kge': self.penalty_score, 'error': 'No CLM output'}
+        import warnings
+        with warnings.catch_warnings():
+            warnings.filterwarnings('ignore', category=FutureWarning)
+            ds = xr.open_mfdataset(hist_files, combine='by_coords')
 
-            import warnings
-            with warnings.catch_warnings():
-                warnings.filterwarnings('ignore', category=FutureWarning)
-                ds = xr.open_mfdataset(hist_files, combine='by_coords')
-
-            # Extract QRUNOFF
-            if 'QRUNOFF' in ds:
-                qrunoff = ds['QRUNOFF']
-            elif 'QOVER' in ds and 'QDRAI' in ds:
-                qrunoff = ds['QOVER'] + ds['QDRAI']
-            else:
-                ds.close()
-                return {
-                    'kge': self.penalty_score,
-                    'error': 'No runoff variable',
-                }
-
-            # Squeeze spatial dims
-            for dim in list(qrunoff.dims):
-                if dim != 'time' and qrunoff.sizes[dim] == 1:
-                    qrunoff = qrunoff.squeeze(dim)
-
-            total_runoff = qrunoff.values.flatten()
-            times = pd.to_datetime(ds['time'].values)
+        # Extract QRUNOFF
+        if 'QRUNOFF' in ds:
+            qrunoff = ds['QRUNOFF']
+        elif 'QOVER' in ds and 'QDRAI' in ds:
+            qrunoff = ds['QOVER'] + ds['QDRAI']
+        else:
             ds.close()
+            raise ModelExecutionError('No runoff variable')
 
-            # Convert mm/s → m3/s
-            domain_name = config.get('DOMAIN_NAME')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-            project_dir = data_dir / f'domain_{domain_name}'
+        # Squeeze spatial dims
+        for dim in list(qrunoff.dims):
+            if dim != 'time' and qrunoff.sizes[dim] == 1:
+                qrunoff = qrunoff.squeeze(dim)
 
-            area_km2 = self._streamflow_metrics.get_catchment_area(
-                config, project_dir, domain_name, source='shapefile'
+        total_runoff = qrunoff.values.flatten()
+        times = pd.to_datetime(ds['time'].values)
+        ds.close()
+
+        # Convert mm/s → m3/s
+        domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
+        data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
+        project_dir = data_dir / f'domain_{domain_name}'
+
+        area_km2 = self._streamflow_metrics.get_catchment_area(
+            config, project_dir, domain_name, source='shapefile'
+        )
+        area_m2 = area_km2 * 1e6
+        streamflow_m3s = total_runoff * area_m2 / 1000.0
+
+        sim_series = pd.Series(streamflow_m3s, index=times)
+
+        # Skip warmup
+        warmup_days = int(resolve_config_value(config, lambda: config.model.clm.warmup_days, dict_key='CLM_WARMUP_DAYS'))
+        if warmup_days > 0 and len(sim_series) > warmup_days:
+            sim_series = sim_series.iloc[warmup_days:]
+            self.logger.debug(
+                f"Skipped {warmup_days} warmup days"
             )
-            area_m2 = area_km2 * 1e6
-            streamflow_m3s = total_runoff * area_m2 / 1000.0
-
-            # Apply linear reservoir routing if route_k > 1
-            route_k = self._routing_params.get('route_k', 1.0)
-            if route_k > 1.0:
-                streamflow_m3s = self._apply_routing(
-                    streamflow_m3s, route_k
-                )
-
-            sim_series = pd.Series(streamflow_m3s, index=times)
-
-            # Skip warmup
-            warmup_days = int(config.get('CLM_WARMUP_DAYS', 365))
-            if warmup_days > 0 and len(sim_series) > warmup_days:
-                sim_series = sim_series.iloc[warmup_days:]
-                self.logger.debug(
-                    f"Skipped {warmup_days} warmup days"
-                )
-
-            # Load observations
-            obs_values, obs_index = self._streamflow_metrics.load_observations(
-                config, project_dir, domain_name, resample_freq='D'
-            )
-            if obs_values is None:
-                return {'kge': self.penalty_score, 'error': 'No observations'}
-
-            obs_series = pd.Series(obs_values, index=obs_index)
-
-            # Align over calibration period only (not evaluation)
-            cal_period_str = config.get('CALIBRATION_PERIOD')
-            calibration_period = None
-            if cal_period_str:
-                parts = [s.strip() for s in str(cal_period_str).split(',')]
-                if len(parts) == 2:
-                    calibration_period = (parts[0], parts[1])
-
-            obs_aligned, sim_aligned = self._streamflow_metrics.align_timeseries(
-                sim_series, obs_series,
-                calibration_period=calibration_period,
-            )
-
-            results = self._streamflow_metrics.calculate_metrics(
-                obs_aligned, sim_aligned, metrics=['kge', 'nse']
-            )
-            return results
-
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error calculating CLM metrics: {e}", exc_info=True)
-            import traceback
-            self.logger.debug(traceback.format_exc())
-            return {'kge': self.penalty_score, 'error': str(e)}
-
-    @staticmethod
-    def _apply_routing(
-        streamflow: np.ndarray, k: float
-    ) -> np.ndarray:
-        """Apply linear reservoir routing to raw CLM streamflow.
-
-        CLM produces instantaneous runoff with no basin travel time.
-        This applies a single linear reservoir to create delayed flow:
-            Q_out(t) = (1 - 1/K) * Q_out(t-1) + (1/K) * Q_in(t)
-
-        Args:
-            streamflow: Raw streamflow array (m3/s)
-            k: Storage time constant in days. K=1 is passthrough.
-
-        Returns:
-            Routed streamflow array (m3/s), same length.
-        """
-        alpha = 1.0 / max(k, 1.0)
-        routed = np.empty_like(streamflow)
-        routed[0] = streamflow[0]
-        for i in range(1, len(routed)):
-            routed[i] = (1.0 - alpha) * routed[i - 1] + alpha * streamflow[i]
-        return routed
+        return sim_series
 
     def _cleanup_stale_output(self, output_dir: Path) -> None:
         """Remove ALL stale output/restart files before a new run.
@@ -818,49 +748,10 @@ class CLMWorker(BaseWorker):
 
 
 def _evaluate_clm_parameters_worker(task_data: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Module-level worker function for MPI/ProcessPool execution.
-
-    Args:
-        task_data: Task dictionary
-
-    Returns:
-        Result dictionary
-    """
-    import os
-    import random
-    import signal
-    import time
-    import traceback
-
-    def signal_handler(signum, frame):
-        sys.exit(1)
-
-    try:
-        signal.signal(signal.SIGTERM, signal_handler)
-        signal.signal(signal.SIGINT, signal_handler)
-    except ValueError:
-        pass
-
-    os.environ.update({
-        'OMP_NUM_THREADS': '1',
-        'MKL_NUM_THREADS': '1',
-        'OPENBLAS_NUM_THREADS': '1',
-        'MallocStackLogging': '0',
-    })
-
-    time.sleep(random.uniform(0.1, 0.5))
-
-    try:
-        worker = CLMWorker(config=task_data.get('config'))
-        task = WorkerTask.from_legacy_dict(task_data)
-        result = worker.evaluate(task)
-        return result.to_legacy_dict()
-    except Exception as e:  # noqa: BLE001 — calibration resilience
-        return {
-            'individual_id': task_data.get('individual_id', -1),
-            'params': task_data.get('params', {}),
-            'score': ModelDefaults.PENALTY_SCORE,
-            'error': f'CLM worker exception: {str(e)}\n{traceback.format_exc()}',
-            'proc_id': task_data.get('proc_id', -1),
-        }
+    """Module-level worker function for MPI/ProcessPool execution (delegates to ``run_worker_task``)."""
+    return run_worker_task(
+        CLMWorker,
+        task_data,
+        model_name='CLM',
+        extra_env=MACOS_MALLOC_QUIET_ENV,
+    )

@@ -16,9 +16,9 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from symfluence.core.metrics import kge, kge_np, kge_prime, mae, nse, rmse
+from symfluence.core.modeling.base import StandardModelPostProcessor
 from symfluence.core.registries import R
-from symfluence.evaluation.metrics import kge, kge_np, kge_prime, mae, nse, rmse
-from symfluence.models.base import StandardModelPostProcessor
 
 
 @R.postprocessors.add('LSTM')
@@ -172,7 +172,10 @@ class LSTMPostProcessor(StandardModelPostProcessor):
             ds['gruId'] = (['gru'], np.array(hru_ids, dtype='int32'))
 
             # Use same var name as configured for routing if possible
-            routing_var = self._get_config_value(lambda: self.config.model.mizuroute.routing_var, default='averageRoutedRunoff')
+            routing_var = self._get_config_value(
+                lambda: self.config.model.mizuroute.routing_var,
+                dict_key='SETTINGS_MIZU_ROUTING_VAR',
+            )
             if routing_var == 'default':
                 routing_var = 'averageRoutedRunoff'
 
@@ -245,10 +248,10 @@ class LSTMPostProcessor(StandardModelPostProcessor):
             return {}
 
         return {
-            'RMSE': cast(float, rmse(obs_vals, sim_vals, transfo=1)),
+            'RMSE': rmse(obs_vals, sim_vals, transfo=1),
             'KGE': cast(float, kge(obs_vals, sim_vals, transfo=1)),
             'KGEp': cast(float, kge_prime(obs_vals, sim_vals, transfo=1)),
-            'NSE': cast(float, nse(obs_vals, sim_vals, transfo=1)),
-            'MAE': cast(float, mae(obs_vals, sim_vals, transfo=1)),
-            'KGEnp': cast(float, kge_np(obs_vals, sim_vals, transfo=1))
+            'NSE': nse(obs_vals, sim_vals, transfo=1),
+            'MAE': mae(obs_vals, sim_vals, transfo=1),
+            'KGEnp': kge_np(obs_vals, sim_vals, transfo=1)
         }

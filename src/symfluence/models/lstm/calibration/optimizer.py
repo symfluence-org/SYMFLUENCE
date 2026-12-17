@@ -13,7 +13,8 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from symfluence.optimization.optimizers.base_model_optimizer import BaseModelOptimizer
+from symfluence.core.calibration.optimizers.base_model_optimizer import BaseModelOptimizer
+from symfluence.core.mixins.config import resolve_config_value
 
 
 # NOTE: LSTM is a self-training model — its weights are learned during the run
@@ -35,7 +36,7 @@ class LSTMModelOptimizer(BaseModelOptimizer):
     ):
         self.config = config
         # Distributed mode detected from DOMAIN_DEFINITION_METHOD
-        self._routing_needed = config.get('DOMAIN_DEFINITION_METHOD', 'lumped') == 'delineate'
+        self._routing_needed = resolve_config_value(config, lambda: config.domain.definition_method, 'lumped', 'DOMAIN_DEFINITION_METHOD') == 'delineate'
 
         super().__init__(config, logger, optimization_settings_dir, reporting_manager=reporting_manager)
 
@@ -76,7 +77,10 @@ class LSTMModelOptimizer(BaseModelOptimizer):
 
     def _setup_parallel_dirs(self) -> None:
         """Setup parallel directories for LSTM."""
-        algorithm = self._get_config_value(lambda: self.config.optimization.algorithm, default='optimization', dict_key='ITERATIVE_OPTIMIZATION_ALGORITHM').lower()
+        algorithm = self._get_config_value(
+            lambda: self.config.optimization.algorithm,
+            dict_key='ITERATIVE_OPTIMIZATION_ALGORITHM',
+        ).lower()
         base_dir = self._resolve_sim_base_dir(algorithm)
 
         self.parallel_dirs = self.setup_parallel_processing(

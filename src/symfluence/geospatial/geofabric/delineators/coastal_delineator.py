@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
-from typing import Any, Optional, Tuple
+from typing import Optional, Tuple
 
 import geopandas as gpd
 import numpy as np
@@ -135,7 +135,9 @@ class CoastalWatershedDelineator(BaseGeofabricDelineator):
                 river_basins_centroids.geometry = river_basins_centroids.geometry.buffer(1.0)
 
                 # Create Voronoi polygons
-                voronoi_gdf = self._create_voronoi_tessellation(river_basins_centroids)
+                voronoi_gdf = self._create_voronoi_tessellation(
+                    river_basins_centroids, cover=coastal_strip
+                )
 
                 if voronoi_gdf is None or voronoi_gdf.empty:
                     self.logger.warning("Failed to create Voronoi tessellation. Using alternative approach.")
@@ -148,6 +150,7 @@ class CoastalWatershedDelineator(BaseGeofabricDelineator):
                         crs=utm_crs
                     )
                     coastal_watersheds = gpd.overlay(coastal_strip, voronoi_gdf, how='intersection')
+                    self._check_strip_area_conserved(coastal_strip, coastal_watersheds)
             except Exception as e:  # noqa: BLE001 — preprocessing resilience
                 self.logger.error(f"Error dividing coastal strip: {str(e)}", exc_info=True)
                 # Fallback to simpler approach: use a buffer method
@@ -214,7 +217,7 @@ class CoastalWatershedDelineator(BaseGeofabricDelineator):
             # geographic CRS) and the inherited base watersheds can carry thin
             # tentacle artifacts. Strip them before writing the final geofabric.
             despike = self._get_config_value(
-                lambda: self.config.geofabric.despike_basin_geometry,
+                lambda: None,
                 default=False,
                 dict_key='DESPIKE_BASIN_GEOMETRY',
             )
@@ -231,7 +234,10 @@ class CoastalWatershedDelineator(BaseGeofabricDelineator):
             self.logger.info(f"Combined river basins saved to: {combined_basins_path}")
 
             # Cleanup if requested
-            if self._get_config_value(lambda: self.config.domain.delineation.cleanup_intermediate_files, default=True, dict_key='CLEANUP_INTERMEDIATE_FILES'):
+            if self._get_config_value(
+                lambda: self.config.domain.delineation.cleanup_intermediate_files,
+                dict_key='CLEANUP_INTERMEDIATE_FILES',
+            ):
                 shutil.rmtree(coastal_interim_dir, ignore_errors=True)
                 self.logger.info(f"Cleaned up coastal interim files: {coastal_interim_dir}")
 
@@ -396,12 +402,44 @@ class CoastalWatershedDelineator(BaseGeofabricDelineator):
             self.logger.error(f"Error creating land polygon from DEM: {str(e)}", exc_info=True)
             return None
 
-    def _create_voronoi_tessellation(self, points_gdf: gpd.GeoDataFrame) -> Optional[gpd.GeoDataFrame]:
+    def _check_strip_area_conserved(
+        self,
+        coastal_strip: gpd.GeoDataFrame,
+        coastal_watersheds: gpd.GeoDataFrame,
+        tolerance: float = 1e-3,
+    ) -> bool:
+        """Log an error if dividing the coastal strip lost or duplicated area."""
+        strip_area = float(coastal_strip.geometry.area.sum())
+        divided_area = float(coastal_watersheds.geometry.area.sum()) if len(coastal_watersheds) else 0.0
+        if strip_area <= 0:
+            return True
+        rel = abs(divided_area - strip_area) / strip_area
+        if rel > tolerance:
+            self.logger.error(
+                f"Coastal strip division does not conserve area: {divided_area / 1e6:.3f} km2 "
+                f"assigned of {strip_area / 1e6:.3f} km2 ({100 * divided_area / strip_area:.1f}%)."
+            )
+            return False
+        return True
+
+    def _create_voronoi_tessellation(
+        self,
+        points_gdf: gpd.GeoDataFrame,
+        cover: Optional[gpd.GeoDataFrame] = None,
+    ) -> Optional[gpd.GeoDataFrame]:
         """
         Create Voronoi polygons from point data.
 
+        Every input point gets a polygon and together the polygons tile the
+        bounding area of the points and of *cover* (the area to be divided):
+        far-away helper points are added before the tessellation so that the
+        regions of the outermost points — which are unbounded in a plain
+        Voronoi diagram, and are exactly the ones facing the coast — are
+        closed instead of being discarded.
+
         Args:
             points_gdf: Points to create Voronoi diagram from
+            cover: Geometries the tessellation must cover completely
 
         Returns:
             GeoDataFrame with Voronoi polygons or None if failed
@@ -420,35 +458,45 @@ class CoastalWatershedDelineator(BaseGeofabricDelineator):
 
                 coords.append((point.x, point.y))
 
-            coords = np.array(coords)
+            coords = np.unique(np.array(coords, dtype=float), axis=0)
 
-            if len(coords) < 4:
-                self.logger.warning("Not enough points for Voronoi tessellation (need at least 4).")
+            if len(coords) < 1:
+                self.logger.warning("No points for Voronoi tessellation.")
                 return None
 
-            # Create Voronoi diagram
-            vor = Voronoi(coords)
+            # Area the tessellation has to cover
+            minx, miny = coords.min(axis=0)
+            maxx, maxy = coords.max(axis=0)
+            if cover is not None and len(cover) > 0:
+                cminx, cminy, cmaxx, cmaxy = cover.total_bounds
+                minx, miny = min(minx, cminx), min(miny, cminy)
+                maxx, maxy = max(maxx, cmaxx), max(maxy, cmaxy)
+            margin = 1000.0  # projected CRS, metres
+            envelope = shapely.geometry.box(minx - margin, miny - margin, maxx + margin, maxy + margin)
 
-            # Create polygons from Voronoi regions
+            # Far helper points close every real point's region
+            cx, cy = (minx + maxx) / 2.0, (miny + maxy) / 2.0
+            reach = 10.0 * max(maxx - minx, maxy - miny, 10000.0)
+            helpers = np.array([
+                (cx + dx * reach, cy + dy * reach)
+                for dx, dy in [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+            ])
+            vor = Voronoi(np.vstack([coords, helpers]))
+
+            # One polygon per real point
             regions = []
-            for region in vor.regions:
-                if -1 not in region and len(region) > 0:  # Valid regions
-                    polygon = [vor.vertices[i] for i in region]
-                    if len(polygon) > 2:  # Valid polygon needs at least 3 points
-                        regions.append(shapely.geometry.Polygon(polygon))
+            for point_idx in range(len(coords)):
+                region = vor.regions[vor.point_region[point_idx]]
+                if len(region) < 3 or -1 in region:
+                    self.logger.warning(
+                        f"Voronoi region of point {point_idx} is unbounded; tessellation incomplete."
+                    )
+                    return None
+                polygon = shapely.geometry.Polygon([vor.vertices[i] for i in region])
+                regions.append(polygon.intersection(envelope))
 
             # Create GeoDataFrame
             voronoi_gdf = gpd.GeoDataFrame(geometry=regions, crs=points_gdf.crs)
-
-            # Create a convex hull around the points to limit Voronoi extent
-            convex_hull = points_gdf.union_all().convex_hull
-
-            # Use a large buffer around the convex hull (projected CRS, metres)
-            buffer_distance = 10000.0  # ~10 km
-            extended_hull = shapely.geometry.Polygon(convex_hull).buffer(buffer_distance)
-
-            # Clip Voronoi polygons to the extended hull
-            voronoi_gdf.geometry = [geom.intersection(extended_hull) for geom in voronoi_gdf.geometry]
 
             # Filter out empty geometries
             voronoi_gdf = voronoi_gdf[~voronoi_gdf.geometry.is_empty]
@@ -642,133 +690,3 @@ class CoastalWatershedDelineator(BaseGeofabricDelineator):
         except Exception as e:  # noqa: BLE001 — preprocessing resilience
             self.logger.error(f"Error dividing coastal strip by buffer method: {str(e)}", exc_info=True)
             return None
-
-    def _find_neighbors(self, geometry: Any, gdf: gpd.GeoDataFrame, exclude_idx: int) -> gpd.GeoDataFrame:
-        """
-        Find neighboring GRUs that share a boundary.
-
-        Args:
-            geometry: Geometry to find neighbors for
-            gdf: GeoDataFrame containing all GRUs
-            exclude_idx: Index to exclude (self)
-
-        Returns:
-            GeoDataFrame with neighboring GRUs
-        """
-        return gdf[
-            (gdf.index != exclude_idx) &
-            (gdf.geometry.boundary.intersects(geometry.boundary))
-        ]
-
-    def merge_small_grus(self, gru_gdf: gpd.GeoDataFrame, min_gru_size: float) -> gpd.GeoDataFrame:
-        """
-        Merge GRUs smaller than the minimum size threshold with their neighbors.
-        Optimized version with spatial indexing and vectorized operations.
-
-        Args:
-            gru_gdf: GeoDataFrame with GRUs to merge
-            min_gru_size: Minimum GRU size in km²
-
-        Returns:
-            GeoDataFrame with merged GRUs
-        """
-        self.logger.info(f"Starting GRU merging process (minimum size: {min_gru_size} km²)")
-        initial_count = len(gru_gdf)
-
-        # Ensure CRS is geographic and convert to UTM for area calculations
-        gru_gdf.set_crs(epsg=4326, inplace=True)
-        utm_crs = gru_gdf.estimate_utm_crs()
-        gru_gdf_utm = gru_gdf.to_crs(utm_crs)
-
-        # Clean geometries (vectorized)
-        gru_gdf_utm['geometry'] = gru_gdf_utm['geometry'].apply(GeometryProcessor.clean_geometries)
-        gru_gdf_utm = gru_gdf_utm[gru_gdf_utm['geometry'].notnull()]
-
-        # Store original boundary
-        from shapely.ops import unary_union
-        original_boundary = unary_union(gru_gdf_utm.geometry)
-
-        # Calculate areas in km² (vectorized)
-        gru_gdf_utm['area'] = gru_gdf_utm.geometry.area / 1_000_000
-
-        # Create spatial index for faster neighbor finding
-        spatial_index = gru_gdf_utm.sindex
-
-        merged_count = 0
-        while True:
-            small_grus = gru_gdf_utm[gru_gdf_utm['area'] < min_gru_size]
-            if len(small_grus) == 0:
-                break
-
-            # Process multiple small GRUs in parallel
-            small_grus_to_merge = small_grus.head(100)  # Process in batches
-            if len(small_grus_to_merge) == 0:
-                break
-
-            for idx, small_gru in small_grus_to_merge.iterrows():
-                try:
-                    small_gru_geom = GeometryProcessor.clean_geometries(small_gru.geometry)
-                    if small_gru_geom is None:
-                        gru_gdf_utm = gru_gdf_utm.drop(idx)
-                        continue
-
-                    # Use spatial index to find potential neighbors
-                    possible_matches_idx = list(spatial_index.intersection(small_gru_geom.bounds))
-                    possible_matches = gru_gdf_utm.iloc[possible_matches_idx]
-
-                    # Filter actual neighbors
-                    neighbors = possible_matches[
-                        (possible_matches.index != idx) &
-                        (possible_matches.geometry.boundary.intersects(small_gru_geom.boundary))
-                    ]
-
-                    if len(neighbors) > 0:
-                        largest_neighbor = neighbors.loc[neighbors['area'].idxmax()]
-                        merged_geometry = unary_union([small_gru_geom, largest_neighbor.geometry])
-                        merged_geometry = GeometryProcessor.simplify_geometry(merged_geometry)
-
-                        if merged_geometry and merged_geometry.is_valid:
-                            gru_gdf_utm.at[largest_neighbor.name, 'geometry'] = merged_geometry
-                            gru_gdf_utm.at[largest_neighbor.name, 'area'] = merged_geometry.area / 1_000_000
-                            gru_gdf_utm = gru_gdf_utm.drop(idx)
-                            merged_count += 1
-
-                except Exception as e:  # noqa: BLE001 — preprocessing resilience
-                    self.logger.error(f"Error merging GRU {idx}: {str(e)}", exc_info=True)
-
-            # Update spatial index after batch processing
-            spatial_index = gru_gdf_utm.sindex
-
-        # Handle gaps (vectorized where possible)
-        current_coverage = unary_union(gru_gdf_utm.geometry)
-        gaps = original_boundary.difference(current_coverage)
-        if not gaps.is_empty:
-            gap_geoms = list(gaps.geoms) if gaps.geom_type == 'MultiPolygon' else [gaps]
-
-            for gap in gap_geoms:
-                if gap.area > 0:
-                    # Use spatial index to find nearest GRU
-                    possible_matches_idx = list(spatial_index.nearest(gap.bounds))
-                    nearest_gru = possible_matches_idx[0]
-                    merged_geom = GeometryProcessor.clean_geometries(
-                        unary_union([gru_gdf_utm.iloc[nearest_gru].geometry, gap])
-                    )
-                    if merged_geom and merged_geom.is_valid:
-                        gru_gdf_utm.iloc[nearest_gru, gru_gdf_utm.columns.get_loc('geometry')] = merged_geom
-                        gru_gdf_utm.iloc[nearest_gru, gru_gdf_utm.columns.get_loc('area')] = merged_geom.area / 1_000_000
-
-        # Reset index and update IDs (vectorized)
-        gru_gdf_utm = gru_gdf_utm.reset_index(drop=True)
-        gru_gdf_utm['GRU_ID'] = range(1, len(gru_gdf_utm) + 1)
-        gru_gdf_utm['gru_to_seg'] = gru_gdf_utm['GRU_ID']
-
-        # Convert back to original CRS
-        gru_gdf_merged = gru_gdf_utm.to_crs(gru_gdf.crs)
-
-        self.logger.info("GRU merging statistics:")
-        self.logger.info(f"- Initial GRUs: {initial_count}")
-        self.logger.info(f"- Merged {merged_count} small GRUs")
-        self.logger.info(f"- Final GRUs: {len(gru_gdf_merged)}")
-        self.logger.info(f"- Reduction: {((initial_count - len(gru_gdf_merged)) / initial_count) * 100:.1f}%")
-
-        return gru_gdf_merged

@@ -127,7 +127,49 @@ def _normalize_nested_config(nested_config: Dict[str, Any]) -> Dict[str, Any]:
             # Keep other keys as-is
             normalized[key] = value
 
+    # A top-level ``lapse`` section is shorthand for ``forcing.lapse`` (the
+    # elevation corrections of remapped forcing). Explicit ``forcing.lapse``
+    # entries win over the shorthand.
+    lapse = normalized.get('lapse')
+    if isinstance(lapse, dict):
+        del normalized['lapse']
+        forcing = dict(normalized.get('forcing') or {})
+        forcing['lapse'] = {**lapse, **(forcing.get('lapse') or {})}
+        normalized['forcing'] = forcing
+
     return normalized
+
+
+def _resolve_nested_path_sentinels(nested_config: Dict[str, Any]) -> None:
+    """Resolve ``default`` sentinels (and missing values) for the required
+    system paths in a nested config, mutating ``nested_config`` in place.
+
+    The flat-config branch treats a literal ``default`` for the data/code dir as
+    "use the computed default" and drops it so Pydantic falls back. The nested
+    branch has no such handling, so ``system.data_dir: default`` reaches Pydantic
+    verbatim and resolves as the relative path ``./default``. Mirror the flat
+    behavior here. Code dir is resolved first because the data-dir default is
+    derived from it. Both the field name (``data_dir``) and the flat alias
+    (``SYMFLUENCE_DATA_DIR``) spellings are honored.
+    """
+    system = nested_config.get('system')
+    if not isinstance(system, dict):
+        system = {}
+        nested_config['system'] = system
+
+    def _resolve(name_key: str, alias_key: str, compute) -> str:
+        key = alias_key if alias_key in system else name_key
+        value = system.get(key)
+        if value is None or value == 'default':
+            resolved = compute()
+            # Prefer the field-name spelling so the value is unambiguous.
+            system.pop(alias_key, None)
+            system[name_key] = resolved
+            return resolved
+        return value
+
+    code_dir = _resolve('code_dir', 'SYMFLUENCE_CODE_DIR', _resolve_default_code_dir)
+    _resolve('data_dir', 'SYMFLUENCE_DATA_DIR', lambda: _resolve_default_data_dir(str(code_dir)))
 
 
 def from_file_factory(
@@ -178,6 +220,14 @@ def from_file_factory(
     with open(path, "r", encoding="utf-8") as f:
         file_config = yaml.safe_load(f) or {}
 
+    # Archived configs (``_workLog_*/config_*.yaml``) carry a ``_metadata``
+    # block written by LoggingManager; it is provenance, not configuration.
+    if isinstance(file_config, dict):
+        file_config = {
+            k: v for k, v in file_config.items()
+            if not (isinstance(k, str) and k.lower() == '_metadata')
+        }
+
     # 2. Detect if config is in nested or flat format
     is_nested = _is_nested_config(file_config)
 
@@ -185,9 +235,14 @@ def from_file_factory(
         # Handle nested config format - don't transform, just normalize section keys
         nested_config = _normalize_nested_config(file_config)
 
+        # Resolve `default`/missing system paths at the file+defaults layer, so
+        # env/CLI overrides applied below still take precedence.
+        _resolve_nested_path_sentinels(nested_config)
+
         # Apply environment variable overrides (converted to nested format)
         if use_env:
-            env_overrides = _load_env_overrides()
+            model_section = nested_config.get('model') if isinstance(nested_config.get('model'), dict) else {}
+            env_overrides = _load_env_overrides(model_section.get('hydrological_model'))
             if env_overrides:
                 # Transform env overrides to nested and merge
                 env_nested = transform_flat_to_nested(env_overrides)
@@ -202,6 +257,12 @@ def from_file_factory(
                 normalized_overrides = {_normalize_key(k): v for k, v in overrides.items()}
                 override_nested = transform_flat_to_nested(normalized_overrides)
                 nested_config = _deep_merge(nested_config, override_nested)
+
+        # Unknown-key validation for nested configs (warn; raise in strict
+        # mode) — previously only the flat branch was checked, so misplaced
+        # nested keys were silently ignored.
+        from symfluence.core.config.key_validation import validate_known_nested_keys
+        validate_known_nested_keys(nested_config, source=str(path))
     else:
         # Handle flat config format — Pydantic Field defaults are the single
         # source of truth; no pre-seeding with a separate defaults dict.
@@ -225,13 +286,21 @@ def from_file_factory(
 
         # Override with environment variables
         if use_env:
-            env_overrides = _load_env_overrides()
+            hydrological_model = config_dict.get('HYDROLOGICAL_MODEL')
+            if isinstance(hydrological_model, list):
+                hydrological_model = ','.join(str(m) for m in hydrological_model)
+            env_overrides = _load_env_overrides(hydrological_model)
             config_dict.update(env_overrides)
 
         # Apply CLI overrides (highest priority)
         if overrides:
             normalized_overrides = {_normalize_key(k): v for k, v in overrides.items()}
             config_dict.update(normalized_overrides)
+
+        # The ``lapse`` section (elevation corrections of remapped forcing)
+        # is a mapping with no flat spelling; carry it past the flat-key
+        # machinery into ``forcing.lapse``.
+        lapse_section = config_dict.pop('LAPSE', None)
 
         # Tiered validation of unrecognized keys (RTI review item 21):
         # warn by default, raise under STRICT_CONFIG / SYMFLUENCE_STRICT_CONFIG.
@@ -249,6 +318,10 @@ def from_file_factory(
 
         # Transform flat dict to nested structure
         nested_config = transform_flat_to_nested(config_dict)
+        if isinstance(lapse_section, dict):
+            nested_config.setdefault('forcing', {})['lapse'] = lapse_section
+        elif lapse_section is not None:
+            raise ConfigurationError("'lapse' must be a mapping of elevation-correction settings")
 
     # Filter out None values so Pydantic can use field defaults
     nested_config = _filter_none_values(nested_config)

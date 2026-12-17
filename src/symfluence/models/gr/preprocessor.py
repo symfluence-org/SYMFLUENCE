@@ -21,14 +21,18 @@ import pandas as pd
 import xarray as xr
 
 from symfluence.core.constants import UnitConversion
+from symfluence.core.geometry_utils import GeospatialUtilsMixin
+from symfluence.core.modeling.base import BaseModelPreProcessor
+from symfluence.core.modeling.mixins import DatasetBuilderMixin, PETCalculatorMixin, SpatialModeDetectionMixin
+from symfluence.core.modeling.spatial_modes import SpatialMode
+from symfluence.core.modeling.utilities import ForcingDataProcessor
+from symfluence.core.modeling.variable_utils import VariableHandler
 from symfluence.core.registries import R
-from symfluence.data.utils.variable_utils import VariableHandler
-from symfluence.geospatial.geometry_utils import GeospatialUtilsMixin
 
-from ..base import BaseModelPreProcessor
-from ..mixins import DatasetBuilderMixin, PETCalculatorMixin, SpatialModeDetectionMixin
-from ..spatial_modes import SpatialMode
-from ..utilities import ForcingDataProcessor
+from .r_environment import configure_r_dll_search, verify_gr_r_runtime
+
+# Must run before anything imports rpy2 — see r_environment for why.
+configure_r_dll_search()
 
 HAS_RPY2 = find_spec("rpy2") is not None
 
@@ -141,7 +145,16 @@ class GRPreProcessor(BaseModelPreProcessor, PETCalculatorMixin, GeospatialUtilsM
         Run the complete GR preprocessing workflow.
 
         Uses the template method pattern from BaseModelPreProcessor.
+
+        Raises:
+            ImportError: If rpy2 or the embedded R cannot be started.
+            ModelExecutionError: If the embedded R cannot load airGR.
         """
+        # GR preprocessing can take the better part of an hour, and the model
+        # it feeds is useless without a working R. Check the R stack up front
+        # rather than discovering it after all that work has been thrown away.
+        verify_gr_r_runtime()
+
         self.logger.info(f"Starting GR preprocessing in {self.spatial_mode} mode")
         # GR does not ship base settings; avoid noisy warning.
         self.copy_base_settings = lambda *args, **kwargs: None
@@ -160,7 +173,8 @@ class GRPreProcessor(BaseModelPreProcessor, PETCalculatorMixin, GeospatialUtilsM
         try:
             # Use shared ForcingDataProcessor for loading
             fdp = ForcingDataProcessor(self.config, self.logger)
-            ds = fdp.load_forcing_data(self.forcing_basin_path)
+            ds = fdp.load_forcing_data(
+                self.forcing_basin_path, catchment_path=self._get_catchment_file_path())
 
             # Subset to simulation window using base class method
             ds = self.subset_to_simulation_time(ds, "Forcing")
@@ -296,7 +310,8 @@ class GRPreProcessor(BaseModelPreProcessor, PETCalculatorMixin, GeospatialUtilsM
         else:
             # Check if fallback to dummy observations is allowed
             allow_dummy = self._get_config_value(
-                lambda: self.config.model.gr.allow_dummy_observations, False
+                lambda: self.config.model.gr.allow_dummy_observations,
+                dict_key='GR_ALLOW_DUMMY_OBSERVATIONS',
             )
             if allow_dummy:
                 self.logger.warning(
@@ -327,7 +342,8 @@ class GRPreProcessor(BaseModelPreProcessor, PETCalculatorMixin, GeospatialUtilsM
         else:
             # Check if fallback to default area is allowed
             allow_default = self._get_config_value(
-                lambda: self.config.model.gr.allow_default_area, False
+                lambda: self.config.model.gr.allow_default_area,
+                dict_key='GR_ALLOW_DEFAULT_AREA',
             )
             if allow_default:
                 self.logger.warning(
@@ -364,9 +380,10 @@ class GRPreProcessor(BaseModelPreProcessor, PETCalculatorMixin, GeospatialUtilsM
         # Calculate PET using GR variable name 'T' (mapped by VariableHandler)
         pet = self.calculate_pet_oudin(ds['T'], mean_lat)
 
-        # Find overlapping time period
-        start_time = max(ds.time.min().values, obs_ds.time.min().values)
-        end_time = min(ds.time.max().values, obs_ds.time.max().values)
+        # Observations may end before forcing (e.g. a forecast/transfer run).
+        # Preserve the simulation clock and leave unavailable observations NaN.
+        start_time = ds.time.min().values
+        end_time = ds.time.max().values
 
         # Create explicit time index
         time_index = pd.date_range(start=start_time, end=end_time, freq='D')

@@ -11,7 +11,6 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -19,14 +18,22 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from symfluence.core.constants import ModelDefaults
+from symfluence.core.calibration.workers.base_worker import (
+    MACOS_MALLOC_QUIET_ENV,
+    run_worker_task,
+)
+from symfluence.core.calibration.workers.streamflow_worker import StreamflowWorker
+from symfluence.core.exceptions import ModelExecutionError, ValidationError
+from symfluence.core.mixins.config import resolve_config_value
+from symfluence.core.modeling.utilities.periods import split_period
+from symfluence.core.path_resolver import resolve_install_executable
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.evaluation.utilities import StreamflowMetrics
-from symfluence.optimization.workers.base_worker import BaseWorker, WorkerTask
+from symfluence.models.vic.constants import target_snow_constants
 
 
 @R.workers.add('VIC')
-class VICWorker(BaseWorker):
+class VICWorker(StreamflowWorker):
     """
     Worker for VIC model calibration.
 
@@ -48,7 +55,6 @@ class VICWorker(BaseWorker):
         super().__init__(config, logger)
 
     # Shared utilities
-    _streamflow_metrics = StreamflowMetrics()
 
     def apply_parameters(
         self,
@@ -78,8 +84,8 @@ class VICWorker(BaseWorker):
             # Always copy fresh from the original settings location
             # to ensure dimensions match the current domain file
             config = kwargs.get('config', self.config) or {}
-            domain_name = config.get('DOMAIN_NAME', '')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
             original_params_dir = data_dir / f'domain_{domain_name}' / 'settings' / 'VIC' / 'parameters'
 
             if original_params_dir.exists():
@@ -168,12 +174,12 @@ class VICWorker(BaseWorker):
                 self.logger.debug(f"Parameter validation failed: {validation_error}")
                 return False
 
-            # Store global-file params for later injection into the VIC global parameter file
+            # Store snow constants for the worker-local VIC constants file
             self._global_file_params = {}
             if 'min_rain_temp' in params:
-                self._global_file_params['MIN_RAIN_TEMP'] = params['min_rain_temp']
+                self._global_file_params['SNOW_MIN_RAIN_TEMP'] = params['min_rain_temp']
             if 'max_snow_temp' in params:
-                self._global_file_params['MAX_SNOW_TEMP'] = params['max_snow_temp']
+                self._global_file_params['SNOW_MAX_SNOW_TEMP'] = params['max_snow_temp']
 
             # Handle elev_offset: shift snow band elevations to control snowmelt timing
             # Positive offset raises band elevations → cooler bands → delayed snowmelt
@@ -188,7 +194,11 @@ class VICWorker(BaseWorker):
                 # Recalculate Pfactor to match shifted elevations
                 if 'Pfactor' in ds and 'AreaFract' in ds:
                     config = self.config or {}
-                    pfactor_per_km = float(config.get('VIC_PFACTOR_PER_KM', 0.0005))
+                    pfactor_per_km = float(resolve_config_value(
+                        config,
+                        lambda: config.model.vic.pfactor_per_km,
+                        dict_key='VIC_PFACTOR_PER_KM',
+                    ))
                     elevs = ds['elevation'].values
                     areas = ds['AreaFract'].values
                     mean_elev = float(np.nansum(elevs * areas) / np.nansum(areas))
@@ -334,8 +344,8 @@ class VICWorker(BaseWorker):
             True if model ran successfully
         """
         try:
-            domain_name = config.get('DOMAIN_NAME')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
             project_dir = data_dir / f'domain_{domain_name}'
             vic_settings_dir = project_dir / 'settings' / 'VIC'
 
@@ -369,14 +379,14 @@ class VICWorker(BaseWorker):
             env['MallocStackLogging'] = '0'
 
             # Run with timeout
-            timeout = config.get('VIC_TIMEOUT', 300)
+            timeout = resolve_config_value(config, lambda: config.model.vic.timeout, dict_key='VIC_TIMEOUT')
 
             stdout_file = vic_output_dir / 'vic_stdout.log'
             stderr_file = vic_output_dir / 'vic_stderr.log'
 
             try:
                 with open(stdout_file, 'w', encoding='utf-8') as stdout_f, open(stderr_file, 'w', encoding='utf-8') as stderr_f:
-                    result = subprocess.run(
+                    result = run_subprocess(
                         cmd,
                         cwd=str(vic_output_dir),
                         env=env,
@@ -410,16 +420,14 @@ class VICWorker(BaseWorker):
 
     def _get_vic_executable(self, config: Dict[str, Any], data_dir: Path) -> Path:
         """Get VIC executable path."""
-        install_path = config.get('VIC_INSTALL_PATH', 'default')
-        exe_name = config.get('VIC_EXE', 'vic_image.exe')
+        install_path = resolve_config_value(
+            config,
+            lambda: config.model.vic.install_path,
+            dict_key='VIC_INSTALL_PATH',
+        )
+        exe_name = resolve_config_value(config, lambda: config.model.vic.exe, dict_key='VIC_EXE')
 
-        if install_path == 'default':
-            return data_dir / "installs" / "vic" / "bin" / exe_name
-
-        install_path = Path(install_path)
-        if install_path.is_dir():
-            return install_path / exe_name
-        return install_path
+        return resolve_install_executable(install_path, data_dir, 'installs/vic/bin', exe_name)
 
     def _get_or_create_global_file(
         self,
@@ -430,7 +438,11 @@ class VICWorker(BaseWorker):
     ) -> Path:
         """Get or create a worker-specific global parameter file."""
         # First try to find existing global file
-        global_file_name = config.get('VIC_GLOBAL_PARAM_FILE', 'vic_global.txt')
+        global_file_name = resolve_config_value(
+            config,
+            lambda: config.model.vic.global_param_file,
+            dict_key='VIC_GLOBAL_PARAM_FILE',
+        )
         original_global = vic_settings_dir / global_file_name
 
         if not original_global.exists():
@@ -443,48 +455,21 @@ class VICWorker(BaseWorker):
         with open(original_global, 'r', encoding='utf-8') as f:
             content = f.read()
 
-        # Update RESULT_DIR, PARAMETERS, and inject calibration-specific global params
-        lines = content.split('\n')
+        content = target_snow_constants(
+            content, vic_settings_dir, settings_dir,
+            getattr(self, '_global_file_params', {}),
+        )
         new_lines = []
-        # Track which global-file params we've already written (to avoid duplicates)
-        global_params_written = set()
-        global_file_params = getattr(self, '_global_file_params', {})
-
-        for line in lines:
-            stripped = line.strip()
-            if stripped.startswith('RESULT_DIR'):
-                new_lines.append(f'RESULT_DIR             {output_dir}')
-            elif stripped.startswith('PARAMETERS'):
-                # Always point to worker-specific params if available
+        for line in content.splitlines():
+            parts = line.split()
+            key = parts[0] if parts else ''
+            if key == 'RESULT_DIR':
+                new_lines.append(f'RESULT_DIR {output_dir}')
+            elif key == 'PARAMETERS':
                 worker_params = settings_dir / 'parameters' / 'vic_params.nc'
-                if worker_params.exists():
-                    new_lines.append(f'PARAMETERS             {worker_params}')
-                else:
-                    new_lines.append(line)
-            elif any(stripped.startswith(gp) for gp in global_file_params):
-                # Replace existing global-file param with calibrated value
-                for gp, val in global_file_params.items():
-                    if stripped.startswith(gp):
-                        new_lines.append(f'{gp}            {val:.4f}')
-                        global_params_written.add(gp)
-                        break
+                new_lines.append(f'PARAMETERS {worker_params}' if worker_params.exists() else line)
             else:
                 new_lines.append(line)
-
-        # Inject any global-file params that weren't already in the file
-        for gp, val in global_file_params.items():
-            if gp not in global_params_written:
-                # Insert before the output section
-                insert_line = f'{gp}            {val:.4f}'
-                # Find the output settings section to insert before it
-                for i, line in enumerate(new_lines):
-                    if '#-- Output Settings' in line:
-                        new_lines.insert(i, insert_line)
-                        new_lines.insert(i + 1, '')
-                        break
-                else:
-                    # Fallback: append before last line
-                    new_lines.insert(-1, insert_line)
 
         with open(worker_global, 'w', encoding='utf-8') as f:
             f.write('\n'.join(new_lines))
@@ -500,126 +485,85 @@ class VICWorker(BaseWorker):
                 except (OSError, IOError):
                     pass
 
-    def calculate_metrics(
+    def scoring_period(self, config: Dict[str, Any], **kwargs):
+        """The scoring window; a malformed or reversed period fails the trial."""
+        period = (kwargs.get('period')
+                  or resolve_config_value(config, lambda: config.domain.calibration_period, None, 'CALIBRATION_PERIOD')
+                  or config.get('domain', {}).get('calibration_period'))
+        if not period:
+            return None
+        parts = split_period(period)
+        if parts is None:
+            raise ValidationError('Invalid VIC scoring period')
+        start, end = pd.Timestamp(parts[0]), pd.Timestamp(parts[1])
+        if pd.isna(start) or pd.isna(end) or start > end:
+            raise ValidationError('Invalid VIC scoring period')
+        return start, end
+
+    def read_simulated_streamflow(
         self,
         output_dir: Path,
         config: Dict[str, Any],
         **kwargs
-    ) -> Dict[str, Any]:
-        """
-        Calculate metrics from VIC output.
+    ) -> Optional[pd.Series]:
+        """Basin discharge (m3/s) from this trial's VIC fluxes, warm-up removed."""
+        sim_dir = Path(kwargs.get('sim_dir', output_dir))
 
-        Args:
-            output_dir: Directory containing model outputs
-            config: Configuration dictionary
-            **kwargs: Additional arguments
+        # Find output file
+        output_files = list(sim_dir.glob('*fluxes*.nc'))
+        if not output_files:
+            output_files = list(sim_dir.glob('vic_output*.nc'))
+        if not output_files:
+            output_files = list(sim_dir.glob('*.nc'))
 
-        Returns:
-            Dictionary of metric names to values
-        """
+        if not output_files:
+            self.logger.error(f"No VIC output files found in {sim_dir}")
+            raise ModelExecutionError('No output files')
+
+        sim_file = output_files[0]
+
+        # Extract streamflow
+        ds = xr.open_dataset(sim_file)
+
+        # Basin-mean runoff + baseflow depth: the same area-weighted
+        # aggregation the postprocessor uses for the results CSV.
+        from symfluence.models.vic.extractor import (
+            basin_mean_vic_runoff,
+            load_vic_cell_area,
+        )
+        domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
+        data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
+        project_dir = data_dir / f'domain_{domain_name}'
+        domain_file = resolve_config_value(
+            config, lambda: config.model.vic.domain_file, dict_key='VIC_DOMAIN_FILE'
+        )
+        cell_area = load_vic_cell_area(project_dir / 'settings' / 'VIC' / 'parameters' / domain_file)
         try:
-            sim_dir = Path(kwargs.get('sim_dir', output_dir))
-
-            # Find output file
-            output_files = list(sim_dir.glob('*fluxes*.nc'))
-            if not output_files:
-                output_files = list(sim_dir.glob('vic_output*.nc'))
-            if not output_files:
-                output_files = list(sim_dir.glob('*.nc'))
-
-            if not output_files:
-                self.logger.error(f"No VIC output files found in {sim_dir}")
-                return {'kge': self.penalty_score, 'error': 'No output files'}
-
-            sim_file = output_files[0]
-
-            # Extract streamflow
-            ds = xr.open_dataset(sim_file)
-
-            # Get runoff + baseflow
-            runoff = None
-            baseflow = None
-
-            for var in ['OUT_RUNOFF', 'RUNOFF']:
-                if var in ds:
-                    runoff = ds[var]
-                    break
-
-            for var in ['OUT_BASEFLOW', 'BASEFLOW']:
-                if var in ds:
-                    baseflow = ds[var]
-                    break
-
-            if runoff is None:
-                ds.close()
-                return {'kge': self.penalty_score, 'error': 'No runoff variable'}
-
-            # Aggregate spatially — sum across grid cells (each cell is mm/day)
-            # For lumped (single-cell) runs, sum == mean. For distributed runs,
-            # we need sum to get the area-weighted total runoff depth.
-            spatial_dims = [d for d in runoff.dims if d not in ['time']]
-            total_runoff = runoff.sum(dim=spatial_dims).values
-            if baseflow is not None:
-                total_runoff += baseflow.sum(dim=spatial_dims).values
-
-            # For distributed runs with multiple cells, divide by number of active
-            # cells to get area-averaged depth (mm/day). For single-cell, this is a no-op.
-            n_active_cells = 1
-            if spatial_dims:
-                # Count non-NaN cells at first timestep
-                first_step = runoff.isel(time=0)
-                n_active_cells = int((~first_step.isnull()).sum().values)
-                if n_active_cells > 1:
-                    total_runoff = total_runoff / n_active_cells
-
-            times = pd.to_datetime(ds['time'].values)
+            total_runoff = basin_mean_vic_runoff(ds, cell_area).values
+        except ModelExecutionError:
             ds.close()
+            raise ModelExecutionError('No runoff variable') from None
 
-            # Convert to m³/s using catchment area
-            domain_name = config.get('DOMAIN_NAME')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-            project_dir = data_dir / f'domain_{domain_name}'
+        times = pd.to_datetime(ds['time'].values)
+        ds.close()
 
-            area_km2 = self._streamflow_metrics.get_catchment_area(
-                config, project_dir, domain_name, source='shapefile'
-            )
-            area_m2 = area_km2 * 1e6
+        # Convert to m³/s using catchment area
+        area_km2 = self._streamflow_metrics.get_catchment_area(
+            config, project_dir, domain_name, source='shapefile'
+        )
+        area_m2 = area_km2 * 1e6
 
-            # mm/day -> m³/s
-            streamflow_m3s = total_runoff * area_m2 / 1000 / 86400
-            sim_series = pd.Series(streamflow_m3s, index=times)
+        # mm/day -> m³/s
+        streamflow_m3s = total_runoff * area_m2 / 1000 / 86400
+        sim_series = pd.Series(streamflow_m3s, index=times)
 
-            # Skip warmup period to avoid spinup artifacts contaminating metrics.
-            # VIC starts with INIT_STATE FALSE, so the first N days are unreliable.
-            warmup_days = int(config.get('VIC_WARMUP_DAYS', 365))
-            if warmup_days > 0 and len(sim_series) > warmup_days:
-                sim_series = sim_series.iloc[warmup_days:]
-                self.logger.debug(f"Skipped {warmup_days} warmup days for metric calculation")
-
-            # Load observations
-            obs_values, obs_index = self._streamflow_metrics.load_observations(
-                config, project_dir, domain_name, resample_freq='D'
-            )
-            if obs_values is None:
-                return {'kge': self.penalty_score, 'error': 'No observations'}
-
-            obs_series = pd.Series(obs_values, index=obs_index)
-
-            # Align and calculate metrics
-            obs_aligned, sim_aligned = self._streamflow_metrics.align_timeseries(
-                sim_series, obs_series
-            )
-
-            results = self._streamflow_metrics.calculate_metrics(
-                obs_aligned, sim_aligned, metrics=['kge', 'nse']
-            )
-            return results
-
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error calculating VIC metrics: {e}", exc_info=True)
-            import traceback
-            self.logger.debug(traceback.format_exc())
-            return {'kge': self.penalty_score, 'error': str(e)}
+        # Skip warmup period to avoid spinup artifacts contaminating metrics.
+        # VIC starts with INIT_STATE FALSE, so the first N days are unreliable.
+        warmup_days = int(config.get('VIC_WARMUP_DAYS', 365))
+        if warmup_days > 0 and len(sim_series) > warmup_days:
+            sim_series = sim_series.iloc[warmup_days:]
+            self.logger.debug(f"Skipped {warmup_days} warmup days for metric calculation")
+        return sim_series
 
     @staticmethod
     def evaluate_worker_function(task_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -628,52 +572,10 @@ class VICWorker(BaseWorker):
 
 
 def _evaluate_vic_parameters_worker(task_data: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Module-level worker function for MPI/ProcessPool execution.
-
-    Args:
-        task_data: Task dictionary
-
-    Returns:
-        Result dictionary
-    """
-    import os
-    import random
-    import signal
-    import time
-    import traceback
-
-    # Set up signal handler
-    def signal_handler(signum, frame):
-        sys.exit(1)
-
-    try:
-        signal.signal(signal.SIGTERM, signal_handler)
-        signal.signal(signal.SIGINT, signal_handler)
-    except ValueError:
-        pass
-
-    # Force single-threaded execution and suppress macOS malloc logging noise
-    os.environ.update({
-        'OMP_NUM_THREADS': '1',
-        'MKL_NUM_THREADS': '1',
-        'OPENBLAS_NUM_THREADS': '1',
-        'MallocStackLogging': '0',
-    })
-
-    # Small random delay
-    time.sleep(random.uniform(0.1, 0.5))
-
-    try:
-        worker = VICWorker(config=task_data.get('config'))
-        task = WorkerTask.from_legacy_dict(task_data)
-        result = worker.evaluate(task)
-        return result.to_legacy_dict()
-    except Exception as e:  # noqa: BLE001 — calibration resilience
-        return {
-            'individual_id': task_data.get('individual_id', -1),
-            'params': task_data.get('params', {}),
-            'score': ModelDefaults.PENALTY_SCORE,
-            'error': f'VIC worker exception: {str(e)}\n{traceback.format_exc()}',
-            'proc_id': task_data.get('proc_id', -1)
-        }
+    """Module-level worker function for MPI/ProcessPool execution (delegates to ``run_worker_task``)."""
+    return run_worker_task(
+        VICWorker,
+        task_data,
+        model_name='VIC',
+        extra_env=MACOS_MALLOC_QUIET_ENV,
+    )

@@ -13,12 +13,15 @@ and automated workflow management.
 Main entry points:
     SYMFLUENCE: Main workflow orchestrator class
     SymfluenceConfig: Configuration management for workflows
+    RunResult: What ``SYMFLUENCE.run()`` returns (step outcomes, outputs, metrics)
 
 Example:
     >>> from symfluence import SYMFLUENCE, SymfluenceConfig
     >>> config = SymfluenceConfig.from_file('config.yaml')
     >>> workflow = SYMFLUENCE(config)
-    >>> workflow.run()
+    >>> result = workflow.run()            # alias of workflow.run_workflow()
+    >>> result.status                      # 'completed', 'partial' or 'failed'
+    >>> result.metrics["models"]           # parsed results/<experiment>/metrics.json
 
 For CLI usage:
     $ symfluence workflow run --config config.yaml
@@ -37,6 +40,22 @@ from __future__ import annotations
 
 import os as _os
 import sys as _sys
+
+# Ask JAX for double precision before anything imports it.
+#
+# JAX defaults to float32 and silently downcasts float64 requests, so the
+# JAX-based model plugins (jhbv, jhechms, jsacsma, jxaj, jtopmodel) — which
+# ask for float64 — evaluate at ~1e-7 relative precision. That noise floor
+# dominates finite-difference gradients: a central difference divides it by
+# 2*gradient_epsilon, so with the 1e-4 default the "gradient" carries more
+# noise than slope, and the L-BFGS line search was observed failing on 110
+# of 125 steps as a result.
+#
+# JAX reads this at import time, and this module is imported before any
+# plugin, so setting it here reaches every JAX user in the process. Set
+# JAX_ENABLE_X64=0 in the environment to opt back out (float32 is faster and
+# reproduces pre-2026-07 results).
+_os.environ.setdefault("JAX_ENABLE_X64", "1")
 
 # Must be kept alive at module level — the DLL directory is removed if the
 # handle returned by os.add_dll_directory() is garbage-collected.
@@ -127,12 +146,26 @@ from .core.exceptions import (
     ValidationError,
 )
 
+
 # SYMFLUENCE facade lives in the project layer (it orchestrates project
-# managers); re-exported here as the documented public entry point.
-from .project.system import SYMFLUENCE
+# managers); re-exported here as the documented public entry point. It is
+# resolved lazily (PEP 562): the facade pulls in the full workflow/geospatial
+# stack (~1.5 s), which CLI startup paths like `--version` must not pay for.
+def __getattr__(name: str):
+    if name == "SYMFLUENCE":
+        from .project.system import SYMFLUENCE
+        globals()["SYMFLUENCE"] = SYMFLUENCE
+        return SYMFLUENCE
+    if name == "RunResult":
+        from .project.run_result import RunResult
+        globals()["RunResult"] = RunResult
+        return RunResult
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "SYMFLUENCE",
+    "RunResult",
     "SymfluenceConfig",
     "SYMFLUENCEError",
     "ConfigurationError",
@@ -171,28 +204,10 @@ warnings.filterwarnings(
     category=UserWarning,
 )
 
-try:
-    import pyproj
-
-    _orig_transform = pyproj.transformer.Transformer.transform
-
-    def _warnless_transform(self, *args, **kwargs):
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message="(?s).*Conversion of an array with ndim > 0 to a scalar is deprecated.*",
-                category=DeprecationWarning,
-            )
-            return _orig_transform(self, *args, **kwargs)
-
-    pyproj.transformer.Transformer.transform = _warnless_transform
-except ImportError:
-    pass
-
 # ============================================================================
 # Unified registry bootstrap
 # Populate static registrations (delineation aliases, BMI lazy imports, etc.)
-# before model modules are imported.
+# and attach lazy seeders — plugins and model stacks load on first lookup.
 # ============================================================================
 from symfluence.core._bootstrap import bootstrap as _bootstrap_registries
 

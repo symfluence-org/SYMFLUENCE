@@ -14,8 +14,8 @@ import shutil
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from symfluence.core.modeling.base import BaseModelRunner
 from symfluence.core.registries import R
-from symfluence.models.base import BaseModelRunner
 
 
 @R.runners.add('CLM')
@@ -23,6 +23,14 @@ class CLMRunner(BaseModelRunner):
     """Runner for CLM5 via direct cesm.exe invocation."""
 
     MODEL_NAME = "CLM"
+
+    def run(self, **kwargs) -> Optional[Path]:
+        """Propagate native execution failure instead of reporting an empty success."""
+        result = super().run(**kwargs)
+        if result is None:
+            from symfluence.core.exceptions import ModelExecutionError
+            raise ModelExecutionError("CLM did not produce a successful native run; inspect its log")
+        return result
 
     def _setup_model_specific_paths(self) -> None:
         """Set up CLM-specific paths."""
@@ -61,10 +69,7 @@ class CLMRunner(BaseModelRunner):
 
     def _get_run_timeout(self) -> int:
         """CLM timeout from config."""
-        return self._get_config_value(
-            lambda: self.config.model.clm.timeout,
-            default=3600,
-        )
+        return self._get_config_value(lambda: self.config.model.clm.timeout, dict_key='CLM_TIMEOUT')
 
     def _cleanup_stale_output(self, run_dir: Path) -> None:
         """Remove stale output/restart/rpointer files before a fresh run.
@@ -90,6 +95,9 @@ class CLMRunner(BaseModelRunner):
         ]
         # Create timing dirs that cesm.exe expects
         (run_dir / 'timing' / 'checkpoints').mkdir(parents=True, exist_ok=True)
+        # use_init_interp writes ./init_generated_files/finidat_interp_dest.nc
+        # (fixed path in CTSM 5.3, not a namelist item); without it CLM aborts
+        (run_dir / 'init_generated_files').mkdir(parents=True, exist_ok=True)
 
         for name in runtime_files:
             src = self.settings_dir / name

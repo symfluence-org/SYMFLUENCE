@@ -17,7 +17,7 @@ import logging
 import threading
 from typing import Dict, Tuple
 
-from symfluence.core.config.legacy_aliases import LEGACY_FLAT_TO_NESTED_ALIASES
+from symfluence.core.config.legacy_aliases import iter_legacy_flat_to_nested_aliases
 
 logger = logging.getLogger(__name__)
 
@@ -76,23 +76,24 @@ class _LazyMap(dict):
         self.update(_generate_canonical_map())
         if self._include_legacy:
             # Legacy aliases have lower priority — only add missing keys
-            for key, path in LEGACY_FLAT_TO_NESTED_ALIASES.items():
+            # (framework entries + per-schema declarations from R.config_schemas)
+            for key, path in iter_legacy_flat_to_nested_aliases().items():
                 self.setdefault(key, path)
 
     # Override all read methods to ensure data is loaded before access.
-    def __getitem__(self, key):  # noqa: D105
+    def __getitem__(self, key):
         self._ensure_loaded()
         return super().__getitem__(key)
 
-    def __contains__(self, key):  # noqa: D105
+    def __contains__(self, key):
         self._ensure_loaded()
         return super().__contains__(key)
 
-    def __iter__(self):  # noqa: D105
+    def __iter__(self):
         self._ensure_loaded()
         return super().__iter__()
 
-    def __len__(self):  # noqa: D105
+    def __len__(self):
         self._ensure_loaded()
         return super().__len__()
 
@@ -121,7 +122,7 @@ class _LazyMap(dict):
         self._ensure_loaded()
         return dict(self)
 
-    def __repr__(self):  # noqa: D105
+    def __repr__(self):
         self._ensure_loaded()
         return super().__repr__()
 

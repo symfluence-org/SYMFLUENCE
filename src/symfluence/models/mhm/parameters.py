@@ -40,10 +40,10 @@ from typing import Dict, List, Tuple
 # =============================================================================
 
 PARAM_BOUNDS: Dict[str, Dict[str, float]] = {
-    'canopyInterceptionFactor': {'min': 0.1, 'max': 0.4},
+    'canopyInterceptionFactor': {'min': 0.15, 'max': 0.4},
     'snowTreshholdTemperature': {'min': -2.0, 'max': 2.0},         # deg C (mHM spelling)
-    'degreeDayFactor_forest': {'min': 0.0001, 'max': 4.0},         # mm/deg C/hour
-    'degreeDayFactor_pervious': {'min': 0.0, 'max': 2.0},          # mm/deg C/hour
+    'degreeDayFactor_forest': {'min': 0.0001, 'max': 4.0},         # mm/deg C/day (mHM scales by timestep/24)
+    'degreeDayFactor_pervious': {'min': 0.0, 'max': 5.0},          # mm/deg C/day; upstream mHM uses 0-2, too low for Tungnaa
     'PTF_Ks_constant': {'min': -1.2, 'max': -0.285},               # PTF constant
     'interflowRecession_slope': {'min': 0.0, 'max': 10.0},         # unitless
     'rechargeCoefficient': {'min': 0.0, 'max': 50.0},              # unitless
@@ -53,6 +53,7 @@ PARAM_BOUNDS: Dict[str, Dict[str, float]] = {
     'interflowStorageCapacityFactor': {'min': 75.0, 'max': 200.0}, # interflow storage volume
     'slowInterflowRecession_Ks': {'min': 1.0, 'max': 30.0},       # slow interflow routing speed
     'muskingumTravelTime_constant': {'min': 0.31, 'max': 0.35},   # channel routing travel time
+    'streamflow_celerity': {'min': 0.3, 'max': 5.0},             # m/s, routing case 2 only
     'orgMatterContent_forest': {'min': 5.0, 'max': 10.0},         # soil organic matter
     'minCorrectionFactorPET': {'min': 0.30, 'max': 1.30},        # direct PET multiplier (fAsp)
     'maxCorrectionFactorPET': {'min': 0.01, 'max': 0.20},        # PET correction range
@@ -61,7 +62,21 @@ PARAM_BOUNDS: Dict[str, Dict[str, float]] = {
     'exponentSlowInterflow': {'min': 0.05, 'max': 0.30},        # slow interflow recession shape
     'imperviousStorageCapacity': {'min': 0.0, 'max': 5.0},      # impervious surface retention
     'rechargeFactor_karstic': {'min': -5.0, 'max': 5.0},        # deep groundwater loss adjustment
+    'degreeDayFactor_impervious': {'min': 0.0, 'max': 1.0},
+    'increaseDegreeDayFactorByPrecip': {'min': 0.1, 'max': 0.9},
+    'maxDegreeDayFactor_pervious': {'min': 0.0, 'max': 8.0},
+    'maxDegreeDayFactor_impervious': {'min': 0.0, 'max': 8.0},
+    # Forcing-side pseudo-parameters (FORCING_PARAMS): applied by the
+    # calibration worker to the precipitation input, not written to
+    # mhm_parameter.nml.
+    'precipCorrectionFactor': {'min': 0.8, 'max': 1.8},         # multiplier on precipitation
+    'glacierIceDDF': {'min': 2.0, 'max': 12.0},                 # mm/deg C/day, external ice melt
 }
+
+# Pseudo-parameters with no mHM counterpart. mHM v5.13 has neither a
+# precipitation correction nor a glacier store, so the worker rescales the
+# precipitation grid and adds degree-day ice melt on glacier cells instead.
+FORCING_PARAMS = ('precipCorrectionFactor', 'glacierIceDDF')
 
 
 # =============================================================================
@@ -82,6 +97,7 @@ DEFAULT_PARAMS: Dict[str, float] = {
     'interflowStorageCapacityFactor': 85.0,
     'slowInterflowRecession_Ks': 15.0,
     'muskingumTravelTime_constant': 0.325,
+    'streamflow_celerity': 1.5,
     'orgMatterContent_forest': 7.0,
     'minCorrectionFactorPET': 0.90,
     'maxCorrectionFactorPET': 0.10,
@@ -90,6 +106,12 @@ DEFAULT_PARAMS: Dict[str, float] = {
     'exponentSlowInterflow': 0.125,
     'imperviousStorageCapacity': 0.5,
     'rechargeFactor_karstic': -1.0,
+    'degreeDayFactor_impervious': 0.5,
+    'increaseDegreeDayFactorByPrecip': 0.5,
+    'maxDegreeDayFactor_pervious': 4.0,
+    'maxDegreeDayFactor_impervious': 3.5,
+    'precipCorrectionFactor': 1.0,
+    'glacierIceDDF': 6.0,
 }
 
 
@@ -117,7 +139,7 @@ MHM_PARAMETER_NML_SPEC: List[Tuple[str, List[Tuple[str, float, float, float, int
         ('snowTreshholdTemperature',        -2.0,   2.0,  1.0, 1, 1),
         ('degreeDayFactor_forest',           0.0001, 4.0,  1.5, 1, 1),
         ('degreeDayFactor_impervious',       0.0,    1.0,  0.5, 1, 1),
-        ('degreeDayFactor_pervious',         0.0,    2.0,  0.5, 1, 1),
+        ('degreeDayFactor_pervious',         0.0,    5.0,  0.5, 1, 1),
         ('increaseDegreeDayFactorByPrecip',  0.1,    0.9,  0.5, 1, 1),
         ('maxDegreeDayFactor_forest',        0.0,    8.0,  3.0, 1, 1),
         ('maxDegreeDayFactor_impervious',    0.0,    8.0,  3.5, 1, 1),
@@ -139,7 +161,7 @@ MHM_PARAMETER_NML_SPEC: List[Tuple[str, List[Tuple[str, float, float, float, int
         ('PTF_Ks_sand',                        0.006,   0.026,   0.0125,  1, 1),
         ('PTF_Ks_clay',                        0.003,   0.013,   0.0063,  1, 1),
         ('PTF_Ks_curveSlope',                 60.96,   60.96,   60.96,    0, 1),
-        ('rootFractionCoefficient_forest',     0.90,    0.999,   0.97,    1, 1),
+        ('rootFractionCoefficient_forest',     0.80,    0.999,   0.97,    1, 1),
         ('rootFractionCoefficient_impervious', 0.90,    0.95,    0.93,    1, 1),
         ('rootFractionCoefficient_pervious',   0.001,   0.09,    0.02,    1, 1),
         ('infiltrationShapeFactor',            1.0,     4.0,     1.75,    1, 1),

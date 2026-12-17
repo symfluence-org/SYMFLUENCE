@@ -52,17 +52,14 @@ class JRCWaterHandler(BaseObservationHandler):
         Returns:
             Path to directory containing JRC GeoTIFF files
         """
-        data_access = self._get_config_value(
-            lambda: self.config.domain.data_access,
-            default='local'
-        )
+        data_access = self._get_config_value(lambda: self.config.domain.data_access, dict_key='DATA_ACCESS')
         if isinstance(data_access, str):
             data_access = data_access.lower()
 
         # Determine data directory
         jrc_path = self._get_config_value(
-            lambda: self.config.evaluation.jrc_water.path,
-            default='default'
+            lambda: None,
+            default='default', dict_key='JRC_WATER_PATH'
         )
         if isinstance(jrc_path, str) and jrc_path.lower() == 'default':
             jrc_dir = self.project_observations_dir / "surface_water" / "jrc"
@@ -72,10 +69,7 @@ class JRCWaterHandler(BaseObservationHandler):
         jrc_dir.mkdir(parents=True, exist_ok=True)
 
         # Check for existing files
-        force_download = self._get_config_value(
-            lambda: self.config.data.force_download,
-            default=False
-        )
+        force_download = self._get_config_value(lambda: self.config.data.force_download, dict_key='FORCE_DOWNLOAD')
 
         existing_files = list(jrc_dir.glob("*.tif"))
         if existing_files and not force_download:
@@ -105,7 +99,7 @@ class JRCWaterHandler(BaseObservationHandler):
 
         # Get dataset type from config
         dataset = self._get_config_value(
-            lambda: self.config.evaluation.jrc_water.dataset,
+            lambda: None,
             default='occurrence',
             dict_key='JRC_WATER_DATASET'
         )

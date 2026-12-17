@@ -11,27 +11,43 @@ Refactored to use the Unified Model Execution Framework.
 """
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import rasterio
-import rasterio.mask
 import xarray as xr
 
 from symfluence.core.constants import UnitConversion
 from symfluence.core.exceptions import ModelExecutionError, symfluence_error_handler
+from symfluence.core.modeling.base import BaseModelRunner
+from symfluence.core.modeling.execution import SpatialOrchestrator
+from symfluence.core.modeling.mixins import OutputConverterMixin, SpatialModeDetectionMixin
+from symfluence.core.modeling.netcdf_utils import create_netcdf_encoding
+from symfluence.core.modeling.spatial_modes import SpatialMode
+from symfluence.core.modeling.utilities.periods import parse_period
 from symfluence.core.registries import R
-from symfluence.data.utils.netcdf_utils import create_netcdf_encoding
 
-from ..base import BaseModelRunner
-from ..execution import SpatialOrchestrator
-from ..mixins import OutputConverterMixin, SpatialModeDetectionMixin
 from ..mizuroute.mixins import MizuRouteConfigMixin
-from ..spatial_modes import SpatialMode
+from .glacier import require_lumped_for_glacier
+from .hypsometry import (
+    catchment_hypsometry,
+    flat_hypsometry,
+    hypsometry,
+    masked_dem_elevations,
+)
+from .r_environment import (
+    configure_r_dll_search,
+    describe_rpy2_import_failure,
+    ensure_airgr_available,
+    r_path,
+    rpy2_installed,
+    run_r_script,
+)
 
 # Optional R/rpy2 support - only needed for GR models
 # Broad exception handling is intentional here: rpy2 can raise RuntimeError, RRuntimeError,
@@ -39,21 +55,58 @@ from ..spatial_modes import SpatialMode
 # incompatible versions, etc.). We must catch all to provide graceful fallback.
 # rpy2 prints noisy messages to stderr during R initialization (e.g. "Error importing in
 # API mode", "Trying to import in ABI mode") — redirect stderr to suppress them.
-try:
-    import contextlib
-    import io
-    with contextlib.redirect_stderr(io.StringIO()):
-        import rpy2.robjects as robjects
-        from rpy2.robjects import pandas2ri
-        from rpy2.robjects.conversion import localconverter
-        from rpy2.robjects.packages import importr
-    HAS_RPY2 = True
-except Exception:  # noqa: BLE001 - Broad exception required for rpy2 import failures
-    HAS_RPY2 = False
-    robjects = None
-    importr = None
-    pandas2ri = None
-    localconverter = None
+# configure_r_dll_search() must run first: importing rpy2 starts the embedded
+# interpreter, and on Windows that interpreter can only dyn.load() compiled R
+# packages if R's own bin directory is already on PATH.
+#
+# The real exception is stashed in _RPY2_IMPORT_ERROR (via sys.exc_info so the
+# allowlisted `except Exception:` line stays byte-for-byte identical). When rpy2
+# is installed but this import fails — as it does when the embedded R cannot
+# start on a given platform — __init__ surfaces that captured cause instead of
+# the misleading "rpy2 is not installed" message.
+#
+# The import is deferred to the first GRRunner construction: importing rpy2
+# starts the embedded R interpreter (~1 s), and this module is reached on every
+# `import symfluence` via optimizer registration, so doing it at module level
+# made every CLI command pay for R even when GR is never used.
+_RPY2_IMPORT_ERROR: Optional[BaseException] = None
+HAS_RPY2: Optional[bool] = None  # None = import not attempted yet
+robjects: Any = None
+importr: Any = None
+pandas2ri: Any = None
+localconverter: Any = None
+
+
+def _load_rpy2() -> bool:
+    """Import rpy2 (once) into this module's globals; return availability."""
+    global HAS_RPY2, _RPY2_IMPORT_ERROR, robjects, importr, pandas2ri, localconverter
+    if HAS_RPY2 is not None:
+        return HAS_RPY2
+    configure_r_dll_search()
+    try:
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()):
+            import rpy2.robjects as robjects
+            from rpy2.robjects import pandas2ri
+            from rpy2.robjects.conversion import localconverter
+            from rpy2.robjects.packages import importr
+        HAS_RPY2 = True
+    except Exception:  # noqa: BLE001 - Broad exception required for rpy2 import failures
+        import sys as _sys
+        _RPY2_IMPORT_ERROR = _sys.exc_info()[1]
+        HAS_RPY2 = False
+        robjects = None
+        importr = None
+        pandas2ri = None
+        localconverter = None
+    return HAS_RPY2
+
+
+def _period_ymd(period: Any) -> Tuple[str, str]:
+    """``'start, end'`` period as two ``YYYY-MM-DD`` strings (extra parts ignored)."""
+    start, end = parse_period(period, allow_extra=True, strict=True)
+    return start.strftime('%Y-%m-%d'), end.strftime('%Y-%m-%d')
 
 
 @R.runners.add('GR', runner_method='run_gr')
@@ -95,13 +148,23 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
 
         Raises:
             ImportError: If R or rpy2 is not installed (required for GR models).
+            ModelExecutionError: If the embedded R cannot load the airGR package.
 
         Note:
-            GR models require R and the airGR package. The runner will attempt
-            to install airGR automatically if not present.
+            GR models require R and the airGR package. airGR is verified up
+            front rather than installed on demand: installing from CRAN
+            mid-workflow is neither reproducible nor available offline.
         """
-        # GR-specific: Check rpy2 dependency BEFORE calling super()
-        if not HAS_RPY2:
+        # GR-specific: Check rpy2 dependency BEFORE calling super().
+        if not _load_rpy2():
+            # rpy2 installed but its import failed => the embedded R could not
+            # start. Surface the real, platform-specific cause (which the eager
+            # module-level import swallowed) rather than telling the user to
+            # install a package they already have.
+            if _RPY2_IMPORT_ERROR is not None and rpy2_installed():
+                raise ModelExecutionError(
+                    describe_rpy2_import_failure(_RPY2_IMPORT_ERROR)
+                ) from _RPY2_IMPORT_ERROR
             raise ImportError(
                 "GR models require R and rpy2, but rpy2 could not be imported. "
                 "The bootstrap installer attempts rpy2 by default; if it failed "
@@ -110,6 +173,9 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
                 "`pip install rpy2` (or `pip install -e \".[r]\"`). "
                 "See https://rpy2.github.io/doc/latest/html/overview.html#installation"
             )
+
+        # Fail fast on a broken R rather than several steps into the run.
+        ensure_airgr_available(robjects)
 
         # Call base class
         super().__init__(config, logger, reporting_manager=reporting_manager)
@@ -129,10 +195,14 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
 
         self.needs_routing = self._check_routing_requirements()
 
+        # Glacier mode exists only in the lumped path; fail at setup rather
+        # than run a distributed model that silently ignores it.
+        require_lumped_for_glacier(self.spatial_mode == SpatialMode.LUMPED, self._glacier_enabled(), ())
+
     def _setup_model_specific_paths(self) -> None:
         """Set up GR-specific paths."""
         # Catchment paths (use backward-compatible path resolution)
-        catchment_file = self._get_catchment_file_path()
+        catchment_file = self._find_basin_shapefile(required=True)
         self.catchment_path = catchment_file.parent
         self.catchment_name = catchment_file.name
 
@@ -165,6 +235,10 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
             self.logger.debug(f"Using external parameters for calibration: {params}")
             self._external_params = params
             self._skip_calibration = True
+            # Glacier mode is lumped-only: refuse to run with an inert ICE_DDF.
+            require_lumped_for_glacier(
+                self.spatial_mode == SpatialMode.LUMPED, self._glacier_enabled(), params
+            )
 
         with symfluence_error_handler(
             "GR model execution",
@@ -207,7 +281,7 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
             return
 
         try:
-            from symfluence.optimization.calibration_targets import GRStreamflowTarget
+            from symfluence.models.gr.calibration.targets import GRStreamflowTarget
 
             self.logger.debug("Calculating performance metrics...")
 
@@ -309,6 +383,151 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
 
         return self._calibrated_defaults_cache
 
+    def _forcing_corrections(self) -> Dict[str, float]:
+        """Precipitation multiplier and temperature offset.
+
+        Calibration passes them in the parameter set. Otherwise the shared
+        FORCING_CORRECTION section (fixed or last calibrated values) applies;
+        without it they are identity.
+        """
+        params = self._external_params or {}
+        if 'PCORR' not in params and 'TCORR' not in params:
+            if not hasattr(self, '_shared_forcing_correction'):
+                from symfluence.core.calibration.forcing_correction import forward_correction
+                info = forward_correction(
+                    self.config, 'GR', project_dir=self.project_dir, domain_name=self.domain_name,
+                    experiment_id=self.experiment_id, log=self.logger)
+                self._shared_forcing_correction = info['native'] if info else {}
+            params = {**self._shared_forcing_correction, **params}
+        return {'PCORR': float(params.get('PCORR', 1.0)), 'TCORR': float(params.get('TCORR', 0.0))}
+
+    def _glacier_enabled(self) -> bool:
+        return bool(self._get_config_value(
+            lambda: self.config.model.gr.glacier_enabled,
+            dict_key='GR_GLACIER_ENABLED',
+        ))
+
+    def _execute_gr_lumped_glacier(self, params: Dict[str, float], n_layers: int,
+                                   forcing: Dict[str, float]) -> bool:
+        """Lumped CemaNeige -> degree-day ice melt -> GR4J (X2 as given).
+
+        airGR has no glacier store, so CemaNeige and GR4J run as two calls and
+        ice melt from the outline's share of each elevation layer is added to
+        CemaNeige's liquid output before GR4J. See ``glacier.py``.
+        """
+        from .glacier import area_scale_series, compute_ice_melt, load_glacier_geometry
+
+        gr_cfg = self.config.model.gr
+        if not gr_cfg.glacier_outline:
+            raise ModelExecutionError("GR_GLACIER_ENABLED requires GR_GLACIER_OUTLINE")
+        dem_path = self.project_attributes_dir / 'elevation' / 'dem' / f"domain_{self.domain_name}_elv.tif"
+        geom = load_glacier_geometry(str(dem_path), str(self.catchment_path / self.catchment_name),
+                                     str(self._project_path(gr_cfg.glacier_outline)), n_layers)
+
+        forcing_csv = self.forcing_gr_path / f"{self.domain_name}_input.csv"
+        dates = pd.DatetimeIndex(pd.read_csv(forcing_csv, usecols=['time'])['time'].pipe(pd.to_datetime))
+        run_start = pd.to_datetime(self.time_start).normalize()
+        run_end = pd.to_datetime(self.time_end).normalize()
+        run_idx = np.flatnonzero((dates >= run_start) & (dates <= run_end))
+        if run_idx.size == 0:
+            raise ModelExecutionError(f"GR forcing does not cover the run {run_start:%Y-%m-%d} to {run_end:%Y-%m-%d}")
+        run_dates = dates[run_idx]
+
+        cemaneige = [params.get(k, self._load_calibrated_defaults().get(k, d))
+                     for k, d in (('CTG', 0.0), ('Kf', 3.69), ('Gratio', 0.1), ('Albedo_diff', 0.1))]
+        r_dates = 'as.POSIXct(BasinObs$time, tz = "UTC")'
+        r_vec = lambda v: f"c({', '.join(repr(float(x)) for x in v)})"
+        run_r_script(robjects, f'''
+            library(airGR)
+            BasinObs <- read.csv({r_path(forcing_csv)})
+            Ind_Run <- {int(run_idx[0]) + 1}L:{int(run_idx[-1]) + 1}L
+            InputsCN <- CreateInputsModel(
+                FUN_MOD = RunModel_CemaNeige, DatesR = {r_dates},
+                Precip = BasinObs$pr * {forcing['PCORR']}, TempMean = BasinObs$temp + {forcing['TCORR']},
+                ZInputs = {geom.z_mean}, HypsoData = {r_vec(geom.hypso)}, NLayers = {n_layers}, verbose = FALSE
+            )
+            RunOptionsCN <- CreateRunOptions(
+                FUN_MOD = RunModel_CemaNeige, InputsModel = InputsCN, IndPeriod_WarmUp = 0L,
+                IndPeriod_Run = Ind_Run, IsHyst = TRUE, warnings = FALSE, verbose = FALSE
+            )
+            OutputsCN <- RunModel_CemaNeige(InputsCN, RunOptionsCN, Param = {r_vec(cemaneige)})
+            layer_matrix <- function(name) sapply(OutputsCN$CemaNeigeLayers, function(l) l[[name]])
+            CN_swe <- layer_matrix("SnowPack"); CN_temp <- layer_matrix("Temp")
+            CN_liquid <- rowMeans(layer_matrix("PliqAndMelt"))
+            TRUE
+        ''', "GR CemaNeige layers")
+
+        def r_matrix(name: str) -> np.ndarray:
+            # as.vector() flattens column-major (layer by layer), independent of
+            # how the active rpy2 converter maps R matrices.
+            return np.asarray(run_r_script(robjects, f'as.vector({name})', name), dtype=float).reshape(n_layers, -1).T
+
+        swe, temp = r_matrix('CN_swe'), r_matrix('CN_temp')
+        liquid = np.asarray(run_r_script(robjects, 'CN_liquid', 'CemaNeige liquid output'), dtype=float)
+
+        area_file = self._project_path(gr_cfg.glacier_area_file) if gr_cfg.glacier_area_file else None
+        mb_years = self._calibration_water_years()
+        mb_target = gr_cfg.glacier_mb_target
+        ice = compute_ice_melt(
+            run_dates, swe, temp, geom.layer_fraction,
+            area_scale_series(run_dates, geom.glacier_area_km2, area_file),
+            ddf=params.get('ICE_DDF'),
+            mb_target_mm=None if mb_target is None else 1000.0 * float(mb_target),
+            mb_years=mb_years, ddf_bounds=gr_cfg.glacier_ice_ddf_bounds,
+            snowfree_swe=gr_cfg.glacier_snowfree_swe,
+        )
+        if np.isfinite(ice.ddf_unclipped) and ice.ddf != ice.ddf_unclipped:
+            self.logger.warning(f"Solved ice degree-day factor {ice.ddf_unclipped:.3g} clipped to {ice.ddf:.3g}; "
+                                "the mass-balance target is not met")
+
+        robjects.globalenv['GR_liquid'] = robjects.FloatVector(liquid + ice.ice_melt)
+        x = [params.get(k, self._load_calibrated_defaults().get(k, d))
+             for k, d in (('X1', 350.0), ('X2', 0.0), ('X3', 100.0), ('X4', 1.7))]
+        run_r_script(robjects, f'''
+            InputsGR <- CreateInputsModel(
+                FUN_MOD = RunModel_GR4J, DatesR = {r_dates}[Ind_Run],
+                Precip = GR_liquid, PotEvap = BasinObs$pet[Ind_Run], verbose = FALSE
+            )
+            RunOptionsGR <- CreateRunOptions(
+                FUN_MOD = RunModel_GR4J, InputsModel = InputsGR, IndPeriod_WarmUp = 0L,
+                IndPeriod_Run = seq_along(GR_liquid), warnings = FALSE, verbose = FALSE
+            )
+            OutputsModel <- RunModel_GR4J(InputsGR, RunOptionsGR, Param = {r_vec(x)})
+            save(OutputsModel, file = {r_path(self.output_path / 'GR_results.Rdata')})
+            TRUE
+        ''', "GR4J with glacier melt")
+        q = np.asarray(run_r_script(robjects, 'OutputsModel$Qsim', 'GR4J discharge'), dtype=float)
+
+        pd.DataFrame({
+            'datetime': run_dates.strftime('%Y-%m-%d %H:%M:%S'),
+            'q_sim': q, 'ice_melt_mm': ice.ice_melt,
+        }).to_csv(self.output_path / 'GR_results.csv', index=False)
+        (self.output_path / 'GR_glacier_diagnostics.json').write_text(json.dumps({
+            'ice_ddf': ice.ddf, 'ice_ddf_unclipped': ice.ddf_unclipped,
+            'mb_target_mwe': mb_target, 'mb_years': list(mb_years),
+            'glacier_area_km2_outline': geom.glacier_area_km2,
+            'layer_glacier_fraction': geom.layer_fraction.tolist(),
+            'forcing': forcing,
+            'mass_balance_mwe': {str(k): v / 1000.0 for k, v in ice.mass_balance.items()},
+        }, indent=1))
+        return True
+
+    def _project_path(self, value: str) -> Path:
+        path = Path(value).expanduser()
+        return path if path.is_absolute() else self.project_dir / path
+
+    def _calibration_water_years(self) -> list:
+        """Water years lying fully inside the calibration period."""
+        period = self._get_config_value(lambda: self.config.domain.calibration_period, default=None)
+        if not period:
+            raise ModelExecutionError("GR glacier mass-balance target needs a calibration period")
+        start, end = parse_period(period, strict=True)
+        first_oct1 = pd.Timestamp(start.year, 10, 1)
+        first = first_oct1.year + 1 if start <= first_oct1 else first_oct1.year + 2
+        last_sep30 = pd.Timestamp(end.year, 9, 30)
+        last = last_sep30.year if end >= last_sep30 else last_sep30.year - 1
+        return list(range(first, last + 1))
+
     def _check_routing_requirements(self) -> bool:
         """Check if distributed routing is needed.
 
@@ -373,13 +592,7 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
         try:
             # Initialize R environment
             importr('base')
-
-            # Install airGR if not already installed
-            robjects.r('''
-                if (!require("airGR")) {
-                    install.packages("airGR", repos="https://cloud.r-project.org")
-                }
-            ''')
+            ensure_airgr_available(robjects)
 
             # Load forcing data
             forcing_file = self.forcing_gr_path / f"{self.domain_name}_input_distributed.nc"
@@ -388,32 +601,21 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
             n_hrus = len(ds.hru)
             self.logger.debug(f"Running GR4J for {n_hrus} HRUs")
 
-            # Load DEM for hypsometric curve (use catchment-wide for now)
-            dem_path = self.project_attributes_dir / 'elevation' / 'dem' / f"domain_{self.domain_name}_elv.tif"
-            catchment = gpd.read_file(self.catchment_path / self.catchment_name)
-
-            with rasterio.open(dem_path) as src:
-                if catchment.crs != src.crs:
-                    catchment = catchment.to_crs(src.crs)
-                fill_value = src.nodata if src.nodata is not None else 0
-                out_image, out_transform = rasterio.mask.mask(
-                    src, catchment.geometry, crop=True, nodata=fill_value
-                )
-                masked_dem = out_image[0]
-                masked_dem = masked_dem[masked_dem != fill_value]
-                if masked_dem.size == 0:
-                    raise ValueError(f"No valid DEM pixels after masking with catchment. Check DEM at {dem_path}")
-                Hypso = np.percentile(masked_dem, np.arange(0, 101, 1))
-                Zmean = np.mean(masked_dem)
-                self.logger.debug(f"DEM: {masked_dem.size} valid pixels, "
-                                  f"elev range [{masked_dem.min():.1f}, {masked_dem.max():.1f}] m, "
-                                  f"mean={Zmean:.1f} m")
+            # Hypsometry of each HRU (its forcing is already HRU-specific, so
+            # CemaNeige must spread it over the HRU's own elevation range, not
+            # the whole catchment's), the forcing corrections and the number
+            # of snow layers -- the same inputs the lumped path uses.
+            hru_ids = [
+                int(ds.hru_id.values[i]) if 'hru_id' in ds else i + 1 for i in range(n_hrus)
+            ]
+            hypsometries = self._distributed_hypsometries(hru_ids, 'hru_id' in ds)
+            forcing = self._forcing_corrections()
+            n_layers = int(self._get_config_value(lambda: self.config.model.gr.snow_layers, dict_key='GR_SNOW_LAYERS'))
 
             # Get simulation periods
             time_start = pd.to_datetime(self.time_start)
             time_end = pd.to_datetime(self.time_end)
-            spinup_start = pd.to_datetime(self.spinup_period.split(',')[0].strip()).strftime('%Y-%m-%d')
-            spinup_end = pd.to_datetime(self.spinup_period.split(',')[1].strip()).strftime('%Y-%m-%d')
+            spinup_start, spinup_end = _period_ymd(self.spinup_period)
             run_start = time_start.strftime('%Y-%m-%d')
             run_end = time_end.strftime('%Y-%m-%d')
 
@@ -439,7 +641,7 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
 
             # Loop through each HRU
             for hru_idx in range(n_hrus):
-                hru_id = int(ds.hru_id.values[hru_idx]) if 'hru_id' in ds else hru_idx + 1
+                hru_id = hru_ids[hru_idx]
                 self.logger.info(f"Processing HRU {hru_id} ({hru_idx + 1}/{n_hrus})")
 
                 # Extract data for this HRU
@@ -458,65 +660,14 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
                 hru_df.to_csv(temp_csv, index=False)
 
                 # Run GR4J for this HRU
-                r_script = f'''
-                    library(airGR)
-
-                    # Load HRU data
-                    BasinObs <- read.csv("{str(temp_csv)}")
-
-                    # Preparation of InputsModel
-                    InputsModel <- CreateInputsModel(
-                        FUN_MOD = RunModel_CemaNeigeGR4J,
-                        DatesR = as.POSIXct(BasinObs$time),
-                        Precip = BasinObs$pr,
-                        PotEvap = BasinObs$pet,
-                        TempMean = BasinObs$temp,
-                        HypsoData = c({', '.join(map(str, Hypso))}),
-                        ZInputs = {Zmean}
-                    )
-
-                    # Parse dates and validate indices
-                    date_vector <- format(as.Date(BasinObs$time), "%Y-%m-%d")
-
-                    # Find indices with validation
-                    Ind_Warm <- which(date_vector >= "{spinup_start}" & date_vector <= "{spinup_end}")
-                    Ind_Run <- which(date_vector >= "{run_start}" & date_vector <= "{run_end}")
-
-                    # Validate date ranges overlap with forcing data
-                    if (length(Ind_Run) < 1) {{
-                        forcing_range <- paste(min(as.Date(date_vector)), "to", max(as.Date(date_vector)))
-                        stop(paste0("GR date mismatch for HRU {hru_id}: Requested {run_start} to {run_end} ",
-                                   "but forcing data covers ", forcing_range))
-                    }}
-
-                    # Use parameters
-                    Param <- {param_str}
-
-                    # Preparation of RunOptions
-                    RunOptions <- CreateRunOptions(
-                        FUN_MOD = RunModel_CemaNeigeGR4J,
-                        InputsModel = InputsModel,
-                        IndPeriod_WarmUp = Ind_Warm,
-                        IndPeriod_Run = Ind_Run,
-                        IsHyst = TRUE
-                    )
-
-                    # Run model
-                    OutputsModel <- RunModel_CemaNeigeGR4J(
-                        InputsModel = InputsModel,
-                        RunOptions = RunOptions,
-                        Param = Param
-                    )
-
-                    # Extract results
-                    data.frame(
-                        date = format(OutputsModel$DatesR, "%Y-%m-%d"),
-                        q_routed = OutputsModel$Qsim
-                    )
-                '''
+                hypso, z_mean = hypsometries[hru_idx]
+                r_script = self._distributed_r_script(
+                    temp_csv, hru_id, hypso, z_mean, n_layers, forcing, param_str,
+                    (spinup_start, spinup_end), (run_start, run_end),
+                )
 
                 # Execute R script
-                result_df = robjects.r(r_script)
+                result_df = run_r_script(robjects, r_script, "distributed GR4J script")
 
                 # Convert to pandas
                 with localconverter(robjects.default_converter + pandas2ri.converter):
@@ -565,6 +716,134 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
                     shutil.rmtree(temp_dir)
                 except Exception as cleanup_error:  # noqa: BLE001 — model execution resilience
                     self.logger.warning(f"Failed to clean up temp directory {temp_dir}: {cleanup_error}", exc_info=True)
+
+    def _distributed_hypsometries(self, hru_ids: List[int], ids_from_forcing: bool) -> List[Tuple[np.ndarray, Any]]:
+        """``(HypsoData, ZInputs)`` for each HRU of the distributed forcing, in order.
+
+        The preprocessor writes HRU *i* of the forcing from row *i* of the
+        catchment shapefile (``hru_id`` = its ``GRU_ID``), so rows are matched
+        by position and, where both carry ids, checked (and if need be
+        re-ordered) by id. Each HRU's hypsometry comes from the DEM pixels
+        inside its polygon; an HRU without any valid DEM pixel uses its mean
+        elevation attribute with a flat hypsometry. An HRU with no elevation
+        information at all is an error.
+        """
+        dem_path = self.project_attributes_dir / 'elevation' / 'dem' / f"domain_{self.domain_name}_elv.tif"
+        catchment = gpd.read_file(self.catchment_path / self.catchment_name)
+        if len(catchment) != len(hru_ids):
+            raise ModelExecutionError(
+                f"GR distributed forcing has {len(hru_ids)} HRUs but the catchment shapefile "
+                f"{self.catchment_name} has {len(catchment)} features; cannot assign hypsometry per HRU"
+            )
+        rows = list(range(len(hru_ids)))
+        if ids_from_forcing and 'GRU_ID' in catchment.columns:
+            shp_ids = [int(v) for v in catchment['GRU_ID'].values]
+            if shp_ids != hru_ids:
+                position = {gru_id: i for i, gru_id in enumerate(shp_ids)}
+                if len(position) != len(shp_ids) or set(position) != set(hru_ids):
+                    raise ModelExecutionError(
+                        "GR distributed forcing hru_id values do not match the GRU_ID values of "
+                        f"{self.catchment_name}; re-run GR preprocessing"
+                    )
+                rows = [position[hru_id] for hru_id in hru_ids]
+
+        elev_col = self._get_config_value(lambda: self.config.paths.catchment_elev, dict_key='CATCHMENT_SHP_ELEV')
+        out: List[Tuple[np.ndarray, Any]] = []
+        flat: List[int] = []
+        with rasterio.open(dem_path) as src:
+            if catchment.crs != src.crs:
+                catchment = catchment.to_crs(src.crs)
+            for hru_id, row in zip(hru_ids, rows):
+                elevations = masked_dem_elevations(src, catchment.geometry.iloc[[row]])
+                if elevations.size:
+                    out.append(hypsometry(elevations))
+                    continue
+                z = catchment[elev_col].iloc[row] if elev_col in catchment.columns else None
+                if z is None or not np.isfinite(float(z)):
+                    raise ModelExecutionError(
+                        f"GR HRU {hru_id}: no valid DEM pixels inside the HRU ({dem_path}) and no "
+                        f"'{elev_col}' attribute; cannot build its CemaNeige hypsometry"
+                    )
+                out.append(flat_hypsometry(float(z)))
+                flat.append(hru_id)
+        if flat:
+            self.logger.warning(
+                f"GR: {len(flat)} HRU(s) contain no valid DEM pixel; using their '{elev_col}' "
+                f"with a flat hypsometry (HRU ids: {flat[:10]}{' ...' if len(flat) > 10 else ''})"
+            )
+        return out
+
+    @staticmethod
+    def _distributed_r_script(
+        temp_csv: Path, hru_id: int, hypso: Any, z_mean: Any, n_layers: int,
+        forcing: Dict[str, float], param_str: str,
+        spinup: Tuple[str, str], run: Tuple[str, str],
+    ) -> str:
+        """airGR script running CemaNeige-GR4J for one HRU.
+
+        Applies the same forcing corrections (``PCORR`` multiplier, ``TCORR``
+        offset) and ``NLayers`` as the lumped script, with the HRU's own
+        hypsometry.
+        """
+        spinup_start, spinup_end = spinup
+        run_start, run_end = run
+        return f'''
+            library(airGR)
+
+            # Load HRU data
+            BasinObs <- read.csv({r_path(temp_csv)})
+
+            # Preparation of InputsModel
+            InputsModel <- CreateInputsModel(
+                FUN_MOD = RunModel_CemaNeigeGR4J,
+                DatesR = as.POSIXct(BasinObs$time),
+                Precip = BasinObs$pr * {forcing['PCORR']},
+                PotEvap = BasinObs$pet,
+                TempMean = BasinObs$temp + {forcing['TCORR']},
+                HypsoData = c({', '.join(map(str, hypso))}),
+                ZInputs = {z_mean},
+                NLayers = {int(n_layers)}
+            )
+
+            # Parse dates and validate indices
+            date_vector <- format(as.Date(BasinObs$time), "%Y-%m-%d")
+
+            # Find indices with validation
+            Ind_Warm <- which(date_vector >= "{spinup_start}" & date_vector <= "{spinup_end}")
+            Ind_Run <- which(date_vector >= "{run_start}" & date_vector <= "{run_end}")
+
+            # Validate date ranges overlap with forcing data
+            if (length(Ind_Run) < 1) {{
+                forcing_range <- paste(min(as.Date(date_vector)), "to", max(as.Date(date_vector)))
+                stop(paste0("GR date mismatch for HRU {hru_id}: Requested {run_start} to {run_end} ",
+                           "but forcing data covers ", forcing_range))
+            }}
+
+            # Use parameters
+            Param <- {param_str}
+
+            # Preparation of RunOptions
+            RunOptions <- CreateRunOptions(
+                FUN_MOD = RunModel_CemaNeigeGR4J,
+                InputsModel = InputsModel,
+                IndPeriod_WarmUp = Ind_Warm,
+                IndPeriod_Run = Ind_Run,
+                IsHyst = TRUE
+            )
+
+            # Run model
+            OutputsModel <- RunModel_CemaNeigeGR4J(
+                InputsModel = InputsModel,
+                RunOptions = RunOptions,
+                Param = Param
+            )
+
+            # Extract results
+            data.frame(
+                date = format(OutputsModel$DatesR, "%Y-%m-%d"),
+                q_routed = OutputsModel$Qsim
+            )
+        '''
 
     def _save_distributed_results_for_routing(self, results_df, forcing_ds):
         """
@@ -729,6 +1008,7 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
         try:
             # Initialize R environment
             importr('base')
+            ensure_airgr_available(robjects)
             skip_calibration = self._skip_calibration
             default_params = self._get_config_value(
                 lambda: self.config.model.gr.default_params,
@@ -737,53 +1017,25 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
             if len(default_params) != 4:
                 raise ValueError("GR_DEFAULT_PARAMS must contain 4 values for X1, X2, X3, X4")
 
-            # Read DEM
+            # Catchment hypsometry from the DEM (CemaNeige elevation layers)
             dem_path = self.project_attributes_dir / 'elevation' / 'dem' / f"domain_{self.domain_name}_elv.tif"
-            with rasterio.open(dem_path) as src:
-                src.read(1)
-
-            # Read catchment and get centroid
             catchment = gpd.read_file(self.catchment_path / self.catchment_name)
-
-            # Mask DEM with catchment boundary
-            with rasterio.open(dem_path) as src:
-                if catchment.crs != src.crs:
-                    catchment = catchment.to_crs(src.crs)
-                # Use a known fill value so we can reliably filter masked pixels
-                fill_value = src.nodata if src.nodata is not None else 0
-                out_image, out_transform = rasterio.mask.mask(
-                    src, catchment.geometry, crop=True, nodata=fill_value
-                )
-                masked_dem = out_image[0]
-                masked_dem = masked_dem[masked_dem != fill_value]
-                if masked_dem.size == 0:
-                    raise ValueError(f"No valid DEM pixels after masking with catchment. Check DEM at {dem_path}")
-                Hypso = np.percentile(masked_dem, np.arange(0, 101, 1))
-                Zmean = np.mean(masked_dem)
-                self.logger.debug(f"DEM: {masked_dem.size} valid pixels, "
-                                  f"elev range [{masked_dem.min():.1f}, {masked_dem.max():.1f}] m, "
-                                  f"mean={Zmean:.1f} m")
+            Hypso, Zmean, masked_dem = catchment_hypsometry(dem_path, catchment)
+            self.logger.debug(f"DEM: {masked_dem.size} valid pixels, "
+                              f"elev range [{masked_dem.min():.1f}, {masked_dem.max():.1f}] m, "
+                              f"mean={Zmean:.1f} m")
 
             time_start = pd.to_datetime(self.time_start)
             time_end = pd.to_datetime(self.time_end)
 
-            spinup_start = pd.to_datetime(self.spinup_period.split(',')[0].strip()).strftime('%Y-%m-%d')
-            spinup_end = pd.to_datetime(self.spinup_period.split(',')[1].strip()).strftime('%Y-%m-%d')
-            calib_start = pd.to_datetime(self.calibration_period.split(',')[0].strip()).strftime('%Y-%m-%d')
-            calib_end = pd.to_datetime(self.calibration_period.split(',')[1].strip()).strftime('%Y-%m-%d')
+            spinup_start, spinup_end = _period_ymd(self.spinup_period)
+            calib_start, calib_end = _period_ymd(self.calibration_period)
             run_start = time_start.strftime('%Y-%m-%d')
             run_end = time_end.strftime('%Y-%m-%d')
 
             self.logger.debug(f"Spinup period: {spinup_start} to {spinup_end}")
             self.logger.debug(f"Calibration period: {calib_start} to {calib_end}")
             self.logger.debug(f"Run period: {run_start} to {run_end}")
-
-            # Install airGR if not already installed
-            robjects.r('''
-                if (!require("airGR")) {
-                    install.packages("airGR", repos="https://cloud.r-project.org")
-                }
-            ''')
 
             # Determine parameters for R script
             # Use instance variable for external params (config_dict is read-only)
@@ -792,6 +1044,15 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
             # (GR_calib.Rdata) so that un-optimized params keep their
             # calibrated values instead of falling back to poor defaults.
             external_params = self._external_params
+            forcing = self._forcing_corrections()
+            n_layers = self._get_config_value(lambda: self.config.model.gr.snow_layers, dict_key='GR_SNOW_LAYERS')
+            if self._glacier_enabled():
+                if not external_params:
+                    raise ModelExecutionError(
+                        "GR glacier mode has no internal (Michel) calibration; "
+                        "calibrate with the optimizer or pass parameters"
+                    )
+                return self._execute_gr_lumped_glacier(external_params, int(n_layers), forcing)
             if external_params:
                 calibrated_defaults = self._load_calibrated_defaults()
                 x1 = external_params.get('X1', calibrated_defaults.get('X1', default_params[0]))
@@ -812,7 +1073,7 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
                 skip_calibration <- {"TRUE" if skip_calibration else "FALSE"}
 
                 # Loading catchment data
-                BasinObs <- read.csv("{str(self.forcing_gr_path / f"{self.domain_name}_input.csv")}")
+                BasinObs <- read.csv({r_path(self.forcing_gr_path / f"{self.domain_name}_input.csv")})
 
                 # Convert time column to POSIXct format
                 BasinObs$time_posix <- as.POSIXct(BasinObs$time)
@@ -848,11 +1109,12 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
                 InputsModel <- CreateInputsModel(
                     FUN_MOD = RunModel_CemaNeigeGR4J,
                     DatesR = as.POSIXct(BasinObs$time),
-                    Precip = BasinObs$pr,
+                    Precip = BasinObs$pr * {forcing['PCORR']},
                     PotEvap = BasinObs$pet,
-                    TempMean = BasinObs$temp,
+                    TempMean = BasinObs$temp + {forcing['TCORR']},
                     HypsoData = c({', '.join(map(str, Hypso))}),
-                    ZInputs = {Zmean}
+                    ZInputs = {Zmean},
+                    NLayers = {int(n_layers)}
                 )
 
                 # Preparation of RunOptions object
@@ -888,7 +1150,7 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
                         CalibOptions = CalibOptions,
                         FUN_MOD = RunModel_CemaNeigeGR4J
                     )
-                    save(OutputsCalib, file = "{str(self.output_path / 'GR_calib.Rdata')}")
+                    save(OutputsCalib, file = {r_path(self.output_path / 'GR_calib.Rdata')})
                     Param <- OutputsCalib$ParamFinalR
                 }} else {{
                     # Use provided parameters or defaults
@@ -896,10 +1158,12 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
                 }}
 
                 # Preparation of RunOptions for full simulation
+                # Ind_Run already starts at time_start and includes spinup.
+                # Do not replay that same warmup before the simulation start.
                 RunOptions <- CreateRunOptions(
                     FUN_MOD = RunModel_CemaNeigeGR4J,
                     InputsModel = InputsModel,
-                    IndPeriod_WarmUp = Ind_Warm,
+                    IndPeriod_WarmUp = 0L,
                     IndPeriod_Run = Ind_Run,
                     IsHyst = TRUE
                 )
@@ -913,27 +1177,27 @@ class GRRunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, MizuR
                 # Results preview
                 if ({"TRUE" if self.reporting_manager and self.reporting_manager.visualize else "FALSE"}) {{
                     # Create plots directory
-                    dir.create("{str(self.project_dir / 'reporting' / 'results')}", recursive = TRUE, showWarnings = FALSE)
-                    png("{str(self.project_dir / 'reporting' / 'results' / 'GRhydrology_plot.png')}", height = 900, width = 900)
+                    dir.create({r_path(self.project_dir / 'reporting' / 'results')}, recursive = TRUE, showWarnings = FALSE)
+                    png({r_path(self.project_dir / 'reporting' / 'results' / 'GRhydrology_plot.png')}, height = 900, width = 900)
                     plot(OutputsModel, Qobs = BasinObs$q_obs[Ind_Run])
                     dev.off()
                 }}
 
                 # Save results
-                save(OutputsModel, file = "{str(self.output_path / 'GR_results.Rdata')}")
+                save(OutputsModel, file = {r_path(self.output_path / 'GR_results.Rdata')})
 
                 # Export to CSV for post-processing and metrics
                 results_df <- data.frame(
                     datetime = format(OutputsModel$DatesR, "%Y-%m-%d %H:%M:%S"),
                     q_sim = OutputsModel$Qsim
                 )
-                write.csv(results_df, "{str(self.output_path / 'GR_results.csv')}", row.names = FALSE)
+                write.csv(results_df, {r_path(self.output_path / 'GR_results.csv')}, row.names = FALSE)
 
                 "GR model execution completed successfully"
             '''
 
             # Execute the R script
-            robjects.r(r_script)
+            run_r_script(robjects, r_script, "lumped GR4J script")
             self.logger.debug("R script executed successfully!")
 
             # Verify output file was actually created

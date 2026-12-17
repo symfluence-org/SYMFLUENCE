@@ -19,8 +19,8 @@ from typing import Any, Dict, List
 
 import pandas as pd
 
+from symfluence.core.modeling.evaluators.streamflow import StreamflowEvaluator
 from symfluence.core.registries import R
-from symfluence.evaluation.evaluators.streamflow import StreamflowEvaluator
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +51,8 @@ class CoupledGWStreamflowTarget(StreamflowEvaluator):
     ):
         super().__init__(config, project_dir, logger)
         self.model_name = 'COUPLED_GW'
-        self.land_model_name = self._get_config_value(lambda: None, default='SUMMA', dict_key='LAND_SURFACE_MODEL').upper()
+        from symfluence.models.modflow.land_adapters import resolve_land_model
+        self.land_model_name = resolve_land_model(self.config_dict or config)
 
     def get_simulation_files(self, sim_dir: Path) -> List[Path]:
         """Return output files from both land surface and MODFLOW sub-directories."""
@@ -61,12 +62,14 @@ class CoupledGWStreamflowTarget(StreamflowEvaluator):
         land_dir = sim_dir / self.land_model_name
         if land_dir.exists():
             files.extend(sorted(land_dir.glob('*.nc')))
+            files.extend(sorted(land_dir.glob('time*.txt')))   # HYPE
 
-        # MODFLOW output
+        # MODFLOW output (lumped: binary budget/heads; basin: budget CSV)
         modflow_dir = sim_dir / 'MODFLOW'
         if modflow_dir.exists():
             files.extend(sorted(modflow_dir.glob('*.bud')))
             files.extend(sorted(modflow_dir.glob('*.hds')))
+            files.extend(sorted(modflow_dir.glob('*.bud.csv')))
 
         return files
 
@@ -108,6 +111,10 @@ class CoupledGWStreamflowTarget(StreamflowEvaluator):
         Returns:
             Total streamflow in m3/s with daily datetime index.
         """
+        from symfluence.models.modflow.basin_model import GRID_FILE
+        if (modflow_dir / GRID_FILE).exists():
+            return self._extract_basin_streamflow(modflow_dir)
+
         from symfluence.models.modflow.coupling import SUMMAToMODFLOWCoupler
         from symfluence.models.modflow.extractor import MODFLOWResultExtractor
 
@@ -129,21 +136,41 @@ class CoupledGWStreamflowTarget(StreamflowEvaluator):
 
         # Extract MODFLOW drain discharge (m3/d)
         # Use date-only (no time component) so dates align with SUMMA daily output
-        start_str = str(self._get_config_value(lambda: self.config.domain.experiment_time_start, default='2000-01-01', dict_key='EXPERIMENT_TIME_START'))
+        start_str = str(self._get_config_value(lambda: self.config.domain.time_start, default='2000-01-01', dict_key='EXPERIMENT_TIME_START'))
         start_date = pd.Timestamp(start_str).strftime('%Y-%m-%d')
+        sp_length = float(self._get_config_value(
+            lambda: self.config.model.modflow.stress_period_length,
+            default=1.0, dict_key='MODFLOW_STRESS_PERIOD_LENGTH') or 1.0)
         drain_discharge = extractor.extract_variable(
             modflow_dir,
             'drain_discharge',
             start_date=start_date,
-            stress_period_length=1.0,
+            stress_period_length=sp_length,
         )
 
         # Get catchment area for unit conversion
         catchment_area_m2 = self._get_catchment_area()
 
-        # Combine flows
+        # Combine flows (drain discharge spread over each stress period's days)
         total_streamflow = coupler.combine_flows(
             surface_runoff, drain_discharge, catchment_area_m2,
+            stress_period_length=sp_length,
         )
 
         return total_streamflow
+
+    def _extract_basin_streamflow(self, modflow_dir: Path) -> pd.Series:
+        """Basin mode: land-model fast flow + MODFLOW discharge to rivers (m3/s)."""
+        from symfluence.models.modflow.basin_model import read_coupling_record, read_groundwater_discharge
+        from symfluence.models.modflow.land_adapters import adapter_options, get_land_adapter
+
+        rec = read_coupling_record(modflow_dir)
+        adapter = get_land_adapter(rec['land_model'], adapter_options(self.config_dict))
+        fast = adapter.read_fast_flow(Path(rec['land_output']), Path(rec['land_settings']))
+        gw = read_groundwater_discharge(modflow_dir)
+        fast.index = pd.to_datetime(fast.index).normalize()
+        total = (fast + gw).dropna()
+        if total.empty:
+            from symfluence.core.exceptions import ValidationError
+            raise ValidationError('Land fast flow and MODFLOW discharge do not overlap in time')
+        return total.rename('total_streamflow_m3s')

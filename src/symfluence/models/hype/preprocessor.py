@@ -18,16 +18,20 @@ from typing import Any, Dict, Optional, cast
 
 import pandas as pd
 
+from symfluence.core.exceptions import ValidationError
+from symfluence.core.modeling.base import BaseModelPreProcessor
+from symfluence.core.modeling.utilities.periods import parse_period
+from symfluence.core.modeling.variable_utils import VariableHandler
 from symfluence.core.registries import R
-from symfluence.data.utils.variable_utils import VariableHandler
 from symfluence.models.hype.config_manager import HYPEConfigManager
-from symfluence.models.hype.forcing_processor import HYPEForcingProcessor
+from symfluence.models.hype.forcing_processor import HYPEForcingProcessor, required_extra_obs
 from symfluence.models.hype.geodata_manager import (
     HYPEGeoDataManager,
     load_elevation_band_table,
 )
 
-from ..base import BaseModelPreProcessor
+# Spin-up used when neither HYPE_SPINUP_DAYS nor SPINUP_PERIOD is configured.
+DEFAULT_HYPE_SPINUP_DAYS = 365
 
 
 @R.preprocessors.add('HYPE')
@@ -97,7 +101,7 @@ class HYPEPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         calibration_params (Optional[Dict]): Parameter values for calibration runs
         spinup_days (int): Number of spinup days before evaluation period
         timeshift (int): Time zone adjustment in hours
-        frac_threshold (float): Minimum class fraction to include (default: 0.1)
+        frac_threshold (float): Minimum class fraction to include (default: 0.05)
 
     Example:
         >>> from symfluence.models.hype.preprocessor import HYPEPreProcessor
@@ -144,7 +148,7 @@ class HYPEPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         experiment_id = self._get_config_value(
             lambda: self.config.domain.experiment_id
         )
-        self.hype_results_dir = self.project_dir / "simulations" / experiment_id / "HYPE"
+        self.hype_results_dir = self.get_simulation_dir('HYPE', experiment_id)
         self.hype_results_dir.mkdir(parents=True, exist_ok=True)
         # HYPE results dir MUST have a trailing slash for the info.txt file
         self.hype_results_dir_str = str(self.hype_results_dir).rstrip('/') + '/'
@@ -161,10 +165,14 @@ class HYPEPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         )
         self.frac_threshold = self._get_config_value(
             lambda: self.config.model.hype.frac_threshold if self.config.model and self.config.model.hype else None,
-            0.1
+            0.05
         )
 
-        # If spinup_days not provided, calculate from SPINUP_PERIOD
+        # An explicit HYPE_SPINUP_DAYS wins; otherwise derive it from
+        # SPINUP_PERIOD, falling back to one year when no period is set.
+        if not self._hype_spinup_days_explicit():
+            self.spinup_days = None
+
         if self.spinup_days is None:
             spinup_period = self._get_config_value(
                 lambda: self.config.domain.spinup_period,
@@ -172,14 +180,13 @@ class HYPEPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             )
             if spinup_period:
                 try:
-                    start_date, end_date = [pd.to_datetime(s.strip()) for s in spinup_period.split(',')]
-                    self.spinup_days = (end_date - start_date).days
+                    self.spinup_days = self._spinup_days_from_period(spinup_period)
                     self.logger.debug(f"Calculated HYPE spinup days from SPINUP_PERIOD: {self.spinup_days}")
                 except Exception as e:  # noqa: BLE001 — model execution resilience
                     self.logger.warning(f"Could not calculate HYPE spinup from {spinup_period}: {e}", exc_info=True)
                     self.spinup_days = 0
             else:
-                self.spinup_days = 0
+                self.spinup_days = DEFAULT_HYPE_SPINUP_DAYS
 
         self.spinup_days = int(self.spinup_days)
 
@@ -232,16 +239,16 @@ class HYPEPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         # mapping geofabric fields to model names
         self.geofabric_mapping = {
             'basinID': {'in_varname': self._get_config_value(
-                lambda: self.config.paths.river_basin_shp_rm_gruid, dict_key='RIVER_BASIN_SHP_RM_GRUID'
+                lambda: self.config.paths.river_basin_rm_gruid, dict_key='RIVER_BASIN_SHP_RM_GRUID'
             )},
             'nextDownID': {'in_varname': self._get_config_value(
-                lambda: self.config.paths.river_network_shp_downsegid, dict_key='RIVER_NETWORK_SHP_DOWNSEGID'
+                lambda: self.config.paths.river_network_downsegid, dict_key='RIVER_NETWORK_SHP_DOWNSEGID'
             )},
             'area': {'in_varname': self._get_config_value(
-                lambda: self.config.paths.river_basin_shp_area, dict_key='RIVER_BASIN_SHP_AREA'
+                lambda: self.config.paths.river_basin_area, dict_key='RIVER_BASIN_SHP_AREA'
             ), 'in_units': 'm^2', 'out_units': 'm^2'},
             'rivlen': {'in_varname': self._get_config_value(
-                lambda: self.config.paths.river_network_shp_length, dict_key='RIVER_NETWORK_SHP_LENGTH'
+                lambda: self.config.paths.river_network_length, dict_key='RIVER_NETWORK_SHP_LENGTH'
             ), 'in_units': 'm', 'out_units': 'm'}
         }
 
@@ -273,7 +280,8 @@ class HYPEPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             output_path=self.forcing_data_dir,
             cache_path=self.cache_path,
             timeshift=self.timeshift,
-            forcing_units=self.forcing_units
+            forcing_units=self.forcing_units,
+            forcing_selector=self._select_run_forcing,
         )
 
         # Configuration manager
@@ -298,8 +306,7 @@ class HYPEPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         if band_shp is not None:
             band_table = load_elevation_band_table(band_shp)
             if band_table:
-                lapse = self._get_config_value(
-                    lambda: self.config.forcing.lapse_rate, default=0.0065)
+                lapse = self._get_config_value(lambda: self.config.forcing.lapse_rate, dict_key='LAPSE_RATE')
                 self.forcing_processor.set_elevation_bands(
                     band_table, lapse_rate=lapse)
                 self.logger.info(
@@ -324,6 +331,15 @@ class HYPEPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         Uses the template method pattern from BaseModelPreProcessor.
         """
         self.logger.info("Starting HYPE preprocessing")
+        if self._get_config_value(
+            lambda: self.config.model.hype.cryosphere_constraints,
+            dict_key='HYPE_CRYOSPHERE_CONSTRAINTS',
+        ):
+            from .cryosphere import ensure_observations
+            station = self._get_config_value(lambda: self.config.evaluation.lamah_ice.domain_id, dict_key='LAMAH_ICE_DOMAIN_ID') or self._get_config_value(lambda: self.config.data.streamflow_station_id, dict_key='STREAMFLOW_STATION_ID')
+            if station is None:
+                raise ValidationError('HYPE cryosphere constraints require a LamaH-Ice station ID')
+            ensure_observations(self.project_dir, station, self.logger)
         return self.run_preprocessing_template()
 
     def _prepare_forcing(self) -> None:
@@ -375,6 +391,7 @@ class HYPEPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         """
 
         forcing_files = ['Pobs.txt', 'Tobs.txt', 'TMAXobs.txt', 'TMINobs.txt', 'Qobs.txt']
+        forcing_files += [f'{name}.txt' for name in required_extra_obs(self.config_dict)]
         for fname in forcing_files:
             src = self.forcing_data_dir / fname
             dst = self.hype_setup_dir / fname
@@ -430,10 +447,7 @@ class HYPEPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             gistool_output=self.gistool_output,
             subbasins_shapefile=basin_path,
             rivers_shapefile=river_path,
-            frac_threshold=self._get_config_value(
-                lambda: self.config.model.hype.frac_threshold if self.config.model and self.config.model.hype else None,
-                default=0.05
-            ),
+            frac_threshold=self.frac_threshold,
             intersect_base_path=self.intersect_path,
             elevation_band_shapefile=elevation_band_shp
         )
@@ -465,6 +479,31 @@ class HYPEPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         # not from filedir.txt. Create symlinks in settings/HYPE/ pointing to
         # forcing files in data/forcing/HYPE_input/ so HYPE can find them.
         self._link_forcing_to_settings()
+
+    def _hype_spinup_days_explicit(self) -> bool:
+        """True when HYPE_SPINUP_DAYS was set by the user to a value (not left unset/null)."""
+        try:
+            hype_cfg = self.config.model.hype if self.config.model else None
+        except AttributeError:
+            hype_cfg = None
+        # Without a typed HYPE section the spinup_days lookup already yields None.
+        return (
+            hype_cfg is not None
+            and 'spinup_days' in getattr(hype_cfg, 'model_fields_set', set())
+            and getattr(hype_cfg, 'spinup_days', None) is not None
+        )
+
+    @staticmethod
+    def _spinup_days_from_period(spinup_period) -> int:
+        """Number of spin-up days in an inclusive ``'start, end'`` SPINUP_PERIOD.
+
+        Both ends of the period are spin-up days (the evaluation period starts
+        the day after ``end``), so a period of ``2000-01-01, 2000-12-31`` is
+        366 days and HYPE's ``cdate = bdate + spinup_days`` lands on
+        2001-01-01. A plain ``(end - start).days`` drops the last spin-up day.
+        """
+        start_date, end_date = parse_period(spinup_period, strict=True)
+        return (end_date.normalize() - start_date.normalize()).days + 1
 
     def _find_elevation_band_shapefile(self) -> Path | None:
         """Locate the elevation-banded HRU shapefile when banding is requested.

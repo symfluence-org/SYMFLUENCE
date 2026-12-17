@@ -14,9 +14,9 @@ from pathlib import Path
 from typing import List, Optional
 
 from symfluence.core.exceptions import ModelExecutionError
+from symfluence.core.modeling.base import BaseModelRunner
 from symfluence.core.mpi_utils import find_mpirun
 from symfluence.core.registries import R
-from symfluence.models.base import BaseModelRunner
 
 
 @R.runners.add('WRFHYDRO')
@@ -46,7 +46,7 @@ class WRFHydroRunner(BaseModelRunner):
     def _build_run_command(self) -> Optional[List[str]]:
         """Build WRF-Hydro MPI execution command."""
         mpi_procs = self._get_config_value(
-            lambda: self.config.compute.mpi_processes,
+            lambda: self.config.system.num_processes, dict_key='NUM_PROCESSES',
             default=1,
         )
         mpirun = find_mpirun(self.wrfhydro_exe)
@@ -64,11 +64,11 @@ class WRFHydroRunner(BaseModelRunner):
         # Copy HRLDAS and hydro namelists
         namelist_name = self._get_config_value(
             lambda: self.config.model.wrfhydro.namelist_file,
-            default='namelist.hrldas',
+            dict_key='WRFHYDRO_NAMELIST_FILE',
         )
         hydro_name = self._get_config_value(
             lambda: self.config.model.wrfhydro.hydro_namelist,
-            default='hydro.namelist',
+            dict_key='WRFHYDRO_HYDRO_NAMELIST',
         )
         for name in [namelist_name, hydro_name]:
             src = self.settings_dir / name
@@ -123,7 +123,4 @@ class WRFHydroRunner(BaseModelRunner):
 
     def _get_run_timeout(self) -> int:
         """WRF-Hydro timeout from config."""
-        return self._get_config_value(
-            lambda: self.config.model.wrfhydro.timeout,
-            default=7200,
-        )
+        return self._get_config_value(lambda: self.config.model.wrfhydro.timeout, dict_key='WRFHYDRO_TIMEOUT')

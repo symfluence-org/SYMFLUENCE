@@ -12,8 +12,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import List, Optional
 
+from symfluence.core.modeling.base import BaseModelRunner
 from symfluence.core.registries import R
-from symfluence.models.base import BaseModelRunner
 
 
 @R.runners.add('MHM')
@@ -58,7 +58,4 @@ class MHMRunner(BaseModelRunner):
 
     def _get_run_timeout(self) -> int:
         """mHM timeout from config."""
-        return self._get_config_value(
-            lambda: self.config.model.mhm.timeout,
-            default=3600,
-        )
+        return self._get_config_value(lambda: self.config.model.mhm.timeout, dict_key='MHM_TIMEOUT')

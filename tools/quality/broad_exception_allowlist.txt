@@ -5,6 +5,12 @@
 # (multiset semantics) so a new identical handler in the same scope
 # is still detected as a new occurrence.
 src/symfluence/__init__.py:<module>:except Exception:  # noqa: BLE001 — top-level fallback
+src/symfluence/agent/context.py:_summarize_config:except Exception:  # noqa: BLE001 — unreadable / not YAML: not a config, not an error
+src/symfluence/agent/diagnostics.py:run_diagnostics:except Exception as e:  # noqa: BLE001 — a diagnostic must report, not raise
+src/symfluence/agent/inspection.py:update_config:except Exception as e:  # noqa: BLE001 — any validation failure blocks the edit
+src/symfluence/agent/mcp_server.py:_tool_validate_config:except Exception as e:  # noqa: BLE001 — any load failure is the tool's answer
+src/symfluence/agent/mcp_server.py:_tools_call_result:except Exception as e:  # noqa: BLE001 — tool errors go in-band per MCP spec
+src/symfluence/agent/mcp_server.py:handle_message:except Exception as e:  # noqa: BLE001 — the server must answer, not crash
 src/symfluence/cli/__init__.py:main:except Exception as e:  # noqa: BLE001 — top-level fallback
 src/symfluence/cli/commands/base.py:BaseCommand.load_typed_config:except Exception as e:  # noqa: BLE001 — top-level fallback
 src/symfluence/cli/commands/config_commands.py:ConfigCommands.resolve:except Exception:  # noqa: BLE001 — top-level fallback
@@ -12,8 +18,8 @@ src/symfluence/cli/commands/data_commands.py:DataCommands.download:except Except
 src/symfluence/cli/commands/fews_commands.py:FEWSCommands.post:except Exception as exc:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/cli/commands/fews_commands.py:FEWSCommands.pre:except Exception as exc:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/cli/commands/fews_commands.py:FEWSCommands.run_full:except Exception as exc:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/cli/external_tools_config.py:_import_model_build_instructions:except Exception as exc:  # noqa: BLE001
-src/symfluence/cli/external_tools_config.py:_import_model_build_instructions:except Exception:  # noqa: BLE001
+src/symfluence/cli/external_tools_config.py:_recover_build_instructions_from_failed_plugins:except Exception as exc:  # noqa: BLE001 - recovery is best-effort by definition
+src/symfluence/cli/external_tools_config.py:_resolve_registered_build_instructions:except Exception as exc:  # noqa: BLE001 - a broken tool must not hide the rest
 src/symfluence/cli/preset_registry.py:PresetRegistry.get_all_presets:except Exception:  # noqa: BLE001
 src/symfluence/cli/services/system_diagnostics.py:SystemDiagnostics._check_geospatial_compatibility:except Exception as e:  # noqa: BLE001
 src/symfluence/cli/services/system_diagnostics.py:SystemDiagnostics._check_geospatial_compatibility:except Exception as e:  # noqa: BLE001
@@ -29,10 +35,105 @@ src/symfluence/cli/services/tool_validator.py:ToolValidator._run_test_command:ex
 src/symfluence/cli/services/tool_validator.py:ToolValidator.validate:except Exception as e:  # noqa: BLE001 — top-level fallback
 src/symfluence/core/_bootstrap.py:_discover_plugins:except Exception:  # noqa: BLE001 — never let a broken plugin crash the framework
 src/symfluence/core/base_manager.py:BaseManager._safe_visualize:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/calibration/eval_watchdog.py:EvalWatchdog._fire:except Exception:  # noqa: BLE001
+src/symfluence/core/calibration/eval_watchdog.py:EvalWatchdog._fire:except Exception:  # noqa: BLE001 — never mask the kill
+src/symfluence/core/calibration/mixins/parallel_execution.py:ParallelExecutionMixin.execute_batch:except Exception as e2:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/calibration/mixins/parallel_execution.py:ParallelExecutionMixin.execute_batch:except Exception as e2:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/calibration/mixins/parallel_execution.py:ParallelExecutionMixin.execute_batch:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/calibration/mixins/parallel_execution.py:ParallelExecutionMixin.execute_batch:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/calibration/multi_gauge/metrics.py:MultiGaugeMetrics._extract_simulated_at_segment:except Exception as e:  # noqa: BLE001 — calibration resilience
+src/symfluence/core/calibration/multi_gauge/metrics.py:MultiGaugeMetrics._load_observed_streamflow:except Exception as e:  # noqa: BLE001 — calibration resilience
+src/symfluence/core/calibration/optimizers/algorithms/sce_ua.py:SCEUAAlgorithm.optimize.log_complex_batch:except Exception as e:  # noqa: BLE001
+src/symfluence/core/calibration/optimizers/algorithms/sce_ua.py:SCEUAAlgorithm.optimize:except Exception as e:  # noqa: BLE001
+src/symfluence/core/calibration/optimizers/algorithms/sce_ua.py:SCEUAAlgorithm.optimize:except Exception as e:  # noqa: BLE001 - best-effort path setup
+src/symfluence/core/calibration/optimizers/base_model_optimizer.py:BaseModelOptimizer._build_algorithm_callbacks.save_checkpoint:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/calibration/optimizers/base_model_optimizer.py:BaseModelOptimizer._run_worker_final_evaluation:except Exception as e:  # noqa: BLE001 — calibration resilience
+src/symfluence/core/calibration/optimizers/base_model_optimizer.py:BaseModelOptimizer.run_optimization:except Exception as exc:  # noqa: BLE001 — cleanup must not mask the run
+src/symfluence/core/calibration/optimizers/final_evaluation/runner.py:FinalEvaluationRunner._worker_period_metrics:except Exception as e:  # noqa: BLE001 — resilience in final eval
+src/symfluence/core/calibration/optimizers/final_evaluation/self_training.py:persist_run_evaluation:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/core/calibration/optimizers/final_evaluation/window_scoring.py:recompute_final_eval_windows:except Exception as e:  # noqa: BLE001 — resilience in final eval
+src/symfluence/core/calibration/optimizers/uncertainty.py:UncertaintyPostprocessor._simulate_members:except Exception as e:  # noqa: BLE001 — one failed member must not stop the rest
+src/symfluence/core/calibration/optimizers/uncertainty.py:UncertaintyPostprocessor.run:except Exception as e:  # noqa: BLE001 — post-processing must not fail a finished calibration
+src/symfluence/core/calibration/workers/base_worker.py:BaseWorker.calculate_metrics_via_target:except Exception as e:  # noqa: BLE001 — calibration resilience
+src/symfluence/core/calibration/workers/base_worker.py:run_worker_task:except Exception as e:  # noqa: BLE001 — calibration resilience
+src/symfluence/core/calibration/workers/streamflow_worker.py:StreamflowWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
+src/symfluence/core/config/legacy_aliases.py:iter_legacy_flat_to_nested_aliases:except Exception:  # noqa: BLE001 — registry unavailable in stripped contexts
 src/symfluence/core/config/models/root.py:SymfluenceConfig.validate_model_requirements:except Exception as e:  # noqa: BLE001 — configuration resilience
 src/symfluence/core/exceptions.py:symfluence_error_handler:except Exception as e:  # noqa: BLE001 — error handler implementation
 src/symfluence/core/hdf5_safety.py:_find_bundled_libhdf5:except Exception:  # noqa: BLE001
 src/symfluence/core/hdf5_safety.py:prepare_for_netcdf_operation:except Exception:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/metrics/likelihood.py:load_fluxnet_uncertainties:except Exception as e:  # noqa: BLE001 — optional feature, must not break evaluation
+src/symfluence/core/metrics/streamflow_metrics.py:StreamflowMetrics.evaluate_streamflow:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/base/base_postprocessor.py:BaseModelPostProcessor._save_to_model_output_store:except Exception as e:  # noqa: BLE001 — non-critical; CSV is the primary output
+src/symfluence/core/modeling/base/base_postprocessor.py:BaseModelPostProcessor.visualize_streamflow_results:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/core/modeling/base/base_preprocessor.py:BaseModelPreProcessor.align_datasets_to_period:except Exception as exc:  # noqa: BLE001 — model execution resilience
+src/symfluence/core/modeling/base/base_preprocessor.py:BaseModelPreProcessor.copy_base_settings:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/core/modeling/base/base_preprocessor.py:BaseModelPreProcessor.get_base_settings_source_dir:except Exception:  # noqa: BLE001 — registry unavailable in stripped contexts
+src/symfluence/core/modeling/base/base_preprocessor.py:BaseModelPreProcessor.get_simulation_time_window:except Exception as exc:  # noqa: BLE001 — model execution resilience
+src/symfluence/core/modeling/base/base_preprocessor.py:BaseModelPreProcessor.subset_to_simulation_time:except Exception as exc:  # noqa: BLE001 — model execution resilience
+src/symfluence/core/modeling/base/base_runner.py:BaseModelRunner._validate_spatial_mode:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/core/modeling/base/standard_postprocessor.py:StandardModelPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
+src/symfluence/core/modeling/base_settings.py:get_base_settings_dir:except Exception:  # noqa: BLE001 — registry unavailable in stripped contexts
+src/symfluence/core/modeling/evaluators/base.py:ModelEvaluator._benchmark_skill_metrics:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/base.py:ModelEvaluator._calculate_likelihood_metrics:except Exception as e:  # noqa: BLE001 — optional feature, must not break metrics
+src/symfluence/core/modeling/evaluators/base.py:ModelEvaluator._calculate_performance_metrics:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/base.py:ModelEvaluator._calculate_period_metrics:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/base.py:ModelEvaluator._load_observed_data:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/base.py:ModelEvaluator._load_observed_data_from_netcdf:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/base.py:ModelEvaluator._load_observed_data_from_path:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/base.py:ModelEvaluator._parse_date_range:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/base.py:ModelEvaluator._resample_to_timestep:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/base.py:ModelEvaluator.calculate_metrics:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/et.py:ETEvaluator._apply_fluxnet_qc:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/et.py:ETEvaluator._apply_gleam_qc:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/et.py:ETEvaluator._apply_modis_qc:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/et.py:ETEvaluator._load_observed_data:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/et.py:ETEvaluator._sum_et_components:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
+src/symfluence/core/modeling/evaluators/et.py:ETEvaluator._try_acquire_fluxnet_data:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/et.py:ETEvaluator._try_acquire_mod16_data:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/et.py:ETEvaluator.extract_simulated_data:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
+src/symfluence/core/modeling/evaluators/groundwater.py:GroundwaterEvaluator._extract_total_water_storage:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
+src/symfluence/core/modeling/evaluators/groundwater.py:GroundwaterEvaluator._load_observed_data:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/groundwater.py:GroundwaterEvaluator.calculate_metrics:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/groundwater.py:GroundwaterEvaluator.extract_simulated_data:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/snow.py:SnowEvaluator._load_observed_data:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/snow.py:SnowEvaluator.extract_simulated_data:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
+src/symfluence/core/modeling/evaluators/soil_moisture.py:SoilMoistureEvaluator._load_observed_data:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/soil_moisture.py:SoilMoistureEvaluator.extract_simulated_data:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
+src/symfluence/core/modeling/evaluators/streamflow.py:StreamflowEvaluator._extract_summa_streamflow:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/streamflow.py:StreamflowEvaluator._get_catchment_area:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/streamflow.py:StreamflowEvaluator._get_catchment_area:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/streamflow.py:StreamflowEvaluator._get_catchment_area:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/streamflow.py:StreamflowEvaluator.extract_simulated_data:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
+src/symfluence/core/modeling/evaluators/tws.py:TWSEvaluator.calculate_metrics:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/tws.py:TWSEvaluator.calculate_metrics:except Exception as exc:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/tws.py:TWSEvaluator.calculate_metrics:except Exception:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/tws.py:TWSEvaluator.calculate_metrics:except Exception:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/tws.py:TWSEvaluator.calculate_metrics:except Exception:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/evaluators/tws.py:TWSEvaluator.extract_simulated_data:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
+src/symfluence/core/modeling/evaluators/tws.py:TWSEvaluator.get_diagnostic_data:except Exception as exc:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/execution/spatial_orchestrator.py:SpatialOrchestrator._create_mizuroute_control_file:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/core/modeling/execution/spatial_orchestrator.py:SpatialOrchestrator._run_droute:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/core/modeling/execution/spatial_orchestrator.py:SpatialOrchestrator._run_mizuroute:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/core/modeling/execution/spatial_orchestrator.py:SpatialOrchestrator._run_troute:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/core/modeling/execution/spatial_orchestrator.py:SpatialOrchestrator.get_hru_count:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/core/modeling/execution/spatial_orchestrator.py:SpatialOrchestrator.route_model_output:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/core/modeling/mixins/observation_loader.py:ObservationLoaderMixin.load_streamflow_observations:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
+src/symfluence/core/modeling/mixins/subprocess_execution.py:SubprocessExecutionMixin.execute_model_subprocess:except Exception as read_error:  # noqa: BLE001 — model execution resilience
+src/symfluence/core/modeling/model_ready/attributes_reader.py:open_canonical_attributes:except Exception as e:  # noqa: BLE001 — absent/corrupt store ⇒ legacy fallback
+src/symfluence/core/modeling/state/manager.py:StateManager.export_to_fews:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/core/modeling/structure_ensemble.py:BaseStructureEnsembleAnalyzer.analyze_results:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/structure_ensemble.py:BaseStructureEnsembleAnalyzer.run_analysis:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/structure_ensemble.py:BaseStructureEnsembleAnalyzer.visualize_results:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/utilities/base_topology_generator.py:BaseTopologyGenerator._find_closest_segment_to_pour_point:except Exception as e:  # noqa: BLE001
+src/symfluence/core/modeling/utilities/dataset_alignment_manager.py:DatasetAlignmentManager._align_single_dataset:except Exception as e:  # noqa: BLE001 — preprocessing resilience
+src/symfluence/core/modeling/utilities/forcing_data_processor.py:ForcingDataProcessor.load_forcing_data:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/core/modeling/utilities/forcing_repair.py:ForcingRepairMixin._fix_time_coordinate_comprehensive:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
+src/symfluence/core/modeling/utilities/forcing_repair.py:ForcingRepairMixin._insert_noleap_leap_days:except Exception as exc:  # noqa: BLE001 — model execution resilience
+src/symfluence/core/modeling/utilities/time_window_manager.py:TimeWindowManager.get_forcing_time_range:except Exception as e:  # noqa: BLE001 — preprocessing resilience
+src/symfluence/core/modeling/variable_utils.py:VariableHandler._convert_units:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
+src/symfluence/core/modeling/variable_utils.py:VariableHandler._convert_units:except Exception as pe:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/modeling/variable_utils.py:VariableHandler.process_forcing_data:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/core/profiling/io_profiler.py:IOProfiler.aggregate_from_directory:except Exception as e:  # noqa: BLE001 — monitoring thread
 src/symfluence/core/profiling/io_profiler.py:IOProfiler.import_from_file:except Exception as e:  # noqa: BLE001 — monitoring thread
 src/symfluence/core/profiling/io_profiler.py:IOProfiler.track_dir_create:except Exception as e:  # noqa: BLE001 — monitoring thread
@@ -48,7 +149,10 @@ src/symfluence/core/profiling/platform_monitors.py:ProcessIOMonitor._monitor_loo
 src/symfluence/core/profiling/profiler_context.py:_register_worker_export:except Exception:  # noqa: BLE001 — monitoring thread
 src/symfluence/core/profiling/system_io_profiler.py:_SubprocessProfiler.run:except Exception as e:  # noqa: BLE001 — monitoring thread
 src/symfluence/core/registry.py:Registry._validate_protocol:except Exception:  # noqa: BLE001 — advisory only, never fail
-src/symfluence/core/registry.py:_LazyEntry.resolve:except Exception:  # noqa: BLE001
+src/symfluence/core/reporting/base_plotter.py:BasePlotter._plot_safe.decorator.wrapper:except Exception as e:  # noqa: BLE001 — plotting resilience
+src/symfluence/core/reporting/base_plotter.py:BasePlotter._save_and_close:except Exception as e:  # noqa: BLE001 — plotting resilience
+src/symfluence/core/reporting/shapefile_helper.py:ShapefileHelper._load_shapefile:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/core/reporting/shapefile_helper.py:ShapefileHelper.get_basin_area:except Exception as e:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/coupling/adapters/process_adapters.py:CLMProcessComponent.execute:except Exception as e:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/coupling/adapters/process_adapters.py:CLMProcessComponent.execute:except Exception as e:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/coupling/adapters/process_adapters.py:CLMProcessComponent.read_outputs:except Exception as e:  # noqa: BLE001 — must-not-raise contract
@@ -70,26 +174,23 @@ src/symfluence/coupling/worker.py:DCouplerWorker._load_observations:except Excep
 src/symfluence/coupling/worker.py:DCouplerWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/coupling/worker.py:DCouplerWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/coupling/worker.py:DCouplerWorker.run_model:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/data/acquisition/acquisition_service.py:AcquisitionService._route_community_nonstreamflow_obs:except Exception as exc:  # noqa: BLE001 — best-effort; fall back to native
 src/symfluence/data/acquisition/base.py:BaseAcquisitionHandler.plot_diagnostics:except Exception as e:  # noqa: BLE001 — diagnostic plots are non-critical
+src/symfluence/data/acquisition/cds_datasets.py:CDSRegionalReanalysisHandler._retrieve_with_retry:except Exception as e:  # noqa: BLE001 — must-not-raise contract
+src/symfluence/data/acquisition/coordinators/observations.py:ObservationAcquisitionMixin._route_community_nonstreamflow_obs:except Exception as exc:  # noqa: BLE001 — best-effort; fall back to native
+src/symfluence/data/acquisition/earthdata_auth.py:EarthdataAuth.earthaccess_login:except Exception as exc:  # noqa: BLE001 — earthaccess raises its own exception types
 src/symfluence/data/acquisition/handlers/__init__.py:<module>:except Exception as _e:  # noqa: BLE001 — optional handler import resilience
 src/symfluence/data/acquisition/handlers/aorc.py:AORCAcquirer._download_latlon_grid:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/data/acquisition/handlers/aorc.py:AORCAcquirer.download:except Exception as fallback_err:  # noqa: BLE001
 src/symfluence/data/acquisition/handlers/aorc.py:AORCAcquirer.download:except Exception as primary_err:  # noqa: BLE001
-src/symfluence/data/acquisition/handlers/aridity_index.py:AridityIndexAcquirer._log_summary:except Exception as e:  # noqa: BLE001 — summary logging is non-critical
 src/symfluence/data/acquisition/handlers/ascat_sm.py:ASCATSMAcquirer.download:except Exception as exc:  # noqa: BLE001 — data acquisition resilience
 src/symfluence/data/acquisition/handlers/ascat_sm.py:ASCATSMAcquirer.download:except Exception as exc:  # noqa: BLE001 — data acquisition resilience
-src/symfluence/data/acquisition/handlers/bedrock_depth.py:BedrockDepthAcquirer._log_summary:except Exception as e:  # noqa: BLE001 — summary logging is non-critical
-src/symfluence/data/acquisition/handlers/bedrock_depth.py:BedrockDepthAcquirer.download:except Exception as e:  # noqa: BLE001 — fallback to full download
-src/symfluence/data/acquisition/handlers/cds_datasets.py:CDSRegionalReanalysisHandler._retrieve_with_retry:except Exception as e:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/data/acquisition/handlers/chirps.py:CHIRPSAcquirer._subset_and_merge:except Exception as e:  # noqa: BLE001 — data acquisition resilience
 src/symfluence/data/acquisition/handlers/chirps.py:CHIRPSAcquirer.download:except Exception as e:  # noqa: BLE001 — data acquisition resilience
-src/symfluence/data/acquisition/handlers/cmc_snow.py:CMCSnowAcquirer._download_year:except Exception as e:  # noqa: BLE001 — retry resilience
 src/symfluence/data/acquisition/handlers/cnes_grgs_tws.py:CNESGRGSAcquirer.download:except Exception as e:  # noqa: BLE001 — data acquisition resilience
 src/symfluence/data/acquisition/handlers/daymet.py:DaymetAcquirer._download_opendap_subset:except Exception as e:  # noqa: BLE001
 src/symfluence/data/acquisition/handlers/daymet.py:DaymetAcquirer._download_single_pixel:except Exception as e:  # noqa: BLE001 — data acquisition resilience
 src/symfluence/data/acquisition/handlers/daymet.py:DaymetAcquirer._merge_year_files:except Exception as e:  # noqa: BLE001 — merge is best-effort
-src/symfluence/data/acquisition/handlers/era5.py:_safe_to_netcdf:except Exception:
+src/symfluence/data/acquisition/handlers/era5.py:_write_netcdf_with_fallbacks:except Exception:
 src/symfluence/data/acquisition/handlers/esa_cci_sm.py:ESACCISMAcquirer.download:except Exception as exc:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/acquisition/handlers/fluxcom_et.py:FLUXCOMETAcquirer._download_from_icos:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/acquisition/handlers/fluxcom_et.py:FLUXCOMETAcquirer._download_from_icos:except Exception as e:  # noqa: BLE001 — preprocessing resilience
@@ -102,7 +203,6 @@ src/symfluence/data/acquisition/handlers/fluxnet.py:FLUXNETAcquirer._get_site_da
 src/symfluence/data/acquisition/handlers/fluxnet.py:FLUXNETAcquirer._load_local_data:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/acquisition/handlers/fluxnet.py:FLUXNETAcquirer._wait_for_download:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/acquisition/handlers/glacier.py:GlacierAcquirer._create_intersection_shapefiles:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/acquisition/handlers/glacier.py:GlacierAcquirer._create_nsidc_session:except Exception:  # noqa: BLE001
 src/symfluence/data/acquisition/handlers/glacier.py:GlacierAcquirer._download_from_alternative:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/acquisition/handlers/glacier.py:GlacierAcquirer._download_from_glims_wfs:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/acquisition/handlers/glacier.py:GlacierAcquirer._download_rgi_regions:except Exception as e:  # noqa: BLE001 — preprocessing resilience
@@ -146,9 +246,7 @@ src/symfluence/data/acquisition/handlers/landcover.py:MODISLandcoverAcquirer.dow
 src/symfluence/data/acquisition/handlers/landcover.py:USGSLandcoverAcquirer.download:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/data/acquisition/handlers/merit_hydro.py:MERITHydroAcquirer.download:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/acquisition/handlers/merit_hydro.py:MERITHydroAcquirer.download:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/acquisition/handlers/merra2.py:MERRA2Acquirer._get_authenticated_session:except Exception:  # noqa: BLE001 — netrc fallback is non-critical
 src/symfluence/data/acquisition/handlers/merra2.py:MERRA2Acquirer.download.process_month:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/acquisition/handlers/merra2.py:_EarthdataSession.rebuild_auth:except Exception:  # noqa: BLE001 — netrc fallback is non-critical
 src/symfluence/data/acquisition/handlers/modis.py:MODISSnowAcquirer.download:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/data/acquisition/handlers/modis_lst.py:MODISLSTAcquirer._download_results:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/acquisition/handlers/modis_lst.py:MODISLSTAcquirer._download_results:except Exception as e:  # noqa: BLE001 — preprocessing resilience
@@ -158,12 +256,11 @@ src/symfluence/data/acquisition/handlers/mswep.py:MSWEPAcquirer._rclone_copy_bat
 src/symfluence/data/acquisition/handlers/mswep.py:MSWEPAcquirer._verify_rclone_access:except Exception as e:  # noqa: BLE001
 src/symfluence/data/acquisition/handlers/nex_gddp.py:NEXGDDPCHandler._fetch_year_chunk:except Exception as e:  # noqa: BLE001 — try the next suffix variant
 src/symfluence/data/acquisition/handlers/nldas.py:NLDASAcquirer._download_day:except Exception as e:  # noqa: BLE001
-src/symfluence/data/acquisition/handlers/nldas.py:NLDASAcquirer._get_authenticated_session:except Exception:  # noqa: BLE001
 src/symfluence/data/acquisition/handlers/openet.py:OpenETAcquirer._request_timeseries:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/acquisition/handlers/pelletier.py:PelletierAcquirer._create_earthdata_session:except Exception as e:  # noqa: BLE001
 src/symfluence/data/acquisition/handlers/pelletier.py:PelletierAcquirer.download:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/acquisition/handlers/polaris.py:POLARISAcquirer.download:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/acquisition/handlers/rdrs.py:RDRSAcquirer._download_http:except Exception as e:  # noqa: BLE001 — preprocessing resilience
+src/symfluence/data/acquisition/handlers/rdrs.py:RDRSAcquirer._download_http_daily:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/acquisition/handlers/rdrs.py:RDRSAcquirer.download:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/acquisition/handlers/sentinel1_sm.py:Sentinel1SMAcquirer._download_product:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/acquisition/handlers/sentinel1_sm.py:Sentinel1SMAcquirer._get_access_token:except Exception as e:  # noqa: BLE001 — preprocessing resilience
@@ -189,9 +286,6 @@ src/symfluence/data/acquisition/handlers/wokam.py:WOKAMAcquirer._get_global_shap
 src/symfluence/data/acquisition/handlers/wokam.py:WOKAMAcquirer.download:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/acquisition/handlers/worldclim.py:WorldClimAcquirer.download:except Exception as e:  # noqa: BLE001
 src/symfluence/data/acquisition/maf_pipeline.py:datatoolRunner.execute_datatool_command:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/data/acquisition/utils.py:resolve_credentials:except Exception as e:  # noqa: BLE001 — .netrc fallback is non-critical
-src/symfluence/data/acquisition/zonal_stats_processor.py:DataPreProcessor.calculate_land_stats:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/data/acquisition/zonal_stats_processor.py:DataPreProcessor.calculate_soil_stats:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/data/cache/forcing_cache.py:RawForcingCache._evict_if_needed:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/cache/forcing_cache.py:RawForcingCache.get_cache_stats:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/data_manager.py:DataManager._ensure_gauge_segment_mapping:except Exception as exc:  # noqa: BLE001 — let downstream errors surface specifics
@@ -204,7 +298,6 @@ src/symfluence/data/model_ready/attributes_builder.py:AttributesNetCDFBuilder._b
 src/symfluence/data/model_ready/attributes_builder.py:AttributesNetCDFBuilder._build_hru_identity_group:except Exception:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/model_ready/attributes_builder.py:AttributesNetCDFBuilder._build_hydrogeology_group:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/model_ready/attributes_builder.py:AttributesNetCDFBuilder._read_shapefile:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/model_ready/attributes_reader.py:open_canonical_attributes:except Exception as e:  # noqa: BLE001 — absent/corrupt store ⇒ legacy fallback
 src/symfluence/data/model_ready/forcings_builder.py:ForcingsStoreBuilder._enrich_metadata:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/model_ready/forcings_builder.py:ForcingsStoreBuilder._forcing_timestep_seconds:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/model_ready/observations_builder.py:ObservationsNetCDFBuilder._read_timeseries_csv:except Exception as e:  # noqa: BLE001 — preprocessing resilience
@@ -297,7 +390,6 @@ src/symfluence/data/preprocessing/attribute_processors/landcover.py:LandCoverPro
 src/symfluence/data/preprocessing/attribute_processors/plugins.py:discover_attribute_plugins:except Exception as exc:  # noqa: BLE001 - a bad plugin must not break the run
 src/symfluence/data/preprocessing/attribute_processors/soil.py:SoilProcessor._check_and_set_nodata_value:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/preprocessing/attribute_processors/soil.py:SoilProcessor._read_scale_and_offset:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/preprocessing/dataset_alignment_manager.py:DatasetAlignmentManager._align_single_dataset:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/preprocessing/dataset_handlers/__init__.py:<module>:except Exception as _e:  # noqa: BLE001 — optional dependency
 src/symfluence/data/preprocessing/dataset_handlers/aorc_utils.py:AORCHandler.merge_forcings:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/preprocessing/dataset_handlers/aorc_utils.py:AORCHandler.merge_forcings:except Exception as e:  # noqa: BLE001 — preprocessing resilience
@@ -326,18 +418,9 @@ src/symfluence/data/preprocessing/dataset_handlers/nwm3_retrospective_utils.py:N
 src/symfluence/data/preprocessing/dataset_handlers/rdrs_utils.py:RDRSHandler._merge_from_daily_files:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/preprocessing/dataset_handlers/rdrs_utils.py:RDRSHandler._merge_from_daily_files:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/preprocessing/dataset_handlers/rdrs_utils.py:RDRSHandler.create_shapefile:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/data/preprocessing/elevation_calculator.py:ElevationCalculator._align_crs:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/preprocessing/elevation_calculator.py:ElevationCalculator.calculate_mean_elevation:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/preprocessing/elevation_calculator.py:ElevationCalculator.calculate_mean_elevation:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/preprocessing/elevation_calculator.py:ElevationCalculator.get_nodata_value:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/preprocessing/forcing_resampler.py:ForcingResampler._run_parallel_with_worker:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/preprocessing/forcing_resampler.py:ForcingResampler._validate_existing_shapefile:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/preprocessing/forcing_resampler.py:ForcingResampler._validate_existing_shapefile:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/preprocessing/remapping_weights.py:BatchProcessor._worker_wrapper:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/preprocessing/remapping_weights.py:BatchProcessor.process_parallel:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/preprocessing/remapping_weights.py:BatchProcessor.process_serial:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/preprocessing/remapping_weights.py:RemappingWeightApplier.apply_weights:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/preprocessing/remapping_weights.py:RemappingWeightGenerator.create_weights:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/preprocessing/resampling/elevation_calculator.py:ElevationCalculator.calculate:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/preprocessing/resampling/elevation_calculator.py:ElevationCalculator.calculate:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/preprocessing/resampling/elevation_calculator.py:ElevationCalculator.calculate:except Exception as e:  # noqa: BLE001 — preprocessing resilience
@@ -346,6 +429,8 @@ src/symfluence/data/preprocessing/resampling/file_processor.py:FileProcessor.pro
 src/symfluence/data/preprocessing/resampling/file_validator.py:FileValidator.validate:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/preprocessing/resampling/geometry_validator.py:GeometryValidator.validate_and_repair.repair_geometry:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/preprocessing/resampling/point_scale_extractor.py:PointScaleForcingExtractor._get_forcing_elevation_from_dem:except Exception as e:  # noqa: BLE001 — preprocessing resilience
+src/symfluence/data/preprocessing/resampling/point_scale_extractor.py:PointScaleForcingExtractor._standardize_if_raw:except Exception as e:  # noqa: BLE001 — defensive guard, don't kill extraction
+src/symfluence/data/preprocessing/resampling/point_scale_extractor.py:PointScaleForcingExtractor._standardize_if_raw:except Exception as e:  # noqa: BLE001 — defensive guard, don't kill extraction
 src/symfluence/data/preprocessing/resampling/point_scale_extractor.py:PointScaleForcingExtractor.should_use_point_scale:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/preprocessing/resampling/shapefile_processor.py:ShapefileProcessor.ensure_unique_hru_ids:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/preprocessing/resampling/shapefile_processor.py:ShapefileProcessor.ensure_unique_hru_ids:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
@@ -355,87 +440,22 @@ src/symfluence/data/preprocessing/resampling/weight_applier.py:RemappingWeightAp
 src/symfluence/data/preprocessing/resampling/weight_applier.py:RemappingWeightApplier._maybe_rename_with_handler:except Exception as e:  # noqa: BLE001 — defensive guard, don't kill remap
 src/symfluence/data/preprocessing/resampling/weight_applier.py:RemappingWeightApplier._maybe_rename_with_handler:except Exception as e:  # noqa: BLE001 — defensive guard, don't kill remap
 src/symfluence/data/preprocessing/resampling/weight_applier.py:RemappingWeightApplier.apply_weights:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/preprocessing/resampling/weight_generator.py:RemappingWeightGenerator._align_longitudes:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/preprocessing/resampling/weight_generator.py:RemappingWeightGenerator._detect_variables:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/data/preprocessing/resampling/weight_generator.py:RemappingWeightGenerator._maybe_rename_with_handler:except Exception as e:  # noqa: BLE001 — defensive guard
 src/symfluence/data/preprocessing/resampling/weight_generator.py:RemappingWeightGenerator._maybe_rename_with_handler:except Exception as e:  # noqa: BLE001 — defensive guard
 src/symfluence/data/preprocessing/resampling/weight_generator.py:RemappingWeightGenerator._move_output_files:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/data/preprocessing/resampling/weight_generator.py:_run_easmore_with_suppressed_output:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/data/preprocessing/shapefile_manager.py:ShapefileManager._validate_existing_wgs84:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/preprocessing/shapefile_manager.py:ShapefileManager.align_longitude_frame:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/preprocessing/shapefile_manager.py:ShapefileManager.ensure_unique_hru_ids:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/data/preprocessing/shapefile_manager.py:ShapefileManager.ensure_wgs84:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/data/preprocessing/time_window_manager.py:TimeWindowManager.get_forcing_time_range:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/utils/archive_utils.py:tar_directory:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/data/utils/variable_utils.py:VariableHandler._convert_units:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/data/utils/variable_utils.py:VariableHandler._convert_units:except Exception as pe:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/data/utils/variable_utils.py:VariableHandler.load_mappings:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/data/utils/variable_utils.py:VariableHandler.process_forcing_data:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/data/utils/variable_utils.py:VariableHandler.save_mappings:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/data_assimilation/da_manager.py:DataAssimilationManager.run_data_assimilation:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/data_assimilation/enkf/ensemble_manager.py:SubprocessEnsembleManager.extract_predictions:except Exception:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/data_assimilation/enkf/ensemble_manager.py:SubprocessEnsembleManager.forecast_step:except Exception as e:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/evaluation/analysis_manager.py:AnalysisManager.run_sensitivity_analysis:except Exception as exc:  # noqa: BLE001 — aggregate per-model failures for the post-loop decision
 src/symfluence/evaluation/benchmarking.py:Benchmarker._save_results:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/evaluation/benchmarking.py:Benchmarker.run_benchmarking:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/evaluation/evaluators/base.py:ModelEvaluator._calculate_likelihood_metrics:except Exception as e:  # noqa: BLE001 — optional feature, must not break metrics
-src/symfluence/evaluation/evaluators/base.py:ModelEvaluator._calculate_performance_metrics:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/base.py:ModelEvaluator._calculate_period_metrics:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/base.py:ModelEvaluator._load_observed_data:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/base.py:ModelEvaluator._load_observed_data_from_netcdf:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/base.py:ModelEvaluator._load_observed_data_from_path:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/base.py:ModelEvaluator._parse_date_range:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/base.py:ModelEvaluator._resample_to_timestep:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/base.py:ModelEvaluator.calculate_metrics:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/et.py:ETEvaluator._apply_fluxnet_qc:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/et.py:ETEvaluator._apply_gleam_qc:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/et.py:ETEvaluator._apply_modis_qc:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/et.py:ETEvaluator._load_observed_data:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/et.py:ETEvaluator._sum_et_components:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/evaluation/evaluators/et.py:ETEvaluator._try_acquire_fluxnet_data:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/et.py:ETEvaluator._try_acquire_mod16_data:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/et.py:ETEvaluator.extract_simulated_data:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/evaluation/evaluators/groundwater.py:GroundwaterEvaluator._extract_total_water_storage:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/evaluation/evaluators/groundwater.py:GroundwaterEvaluator._load_observed_data:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/groundwater.py:GroundwaterEvaluator.calculate_metrics:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/groundwater.py:GroundwaterEvaluator.extract_simulated_data:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/snow.py:SnowEvaluator._load_observed_data:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/snow.py:SnowEvaluator.extract_simulated_data:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/evaluation/evaluators/soil_moisture.py:SoilMoistureEvaluator._load_observed_data:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/soil_moisture.py:SoilMoistureEvaluator.extract_simulated_data:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/evaluation/evaluators/streamflow.py:StreamflowEvaluator._extract_summa_streamflow:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/streamflow.py:StreamflowEvaluator._get_catchment_area:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/streamflow.py:StreamflowEvaluator._get_catchment_area:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/streamflow.py:StreamflowEvaluator._get_catchment_area:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/streamflow.py:StreamflowEvaluator.extract_simulated_data:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/evaluation/evaluators/tws.py:TWSEvaluator.calculate_metrics:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/tws.py:TWSEvaluator.calculate_metrics:except Exception as exc:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/tws.py:TWSEvaluator.calculate_metrics:except Exception:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/tws.py:TWSEvaluator.calculate_metrics:except Exception:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/tws.py:TWSEvaluator.calculate_metrics:except Exception:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/evaluators/tws.py:TWSEvaluator.extract_simulated_data:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/evaluation/evaluators/tws.py:TWSEvaluator.get_diagnostic_data:except Exception as exc:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/evaluation/koopman_analysis.py:KoopmanAnalyzer.run_koopman_analysis:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/likelihood.py:load_fluxnet_uncertainties:except Exception as e:  # noqa: BLE001 — optional feature, must not break evaluation
-src/symfluence/evaluation/sensitivity_analysis.py:SensitivityAnalyzer.perform_sensitivity_analysis:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/structure_ensemble.py:BaseStructureEnsembleAnalyzer.analyze_results:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/structure_ensemble.py:BaseStructureEnsembleAnalyzer.run_analysis:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/structure_ensemble.py:BaseStructureEnsembleAnalyzer.visualize_results:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/utilities/streamflow_metrics.py:StreamflowMetrics._read_observations_store:except Exception as e:  # noqa: BLE001 — must-not-raise; CSV fallback follows
-src/symfluence/evaluation/utilities/streamflow_metrics.py:StreamflowMetrics.calculate_metrics:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/utilities/streamflow_metrics.py:StreamflowMetrics.calculate_metrics:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/utilities/streamflow_metrics.py:StreamflowMetrics.evaluate_streamflow:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/utilities/streamflow_metrics.py:StreamflowMetrics.get_catchment_area:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/evaluation/utilities/streamflow_metrics.py:StreamflowMetrics.load_observations:except Exception as e:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/fews/id_map.py:IDMapper._load_yaml:except Exception as exc:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/fews/netcdf_cf.py:read_fews_netcdf:except Exception as exc:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/fews/netcdf_cf.py:write_fews_netcdf:except Exception as exc:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/fews/pi_diagnostics.py:DiagnosticsCollector.write:except Exception:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/fews/pi_xml.py:write_pi_xml_timeseries:except Exception as exc:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/fews/post_adapter.py:FEWSPostAdapter._load_model_output:except Exception:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/geospatial/delineation.py:DomainDelineator._delineate_lumped_domain:except Exception as e:  # noqa: BLE001 — geospatial resilience
 src/symfluence/geospatial/delineation_protocol.py:DelineationStrategyAdapter.delineate:except Exception as e:  # noqa: BLE001 — geospatial resilience
-src/symfluence/geospatial/discretization/attributes/combined.py:_create_combined_attribute_hrus:except Exception as e:  # noqa: BLE001 — geospatial resilience
 src/symfluence/geospatial/discretization/attributes/combined.py:_create_hru_from_combination_mask:except Exception as e:  # noqa: BLE001 — geospatial resilience
 src/symfluence/geospatial/discretization/attributes/grus.py:discretize:except Exception as e:  # noqa: BLE001 — geospatial resilience
 src/symfluence/geospatial/discretization/attributes/grus.py:discretize:except Exception as e:  # noqa: BLE001 — geospatial resilience
@@ -452,11 +472,10 @@ src/symfluence/geospatial/geofabric/delineators/coastal_delineator.py:CoastalWat
 src/symfluence/geospatial/geofabric/delineators/coastal_delineator.py:CoastalWatershedDelineator.delineate_coastal:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/geospatial/geofabric/delineators/coastal_delineator.py:CoastalWatershedDelineator.delineate_coastal:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/geospatial/geofabric/delineators/coastal_delineator.py:CoastalWatershedDelineator.delineate_point_buffer_shape:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/geospatial/geofabric/delineators/coastal_delineator.py:CoastalWatershedDelineator.merge_small_grus:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/geospatial/geofabric/delineators/distributed_delineator.py:GeofabricDelineator._subset_upstream_geofabric:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/geospatial/geofabric/delineators/distributed_delineator.py:GeofabricDelineator.delineate_geofabric:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/geospatial/geofabric/delineators/grid_delineator.py:GridDelineator._add_grid_attributes:except Exception as e:  # noqa: BLE001 — preprocessing resilience
-src/symfluence/geospatial/geofabric/delineators/grid_delineator.py:GridDelineator._clip_grid_to_watershed:except Exception as e:  # noqa: BLE001 — preprocessing resilience
+src/symfluence/geospatial/geofabric/delineators/grid_delineator.py:GridDelineator._clip_grid_to_watershed:except Exception as e:  # noqa: BLE001 — re-raised as a domain error below
 src/symfluence/geospatial/geofabric/delineators/grid_delineator.py:GridDelineator._compute_d8_flow_directions:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/geospatial/geofabric/delineators/grid_delineator.py:GridDelineator._create_grid_from_bbox:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/geospatial/geofabric/delineators/grid_delineator.py:GridDelineator._create_native_grid:except Exception as e:  # noqa: BLE001 — preprocessing resilience
@@ -482,8 +501,6 @@ src/symfluence/geospatial/geofabric/methods/drop_analysis.py:DropAnalysisMethod.
 src/symfluence/geospatial/geofabric/methods/multi_scale.py:MultiScaleMethod._combine_multi_scale_sources:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/geospatial/geofabric/processors/gdal_processor.py:GDALProcessor.run_gdal_processing:except Exception as e:  # noqa: BLE001 — preprocessing resilience
 src/symfluence/geospatial/geofabric/processors/gdal_processor.py:GDALProcessor.run_gdal_processing:except Exception as fallback_err:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/geospatial/geometry_utils.py:calculate_feature_centroids:except Exception as e:  # noqa: BLE001 — geospatial resilience
-src/symfluence/geospatial/geometry_utils.py:clean_geometry:except Exception as e:  # noqa: BLE001 — geospatial resilience
 src/symfluence/geospatial/raster_utils.py:calculate_annual_radiation:except Exception as e:  # noqa: BLE001 — plotting resilience
 src/symfluence/geospatial/raster_utils.py:calculate_aspect:except Exception as e:  # noqa: BLE001 — plotting resilience
 src/symfluence/gui/app.py:SymfluenceApp.__init__:except Exception as exc:  # noqa: BLE001 — UI resilience
@@ -543,6 +560,8 @@ src/symfluence/gui/data/results_loader.py:ResultsLoader.load_simulated_streamflo
 src/symfluence/gui/models/workflow_state.py:WorkflowState.load_config:except Exception:  # noqa: BLE001 — UI resilience
 src/symfluence/gui/models/workflow_state.py:WorkflowState.refresh_status:except Exception as exc:  # noqa: BLE001 — UI resilience
 src/symfluence/gui/server.py:_serve_app:except Exception:  # noqa: BLE001 — UI resilience
+src/symfluence/gui/utils/model_choices.py:hydro_model_choices:except Exception:  # noqa: BLE001 — GUI must render even if registry is unavailable
+src/symfluence/gui/utils/model_choices.py:routing_model_choices:except Exception:  # noqa: BLE001 — GUI must render even if registry is unavailable
 src/symfluence/gui/utils/telemetry.py:UXTelemetry.record:except Exception:  # noqa: BLE001 — UI resilience
 src/symfluence/gui/utils/threading_utils.py:GUILogHandler.emit:except Exception:  # noqa: BLE001 — UI resilience
 src/symfluence/gui/utils/threading_utils.py:WorkflowThread._execute:except Exception as exc:  # noqa: BLE001 — UI resilience
@@ -554,35 +573,18 @@ src/symfluence/gui/utils/threading_utils.py:WorkflowThread.run_workflow:except E
 src/symfluence/gui/utils/threading_utils.py:run_on_ui_thread:except Exception:  # noqa: BLE001 — UI resilience
 src/symfluence/gui/utils/threading_utils.py:run_on_ui_thread:except Exception:  # noqa: BLE001 — UI resilience
 src/symfluence/main_cli.py:main:except Exception as e:  # noqa: BLE001 — top-level fallback
-src/symfluence/models/base/base_postprocessor.py:BaseModelPostProcessor._save_to_model_output_store:except Exception as e:  # noqa: BLE001 — non-critical; CSV is the primary output
-src/symfluence/models/base/base_postprocessor.py:BaseModelPostProcessor.visualize_streamflow_results:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/base/base_preprocessor.py:BaseModelPreProcessor.align_datasets_to_period:except Exception as exc:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/base/base_preprocessor.py:BaseModelPreProcessor.copy_base_settings:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/base/base_preprocessor.py:BaseModelPreProcessor.get_simulation_time_window:except Exception as exc:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/base/base_preprocessor.py:BaseModelPreProcessor.subset_to_simulation_time:except Exception as exc:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/base/base_runner.py:BaseModelRunner._validate_spatial_mode:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/base/standard_postprocessor.py:RoutedModelPostProcessor._extract_from_netcdf:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/base/standard_postprocessor.py:StandardModelPostProcessor._extract_from_multiple_files:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/base/standard_postprocessor.py:StandardModelPostProcessor._extract_from_netcdf:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/base/standard_postprocessor.py:StandardModelPostProcessor._extract_from_text:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/base/standard_postprocessor.py:StandardModelPostProcessor._read_single_output_file:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/base/standard_postprocessor.py:StandardModelPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/clm/calibration/parameter_manager.py:CLMParameterManager._get_active_pfts:except Exception:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/clm/calibration/parameter_manager.py:CLMParameterManager.update_model_files:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/clm/calibration/worker.py:CLMWorker._get_active_pfts:except Exception:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/clm/calibration/worker.py:CLMWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/clm/calibration/worker.py:CLMWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/clm/calibration/worker.py:CLMWorker.run_model._get_cpu_pct:except Exception:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/clm/calibration/worker.py:CLMWorker.run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/clm/calibration/worker.py:_evaluate_clm_parameters_worker:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/clm/domain_generator.py:CLMDomainGenerator._get_catchment_area_from_gdf:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/clm/domain_generator.py:CLMDomainGenerator._load_hru_shapefile:except Exception:  # noqa: BLE001
 src/symfluence/models/clm/domain_generator.py:CLMDomainGenerator.get_elevation_stats:except Exception:  # noqa: BLE001
 src/symfluence/models/clm/domain_generator.py:CLMDomainGenerator.get_mean_elevation:except Exception:  # noqa: BLE001
 src/symfluence/models/clm/domain_generator.py:CLMDomainGenerator.get_mean_elevation:except Exception:  # noqa: BLE001
 src/symfluence/models/clm/domain_generator.py:CLMDomainGenerator.get_mean_elevation:except Exception:  # noqa: BLE001
 src/symfluence/models/clm/nuopc_generator.py:_ensure_cesm_inputdata:except Exception as exc:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/clm/postprocessor.py:CLMPostProcessor._get_catchment_area:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/clm/surface_generator.py:CLMSurfaceGenerator._get_pft_distribution:except Exception as e:  # noqa: BLE001
 src/symfluence/models/clm/surface_generator.py:CLMSurfaceGenerator._get_soil_fractions:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/clmparflow/calibration/parameter_manager.py:CLMParFlowParameterManager.get_initial_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
@@ -593,7 +595,6 @@ src/symfluence/models/clmparflow/calibration/targets.py:CLMParFlowStreamflowTarg
 src/symfluence/models/clmparflow/calibration/targets.py:CLMParFlowStreamflowTarget._load_routing_params:except Exception:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/clmparflow/calibration/targets.py:CLMParFlowStreamflowTarget._load_routing_params:except Exception:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/clmparflow/calibration/worker.py:CLMParFlowWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/clmparflow/calibration/worker.py:CLMParFlowWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/clmparflow/calibration/worker.py:CLMParFlowWorker.run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/clmparflow/extractor.py:CLMParFlowResultExtractor._extract_clm_variable:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/clmparflow/plotter.py:CLMParFlowPlotter._load_observed_streamflow:except Exception:  # noqa: BLE001 — model execution resilience
@@ -601,31 +602,19 @@ src/symfluence/models/clmparflow/plotter.py:CLMParFlowPlotter.plot_results:excep
 src/symfluence/models/clmparflow/postprocessor.py:CLMParFlowPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/clmparflow/postprocessor.py:CLMParFlowPostProcessor.extract_streamflow:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/clmparflow/postprocessor.py:CLMParFlowPostProcessor.extract_streamflow:except Exception:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/clmparflow/preprocessor.py:CLMParFlowPreProcessor._get_latitude:except Exception:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/clmparflow/preprocessor.py:CLMParFlowPreProcessor._prepare_daily_rainfall:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/clmparflow/runner.py:CLMParFlowRunner._get_parflow_dir:except Exception:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/coupled/calibration/worker.py:_evaluate_coupled_parameters_worker:except Exception as e:  # noqa: BLE001 -- calibration resilience
 src/symfluence/models/crhm/calibration/optimizer.py:CRHMModelOptimizer.run_final_evaluation:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/crhm/calibration/parameter_manager.py:CRHMParameterManager.copy_params_to_worker_dir:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/crhm/calibration/parameter_manager.py:CRHMParameterManager.get_initial_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/crhm/calibration/parameter_manager.py:CRHMParameterManager.update_prj_file:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/crhm/calibration/worker.py:CRHMWorker._update_prj_file:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/crhm/calibration/worker.py:CRHMWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/crhm/calibration/worker.py:CRHMWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/crhm/calibration/worker.py:CRHMWorker.run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/crhm/calibration/worker.py:_evaluate_crhm_parameters_worker:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/crhm/extractor.py:CRHMResultExtractor.extract_variable:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/crhm/postprocessor.py:CRHMPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/crhm/preprocessor.py:CRHMPreProcessor._generate_observation_file:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/crhm/preprocessor.py:CRHMPreProcessor._get_catchment_properties:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/crhm/preprocessor.py:CRHMPreProcessor._load_forcing_data:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/crhm/preprocessor.py:CRHMPreProcessor.run_preprocessing:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/execution/spatial_orchestrator.py:SpatialOrchestrator._create_mizuroute_control_file:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/execution/spatial_orchestrator.py:SpatialOrchestrator._run_droute:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/execution/spatial_orchestrator.py:SpatialOrchestrator._run_mizuroute:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/execution/spatial_orchestrator.py:SpatialOrchestrator._run_troute:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/execution/spatial_orchestrator.py:SpatialOrchestrator.get_hru_count:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/execution/spatial_orchestrator.py:SpatialOrchestrator.route_model_output:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/fuse/calibration/file_manager.py:_resolve_simulation_dates:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/fuse/calibration/file_manager.py:update_fuse_file_manager:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/fuse/calibration/metrics_calculation.py:align_and_filter:except Exception as e:  # noqa: BLE001 — calibration resilience
@@ -658,7 +647,6 @@ src/symfluence/models/fuse/calibration/worker.py:FUSEWorker._calculate_multi_gau
 src/symfluence/models/fuse/calibration/worker.py:FUSEWorker._calculate_multi_gauge_metrics:except Exception as exc:  # noqa: BLE001 — let the existence check below surface the real failure
 src/symfluence/models/fuse/forcing_processor.py:FuseForcingProcessor._calculate_distributed_pet:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/fuse/forcing_processor.py:FuseForcingProcessor._prepare_lumped_forcing:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/fuse/forcing_processor.py:FuseForcingProcessor.prepare_forcing_data:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/fuse/plotter.py:FUSEPlotter.plot_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/fuse/postprocessor.py:FUSEPostProcessor._get_netcdf_selections:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/fuse/preprocessor.py:FUSEPreProcessor._save_fuse_forcing:except Exception as e:  # noqa: BLE001 — model execution resilience
@@ -690,36 +678,27 @@ src/symfluence/models/gr/calibration/targets.py:GRStreamflowTarget._get_catchmen
 src/symfluence/models/gr/calibration/targets.py:GRStreamflowTarget._get_catchment_area:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/gr/calibration/targets.py:GRStreamflowTarget._load_observed_data:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/gr/calibration/targets.py:GRStreamflowTarget.extract_simulated_data:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/gr/calibration/worker.py:GRWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/gr/calibration/worker.py:GRWorker.run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/gr/extractor.py:GRResultExtractor._extract_from_csv:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/gr/postprocessor.py:<module>:except Exception:  # noqa: BLE001 - Broad exception required for rpy2 import failures
+src/symfluence/models/gr/postprocessor.py:GRPostProcessor._gru_areas_m2:except Exception as exc:  # noqa: BLE001 — area lookup is best-effort
 src/symfluence/models/gr/postprocessor.py:GRPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/gr/preprocessor.py:GRPreProcessor._apply_area_weighted_aggregation:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/gr/preprocessor.py:GRPreProcessor.prepare_forcing_data:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/models/gr/runner.py:<module>:except Exception:  # noqa: BLE001 - Broad exception required for rpy2 import failures
+src/symfluence/models/gr/r_environment.py:verify_gr_r_runtime:except Exception as exc:  # noqa: BLE001 - Broad exception required for rpy2 import failures
 src/symfluence/models/gr/runner.py:GRRunner._calculate_and_log_metrics:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/gr/runner.py:GRRunner._execute_gr_distributed:except Exception as cleanup_error:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/gr/runner.py:GRRunner._execute_gr_distributed:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/gr/runner.py:GRRunner._execute_gr_lumped:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/gr/runner.py:GRRunner._load_calibrated_defaults:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/models/gr/runner.py:_load_rpy2:except Exception:  # noqa: BLE001 - Broad exception required for rpy2 import failures
 src/symfluence/models/gr/visualizer.py:visualize_gr:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/gsflow/calibration/optimizer.py:GSFLOWModelOptimizer.run_final_evaluation:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/gsflow/calibration/parameter_manager.py:GSFLOWParameterManager.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/gsflow/calibration/worker.py:GSFLOWWorker._extract_streamflow_from_csv:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/gsflow/calibration/worker.py:GSFLOWWorker._extract_streamflow_from_statvar:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/gsflow/calibration/worker.py:GSFLOWWorker._update_parameter_file:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/gsflow/calibration/worker.py:GSFLOWWorker._update_upw_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
+src/symfluence/models/gsflow/calibration/worker.py:GSFLOWWorker._run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/gsflow/calibration/worker.py:GSFLOWWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/gsflow/calibration/worker.py:GSFLOWWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/gsflow/calibration/worker.py:GSFLOWWorker.run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/gsflow/calibration/worker.py:_evaluate_gsflow_parameters_worker:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/gsflow/coupling.py:GSFLOWCouplingManager.update_modflow_parameters:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/gsflow/extractor.py:GSFLOWResultExtractor._parse_statvar_file:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/gsflow/extractor.py:GSFLOWResultExtractor.extract_variable:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/models/gsflow/postprocessor.py:GSFLOWPostProcessor._extract_from_file:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/gsflow/postprocessor.py:GSFLOWPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/gsflow/preprocessor.py:GSFLOWPreProcessor._get_catchment_properties:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/gsflow/preprocessor.py:GSFLOWPreProcessor._get_catchment_properties:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/gsflow/preprocessor.py:GSFLOWPreProcessor._sample_dem_to_grid:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/gsflow/preprocessor.py:GSFLOWPreProcessor.run_preprocessing:except Exception as e:  # noqa: BLE001 — model execution resilience
@@ -736,7 +715,6 @@ src/symfluence/models/hype/calibration/worker.py:HYPEWorker.apply_parameters:exc
 src/symfluence/models/hype/calibration/worker.py:HYPEWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/hype/calibration/worker.py:HYPEWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/hype/calibration/worker.py:HYPEWorker.run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/hype/calibration/worker.py:_evaluate_hype_parameters_worker:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/hype/config_manager.py:HYPEConfigManager.write_info_filedir:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/hype/config_manager.py:HYPEConfigManager.write_par_file:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/hype/extractor.py:HYPEResultExtractor._extract_from_text:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
@@ -746,13 +724,13 @@ src/symfluence/models/hype/geodata_manager.py:HYPEGeoDataManager._load_gis_stats
 src/symfluence/models/hype/geodata_manager.py:HYPEGeoDataManager.create_geofiles:except Exception as e:  # noqa: BLE001
 src/symfluence/models/hype/geodata_manager.py:HYPEGeoDataManager.sort_geodata:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/hype/geodata_manager.py:HYPEGeoDataManager.sort_geodata:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/models/hype/national_calibration.py:evaluate:except Exception as exc:  # noqa: BLE001 — a parameter set that crashes HYPE scores worst
 src/symfluence/models/hype/plotter.py:HYPEPlotter.plot_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/hype/postprocessor.py:HYPEPostProcessor.extract_results:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/hype/preprocessor.py:HYPEPreProcessor.__init__:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/hype/preprocessor.py:HYPEPreProcessor.__init__:except Exception:  # noqa: BLE001
 src/symfluence/models/hype/preprocessor.py:HYPEPreProcessor._create_qobs_file:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/hype/visualizer.py:visualize_hype:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/ignacio/__init__.py:register:except Exception:  # noqa: BLE001 — optional dependency
 src/symfluence/models/ignacio/calibration/parameter_manager.py:IGNACIOParameterManager.update_model_files:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/ignacio/calibration/worker.py:IGNACIOWorker._compute_spatial_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/ignacio/calibration/worker.py:IGNACIOWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
@@ -762,8 +740,6 @@ src/symfluence/models/ignacio/postprocessor.py:IGNACIOPostProcessor._compare_wit
 src/symfluence/models/ignacio/postprocessor.py:IGNACIOPostProcessor._compute_statistics:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/ignacio/postprocessor.py:IGNACIOPostProcessor._validate_against_observed:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/ignacio/postprocessor.py:IGNACIOPostProcessor.run_postprocessing:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/ignacio/preprocessor.py:IGNACIOPreProcessor._convert_era5_to_weather_csv:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/ignacio/preprocessor.py:IGNACIOPreProcessor._convert_era5_to_weather_csv:except Exception as exc:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/ignacio/preprocessor.py:IGNACIOPreProcessor._get_season_from_date:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/ignacio/preprocessor.py:IGNACIOPreProcessor.run_preprocessing:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/ignacio/runner.py:IGNACIORunner._generate_fwi_plots:except Exception as e:  # noqa: BLE001
@@ -772,22 +748,18 @@ src/symfluence/models/ignacio/runner.py:IGNACIORunner._run_via_api:except Except
 src/symfluence/models/ignacio/runner.py:IGNACIORunner._run_via_cli:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/lisflood/calibration/optimizer.py:LisfloodModelOptimizer.run_final_evaluation:except Exception as e:  # noqa: BLE001
 src/symfluence/models/lisflood/calibration/parameter_manager.py:LisfloodParameterManager.update_model_files:except Exception as e:  # noqa: BLE001
-src/symfluence/models/lisflood/calibration/worker.py:LisfloodWorker._load_observations:except Exception:  # noqa: BLE001
 src/symfluence/models/lisflood/calibration/worker.py:LisfloodWorker.apply_parameters:except Exception as e:  # noqa: BLE001
-src/symfluence/models/lisflood/calibration/worker.py:LisfloodWorker.calculate_metrics:except Exception as e:  # noqa: BLE001
 src/symfluence/models/lisflood/calibration/worker.py:LisfloodWorker.run_model:except Exception as e:  # noqa: BLE001
 src/symfluence/models/lisflood/extractor.py:LisfloodResultExtractor.extract_variable:except Exception as e:  # noqa: BLE001
 src/symfluence/models/lisflood/postprocessor.py:LisfloodPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001
 src/symfluence/models/lisflood/postprocessor.py:LisfloodPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001
 src/symfluence/models/lisflood/preprocessor.py:LisfloodPreProcessor._extract_forcing_var:except Exception:  # noqa: BLE001
-src/symfluence/models/lisflood/preprocessor.py:LisfloodPreProcessor._get_catchment_properties:except Exception as e:  # noqa: BLE001
 src/symfluence/models/lisflood/preprocessor.py:LisfloodPreProcessor.run_preprocessing:except Exception as e:  # noqa: BLE001
 src/symfluence/models/lstm/calibration/worker.py:LSTMWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/lstm/calibration/worker.py:LSTMWorker.evaluate:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/lstm/plotter.py:LSTMPlotter.plot_results:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/lstm/postprocessor.py:LSTMPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/lstm/visualizer.py:visualize_lstm:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/mesh/calibration/parameter_manager.py:MESHParameterManager._build_block_to_nalcms_mapping:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/mesh/calibration/parameter_manager.py:MESHParameterManager._read_param_from_file:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/mesh/calibration/parameter_manager.py:MESHParameterManager._update_class_file:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/mesh/calibration/parameter_manager.py:MESHParameterManager._update_ini_file:except Exception as e:  # noqa: BLE001 — calibration resilience
@@ -797,6 +769,7 @@ src/symfluence/models/mesh/calibration/worker.py:MESHWorker._get_basin_area:exce
 src/symfluence/models/mesh/calibration/worker.py:MESHWorker.calculate_metrics:except Exception:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/mesh/extractor.py:MESHResultExtractor.extract_variable:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/mesh/postprocessor.py:MESHPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/models/mesh/preprocessing/class_file_manager.py:CLASSFileManager.apply_field_overrides:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mesh/preprocessing/class_file_manager.py:CLASSFileManager.create_elevation_band_blocks:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mesh/preprocessing/class_file_manager.py:CLASSFileManager.fix_initial_conditions:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mesh/preprocessing/class_file_manager.py:CLASSFileManager.fix_nm:except Exception as e:  # noqa: BLE001 — model execution resilience
@@ -825,6 +798,7 @@ src/symfluence/models/mesh/preprocessing/ddb_file_manager.py:DDBFileManager.reno
 src/symfluence/models/mesh/preprocessing/ddb_file_manager.py:DDBFileManager.trim_empty_gru_columns:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mesh/preprocessing/ddb_file_manager.py:DDBFileManager.trim_empty_gru_columns:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mesh/preprocessing/ddb_file_manager.py:DDBFileManager.trim_to_active_grus:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/models/mesh/preprocessing/drainage_database.py:MESHDrainageDatabase._correct_gridarea_scale:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mesh/preprocessing/drainage_database.py:MESHDrainageDatabase._ensure_completeness_impl:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mesh/preprocessing/drainage_database.py:MESHDrainageDatabase._get_landcover_class_ids:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mesh/preprocessing/drainage_database.py:MESHDrainageDatabase.convert_to_elevation_band_grus:except Exception as e:  # noqa: BLE001 — model execution resilience
@@ -838,8 +812,11 @@ src/symfluence/models/mesh/preprocessing/forcing_processor.py:MESHForcingProcess
 src/symfluence/models/mesh/preprocessing/meshflow_manager.py:<module>:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mesh/preprocessing/meshflow_manager.py:MESHFlowManager.run:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/mesh/preprocessing/meshflow_manager.py:_patch_meshflow_network_bug:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/models/mesh/preprocessing/meshflow_manager.py:_patch_meshflow_network_bug:except Exception:  # noqa: BLE001 — best-effort second binding
+src/symfluence/models/mesh/preprocessing/parameter_fixer.py:MESHParameterFixer.apply_hydrology_field_overrides:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mesh/preprocessing/parameter_fixer.py:MESHParameterFixer.configure_lumped_outputs:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mesh/preprocessing/parameter_fixer.py:MESHParameterFixer.create_safe_forcing:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/models/mesh/preprocessing/parameter_fixer.py:MESHParameterFixer.fix_gru_dependent_hydrology_params:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mesh/preprocessing/parameter_fixer.py:MESHParameterFixer.fix_hydrology_wf_r2:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mesh/preprocessing/parameter_fixer.py:MESHParameterFixer.fix_hydrology_wf_r2:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mesh/preprocessing/parameter_fixer.py:MESHParameterFixer.fix_missing_hydrology_params:except Exception as e:  # noqa: BLE001 — model execution resilience
@@ -852,46 +829,33 @@ src/symfluence/models/mesh/preprocessing/run_options_builder.py:RunOptionsConfig
 src/symfluence/models/mesh/runner.py:MESHRunner._is_lumped_mode:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mesh/runner.py:MESHRunner._is_lumped_mode:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mesh/visualizer.py:visualize_mesh:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/mhm/calibration/optimizer.py:MHMModelOptimizer.run_final_evaluation:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/mhm/calibration/parameter_manager.py:MHMParameterManager.copy_params_to_worker_dir:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/mhm/calibration/parameter_manager.py:MHMParameterManager.get_initial_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/mhm/calibration/parameter_manager.py:MHMParameterManager.update_namelist:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/mhm/calibration/worker.py:MHMWorker._update_namelist_file:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/mhm/calibration/worker.py:MHMWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/mhm/calibration/worker.py:MHMWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/mhm/calibration/worker.py:MHMWorker.run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/mhm/calibration/worker.py:_evaluate_mhm_parameters_worker:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/mhm/extractor.py:MHMResultExtractor.extract_variable:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/mhm/postprocessor.py:MHMPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mhm/preprocessor.py:MHMPreProcessor._build_distributed_grids._resample_class:except Exception:  # noqa: BLE001
-src/symfluence/models/mhm/preprocessor.py:MHMPreProcessor._build_distributed_grids:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/mhm/preprocessor.py:MHMPreProcessor._generate_forcing_files:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/models/mhm/preprocessor.py:MHMPreProcessor._generate_forcing_files:except Exception as e:  # noqa: BLE001 — smoke-test fallback only
 src/symfluence/models/mhm/preprocessor.py:MHMPreProcessor._generate_gauge_data:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/mhm/preprocessor.py:MHMPreProcessor._get_catchment_properties:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mhm/preprocessor.py:MHMPreProcessor.run_preprocessing:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/mixins/observation_loader.py:ObservationLoaderMixin._find_observation_file:except Exception:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/mixins/observation_loader.py:ObservationLoaderMixin._get_catchment_area:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/mixins/observation_loader.py:ObservationLoaderMixin._read_observation_file:except Exception:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/mixins/observation_loader.py:ObservationLoaderMixin.load_streamflow_observations:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/models/mixins/subprocess_execution.py:SubprocessExecutionMixin.execute_model_subprocess:except Exception as read_error:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/mizuroute/calibration/optimizer.py:MizuRouteModelOptimizer._get_simulation_results:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/mizuroute/calibration/optimizer.py:MizuRouteModelOptimizer._update_model_parameters:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/mizuroute/control_writer.py:ControlFileWriter._detect_runoff_variable:except Exception as e:  # noqa: BLE001 — detection is best-effort; keep config on failure
-src/symfluence/models/mizuroute/runner.py:MizuRouteRunner.fix_time_precision:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/mizuroute/runner.py:MizuRouteRunner.sync_control_file_dimensions:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/mizuroute/topology_generator.py:MizuRouteTopologyGenerator._find_closest_segment_to_pour_point:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/model_manager.py:ModelManager._try_dcoupler_execution:except Exception as e:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/models/modflow/calibration/parameter_manager.py:CoupledGWParameterManager._update_modflow_files:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/modflow/calibration/targets.py:CoupledGWStreamflowTarget.extract_simulated_data:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/modflow/calibration/worker.py:CoupledGWWorker._run_dcoupler:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/modflow/calibration/worker.py:CoupledGWWorker._run_sequential:except Exception as e:  # noqa: BLE001 — calibration resilience
+src/symfluence/models/modflow/calibration/worker.py:CoupledGWWorker._run_sequential:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/modflow/calibration/worker.py:CoupledGWWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/modflow/calibration/worker.py:CoupledGWWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/models/modflow/calibration/worker.py:CoupledGWWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
+src/symfluence/models/modflow/national_gw_calibration.py:evaluate:except Exception as exc:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/modflow/plotter.py:MODFLOWPlotter._load_observed_streamflow:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/modflow/plotter.py:MODFLOWPlotter.plot_coupling_results:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/modflow/postprocessor.py:MODFLOWPostProcessor._extract_coupled_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/modflow/postprocessor.py:MODFLOWPostProcessor._get_catchment_area:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/modflow/postprocessor.py:MODFLOWPostProcessor._try_generate_plot:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/modflow/postprocessor.py:MODFLOWPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/modflow/preprocessor.py:MODFLOWPreProcessor._detect_catchment_area_km2:except Exception as e:  # noqa: BLE001 — model execution resilience
@@ -928,9 +892,7 @@ src/symfluence/models/ngen/runner.py:NgenRunner._run_troute_routing:except Excep
 src/symfluence/models/ngen/runner.py:NgenRunner._run_troute_routing:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/ngen/visualizer.py:visualize_ngen:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/noahmp/calibration/worker.py:NoahMPWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/noahmp/calibration/worker.py:NoahMPWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/noahmp/calibration/worker.py:NoahMPWorker.run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/noahmp/calibration/worker.py:_evaluate_noahmp_parameters_worker:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/noahmp/preprocessor.py:NoahMPPreProcessor._create_model_configs:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/noahmp/preprocessor.py:NoahMPPreProcessor._prepare_forcing:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/parflow/calibration/parameter_manager.py:ParFlowParameterManager.get_initial_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
@@ -941,53 +903,39 @@ src/symfluence/models/parflow/calibration/targets.py:ParFlowStreamflowTarget._ex
 src/symfluence/models/parflow/calibration/targets.py:ParFlowStreamflowTarget._load_routing_params:except Exception:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/parflow/calibration/targets.py:ParFlowStreamflowTarget._load_routing_params:except Exception:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/parflow/calibration/worker.py:ParFlowWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/parflow/calibration/worker.py:ParFlowWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/parflow/calibration/worker.py:ParFlowWorker.run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/parflow/plotter.py:ParFlowPlotter._load_observed_streamflow:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/parflow/plotter.py:ParFlowPlotter.plot_coupling_results:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/parflow/postprocessor.py:ParFlowPostProcessor._extract_coupled_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/parflow/postprocessor.py:ParFlowPostProcessor._get_catchment_area:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/parflow/postprocessor.py:ParFlowPostProcessor._try_generate_plot:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/parflow/postprocessor.py:ParFlowPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/parflow/postprocessor.py:ParFlowPostProcessor.extract_streamflow:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/parflow/postprocessor.py:ParFlowPostProcessor.extract_streamflow:except Exception:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/parflow/preprocessor.py:ParFlowPreProcessor._get_latitude:except Exception:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/parflow/preprocessor.py:ParFlowPreProcessor._prepare_daily_rainfall:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/parflow/runner.py:ParFlowRunner._get_parflow_dir:except Exception:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/pcrglobwb/calibration/worker.py:PCRGLOBWBWorker.calculate_metrics:except Exception as e:  # noqa: BLE001
 src/symfluence/models/pcrglobwb/extractor.py:PCRGLOBWBResultExtractor.extract_variable:except Exception as e:  # noqa: BLE001
 src/symfluence/models/pcrglobwb/postprocessor.py:PCRGLOBWBPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001
 src/symfluence/models/pcrglobwb/preprocessor.py:PCRGLOBWBPreProcessor._build_domain_grid:except Exception:  # noqa: BLE001
 src/symfluence/models/pcrglobwb/preprocessor.py:PCRGLOBWBPreProcessor._estimate_initial_conditions:except Exception:  # noqa: BLE001
 src/symfluence/models/pcrglobwb/preprocessor.py:PCRGLOBWBPreProcessor._extract_forcing_var:except Exception:  # noqa: BLE001
-src/symfluence/models/pcrglobwb/preprocessor.py:PCRGLOBWBPreProcessor._get_catchment_properties:except Exception as e:  # noqa: BLE001
 src/symfluence/models/pcrglobwb/preprocessor.py:PCRGLOBWBPreProcessor.run_preprocessing:except Exception as e:  # noqa: BLE001
 src/symfluence/models/pihm/calibration/parameter_manager.py:PIHMParameterManager.update_model_files:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/pihm/calibration/targets.py:PIHMStreamflowTarget._extract_pihm_streamflow:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/pihm/calibration/worker.py:PIHMWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/pihm/calibration/worker.py:PIHMWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/pihm/calibration/worker.py:PIHMWorker.run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/pihm/calibration/worker.py:_evaluate_pihm_parameters_worker:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/pihm/plotter.py:PIHMPlotter._collect_coupling_data:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/pihm/plotter.py:PIHMPlotter._load_observed_streamflow:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/pihm/plotter.py:PIHMPlotter.plot_coupling_results:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/pihm/postprocessor.py:PIHMPostProcessor._extract_coupled_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/pihm/postprocessor.py:PIHMPostProcessor._get_catchment_area:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/pihm/postprocessor.py:PIHMPostProcessor._try_generate_plot:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/pihm/postprocessor.py:PIHMPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/pihm/preprocessor.py:PIHMPreProcessor._load_forcing_data:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/prms/calibration/optimizer.py:PRMSModelOptimizer.run_final_evaluation:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/prms/calibration/parameter_manager.py:PRMSParameterManager.copy_params_to_worker_dir:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/prms/calibration/parameter_manager.py:PRMSParameterManager.get_initial_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/prms/calibration/parameter_manager.py:PRMSParameterManager.update_parameter_file:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/prms/calibration/worker.py:PRMSWorker._extract_streamflow_from_statvar:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/prms/calibration/worker.py:PRMSWorker._update_control_dat_paths:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/prms/calibration/worker.py:PRMSWorker._update_parameter_file:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/prms/calibration/worker.py:PRMSWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/prms/calibration/worker.py:PRMSWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/prms/calibration/worker.py:PRMSWorker.run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/prms/calibration/worker.py:_evaluate_prms_parameters_worker:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/prms/postprocessor.py:PRMSPostProcessor._parse_statvar_file:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/prms/postprocessor.py:PRMSPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/prms/preprocessor.py:PRMSPreProcessor._get_catchment_properties:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/prms/preprocessor.py:PRMSPreProcessor._get_catchment_properties:except Exception as e:  # noqa: BLE001 — model execution resilience
@@ -1005,10 +953,8 @@ src/symfluence/models/rhessys/calibration/targets.py:RHESSysStreamflowTarget._ge
 src/symfluence/models/rhessys/calibration/targets.py:RHESSysStreamflowTarget._load_observed_data:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/rhessys/calibration/worker.py:RHESSysWorker._binary_supports_subsurfacegw:except Exception:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/rhessys/calibration/worker.py:RHESSysWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/rhessys/calibration/worker.py:RHESSysWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/rhessys/calibration/worker.py:RHESSysWorker.run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/rhessys/calibration/worker.py:RHESSysWorker.run_model:except Exception:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/rhessys/calibration/worker.py:_evaluate_rhessys_parameters_worker:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/rhessys/climate_generator.py:RHESSysClimateGenerator._process_relative_humidity:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/rhessys/climate_generator.py:RHESSysClimateGenerator._write_base_station_file:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/rhessys/extractor.py:RHESSysResultExtractor._extract_from_daily:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
@@ -1033,7 +979,6 @@ src/symfluence/models/rhessys/runner.py:RHESSysRunner._binary_supports_subsurfac
 src/symfluence/models/rhessys/worldfile_generator.py:RHESSysWorldfileGenerator.generate_distributed_worldfile:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/rhessys/worldfile_generator.py:RHESSysWorldfileGenerator.generate_worldfile:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/rhessys/worldfile_generator.py:RHESSysWorldfileGenerator.generate_worldfile:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/models/state/manager.py:StateManager.export_to_fews:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/summa/attributes_manager.py:SummaAttributesManager._calculate_aspect_from_dem:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/summa/attributes_manager.py:SummaAttributesManager._calculate_tan_slope_from_dem:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/summa/attributes_manager.py:SummaAttributesManager._load_store_class_fractions:except Exception as e:  # noqa: BLE001 — model execution resilience
@@ -1047,14 +992,10 @@ src/symfluence/models/summa/calibration/optimizer_mixin.py:SUMMAOptimizerMixin._
 src/symfluence/models/summa/calibration/optimizer_mixin.py:SUMMAOptimizerMixin._restore_model_decisions_for_optimization:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/summa/calibration/optimizer_mixin.py:SUMMAOptimizerMixin._update_model_decisions_for_final_run:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/summa/calibration/parameter_manager.py:SUMMAParameterManager._expand_defaults_to_hru_count:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/summa/calibration/parameter_manager.py:SUMMAParameterManager._generate_trial_params_file:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/summa/calibration/parameter_manager.py:SUMMAParameterManager._init_regionalization:except Exception:  # noqa: BLE001
 src/symfluence/models/summa/calibration/parameter_manager.py:SUMMAParameterManager._load_original_depths:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/summa/calibration/parameter_manager.py:SUMMAParameterManager._parse_defaults_from_file:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/summa/calibration/parameter_manager.py:SUMMAParameterManager._parse_param_info_file:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/summa/calibration/parameter_manager.py:SUMMAParameterManager._update_mizuroute_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/summa/calibration/parameter_manager.py:SUMMAParameterManager._update_soil_depths:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/summa/calibration/summa_regionalization.py:load_hru_attributes:except Exception:  # noqa: BLE001
 src/symfluence/models/summa/calibration/worker.py:SUMMAWorker._apply_parameters_direct:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/summa/calibration/worker.py:SUMMAWorker._calculate_metrics_direct:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/summa/calibration/worker.py:SUMMAWorker._calculate_multi_gauge_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
@@ -1067,26 +1008,20 @@ src/symfluence/models/summa/calibration/worker.py:SUMMAWorker.run_model:except E
 src/symfluence/models/summa/config_manager.py:SummaConfigManager.copy_base_settings:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/summa/config_manager.py:SummaConfigManager.create_file_manager:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/summa/config_manager.py:SummaConfigManager.create_trial_parameters:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/summa/forcing_processor.py:SummaForcingProcessor._check_already_corrected:except Exception:  # noqa: BLE001
 src/symfluence/models/summa/forcing_processor.py:SummaForcingProcessor._determine_batch_size:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/summa/forcing_processor.py:SummaForcingProcessor._filter_forcing_hru_ids:except Exception as exc:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/summa/forcing_processor.py:SummaForcingProcessor._find_intersection_file:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/models/summa/forcing_processor.py:SummaForcingProcessor._fix_time_coordinate_comprehensive:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/models/summa/forcing_processor.py:SummaForcingProcessor._insert_noleap_leap_days:except Exception as exc:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/summa/forcing_processor.py:SummaForcingProcessor._load_topology_data:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/summa/forcing_processor.py:SummaForcingProcessor._process_forcing_batches:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/models/summa/glacier_manager.py:GlacierAttributesManager.process_glacier_attributes:except Exception as e:  # noqa: BLE001 — model execution resilience
+src/symfluence/models/summa/national_calibration.py:evaluate:except Exception as e:  # noqa: BLE001  (a parameter set SUMMA cannot run scores FAIL_SCORE)
+src/symfluence/models/summa/national_run.py:chunk_main:except Exception as e:  # noqa: BLE001  (reported to the orchestrator through the marker file)
 src/symfluence/models/summa/parallel_gru_execution.py:_run_single_gru_split:except Exception as e:  # noqa: BLE001
 src/symfluence/models/summa/parallel_gru_execution.py:merge_split_outputs:except Exception as e:  # noqa: BLE001
 src/symfluence/models/summa/plotter.py:SUMMAPlotter.plot_outputs:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/summa/postprocessor.py:SUMMAPostProcessor._extract_native_summa_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/summa/preprocessor.py:SummaPreProcessor._get_forcing_times:except Exception as exc:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/summa/preprocessor.py:SummaPreProcessor.glacier_manager:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/summa/preprocessor.py:SummaPreProcessor.run_glacier_preprocessing:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/summa/runner.py:SummaRunner._count_grus:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-src/symfluence/models/summa/runner.py:SummaRunner._merge_files:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/summa/runner.py:SummaRunner._merge_parallel_outputs:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/swat/calibration/optimizer.py:SWATModelOptimizer.run_final_evaluation:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/swat/calibration/parameter_manager.py:SWATParameterManager._read_param_from_file:except Exception:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/swat/calibration/parameter_manager.py:SWATParameterManager._update_basin_file:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/swat/calibration/parameter_manager.py:SWATParameterManager._update_extension_files:except Exception as e:  # noqa: BLE001 — calibration resilience
@@ -1097,9 +1032,7 @@ src/symfluence/models/swat/calibration/worker.py:SWATWorker._has_nonzero_flow:ex
 src/symfluence/models/swat/calibration/worker.py:SWATWorker._parse_output_rch:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/swat/calibration/worker.py:SWATWorker._update_swat_files:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/swat/calibration/worker.py:SWATWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/swat/calibration/worker.py:SWATWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/swat/calibration/worker.py:SWATWorker.run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/swat/calibration/worker.py:_evaluate_swat_parameters_worker:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/swat/extractor.py:SWATResultExtractor.extract_variable:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/swat/forcing_generator.py:SWATForcingGenerator.generate_forcing_files:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/swat/postprocessor.py:SWATPostProcessor._parse_output_rch:except Exception as e:  # noqa: BLE001 — model execution resilience
@@ -1118,31 +1051,22 @@ src/symfluence/models/troute/postprocessor.py:TRoutePostProcessor._extract_from_
 src/symfluence/models/troute/runner.py:TRouteRunner.run_troute:except Exception as e:  # noqa: BLE001
 src/symfluence/models/troute/topology_generator.py:TRouteTopologyGenerator._enrich_with_shapefile_data:except Exception:  # noqa: BLE001
 src/symfluence/models/troute/topology_generator.py:TRouteTopologyGenerator.write_topology_with_shapefiles:except Exception:  # noqa: BLE001
-src/symfluence/models/utilities/base_topology_generator.py:BaseTopologyGenerator._find_closest_segment_to_pour_point:except Exception as e:  # noqa: BLE001
-src/symfluence/models/utilities/forcing_data_processor.py:ForcingDataProcessor.load_forcing_data:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/vic/calibration/parameter_manager.py:VICParameterManager.copy_params_to_worker_dir:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/vic/calibration/parameter_manager.py:VICParameterManager.get_initial_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/vic/calibration/parameter_manager.py:VICParameterManager.update_params_nc:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/vic/calibration/worker.py:VICWorker._update_params_file:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/vic/calibration/worker.py:VICWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/vic/calibration/worker.py:VICWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/vic/calibration/worker.py:VICWorker.run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/vic/calibration/worker.py:_evaluate_vic_parameters_worker:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/vic/extractor.py:VICResultExtractor.extract_variable:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/vic/postprocessor.py:VICPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/vic/preprocessor.py:VICPreProcessor._compute_elevation_bands:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/vic/preprocessor.py:VICPreProcessor._generate_distributed_domain:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/vic/preprocessor.py:VICPreProcessor._generate_forcing_files:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/vic/preprocessor.py:VICPreProcessor._get_catchment_properties:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/vic/preprocessor.py:VICPreProcessor._load_forcing_data:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/vic/preprocessor.py:VICPreProcessor.run_preprocessing:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/watflood/calibration/optimizer.py:WATFLOODModelOptimizer.run_final_evaluation:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/watflood/calibration/parameter_manager.py:WATFLOODParameterManager.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/watflood/calibration/worker.py:WATFLOODWorker._extract_streamflow:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/watflood/calibration/worker.py:WATFLOODWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/watflood/calibration/worker.py:WATFLOODWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/watflood/calibration/worker.py:WATFLOODWorker.run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/watflood/calibration/worker.py:_evaluate_watflood_parameters_worker:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/watflood/extractor.py:WATFLOODResultExtractor._parse_tb0_file:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/watflood/extractor.py:WATFLOODResultExtractor.extract_variable:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/watflood/forcing_adapter.py:WATFLOODForcingAdapter.convert_forcing:except Exception as e:  # noqa: BLE001 — model execution resilience
@@ -1155,16 +1079,12 @@ src/symfluence/models/watflood/preprocessor.py:WATFLOODPreProcessor._mean_dem_el
 src/symfluence/models/watflood/preprocessor.py:WATFLOODPreProcessor.run_preprocessing:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/watflood/runner.py:WATFLOODRunner.run:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/wflow/calibration/parameter_manager.py:WflowParameterManager.update_model_files:except Exception as e:  # noqa: BLE001
-src/symfluence/models/wflow/calibration/worker.py:WflowWorker._get_basin_area_and_timestep:except Exception:  # noqa: BLE001
-src/symfluence/models/wflow/calibration/worker.py:WflowWorker._load_observations:except Exception:  # noqa: BLE001
 src/symfluence/models/wflow/calibration/worker.py:WflowWorker.apply_parameters:except Exception as e:  # noqa: BLE001
-src/symfluence/models/wflow/calibration/worker.py:WflowWorker.calculate_metrics:except Exception as e:  # noqa: BLE001
 src/symfluence/models/wflow/calibration/worker.py:WflowWorker.run_model:except Exception as e:  # noqa: BLE001
 src/symfluence/models/wflow/extractor.py:WflowResultExtractor.extract_variable:except Exception as e:  # noqa: BLE001
 src/symfluence/models/wflow/postprocessor.py:WflowPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001
 src/symfluence/models/wflow/postprocessor.py:WflowPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001
 src/symfluence/models/wflow/preprocessor.py:WflowPreProcessor._extract_forcing_var:except Exception:  # noqa: BLE001
-src/symfluence/models/wflow/preprocessor.py:WflowPreProcessor._get_catchment_properties:except Exception as e:  # noqa: BLE001
 src/symfluence/models/wflow/preprocessor.py:WflowPreProcessor.run_preprocessing:except Exception as e:  # noqa: BLE001
 src/symfluence/models/wmfire/ignition.py:FirePerimeterValidator.compare_perimeters:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/wmfire/ignition.py:FirePerimeterValidator.create_comparison_map:except Exception as e:  # noqa: BLE001 — model execution resilience
@@ -1177,7 +1097,6 @@ src/symfluence/models/wmfire/postprocessor.py:WMFirePostProcessor._get_grid_meta
 src/symfluence/models/wmfire/postprocessor.py:WMFirePostProcessor._parse_fire_def:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/wmfire/postprocessor.py:WMFirePostProcessor._parse_fire_sizes:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/wmfire/postprocessor.py:WMFirePostProcessor.run_postprocessing:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/wrfhydro/calibration/optimizer.py:WRFHydroModelOptimizer.run_final_evaluation:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/wrfhydro/calibration/parameter_manager.py:WRFHydroParameterManager._update_namelist:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/wrfhydro/calibration/parameter_manager.py:WRFHydroParameterManager.copy_params_to_worker_dir:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/wrfhydro/calibration/parameter_manager.py:WRFHydroParameterManager.get_initial_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
@@ -1188,38 +1107,24 @@ src/symfluence/models/wrfhydro/calibration/worker.py:WRFHydroWorker._update_name
 src/symfluence/models/wrfhydro/calibration/worker.py:WRFHydroWorker._update_namelist_path:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/wrfhydro/calibration/worker.py:WRFHydroWorker._update_soilparm_tbl:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/wrfhydro/calibration/worker.py:WRFHydroWorker.apply_parameters:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/wrfhydro/calibration/worker.py:WRFHydroWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/wrfhydro/calibration/worker.py:WRFHydroWorker.calculate_metrics:except Exception as e:  # noqa: BLE001 — calibration resilience
+src/symfluence/models/wrfhydro/calibration/worker.py:WRFHydroWorker.read_simulated_streamflow:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/wrfhydro/calibration/worker.py:WRFHydroWorker.run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/models/wrfhydro/calibration/worker.py:_evaluate_wrfhydro_parameters_worker:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/wrfhydro/extractor.py:WRFHydroResultExtractor._extract_ldasout_streamflow:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/wrfhydro/extractor.py:WRFHydroResultExtractor.extract_variable:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/models/wrfhydro/postprocessor.py:WRFHydroPostProcessor._extract_from_chrtout:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/wrfhydro/postprocessor.py:WRFHydroPostProcessor._extract_from_chrtout:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/wrfhydro/postprocessor.py:WRFHydroPostProcessor._extract_from_ldasout:except Exception:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/wrfhydro/preprocessor.py:WRFHydroPreProcessor.run_preprocessing:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/optimization/mixins/parallel_execution.py:ParallelExecutionMixin.execute_batch:except Exception as e2:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/optimization/mixins/parallel_execution.py:ParallelExecutionMixin.execute_batch:except Exception as e2:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/optimization/mixins/parallel_execution.py:ParallelExecutionMixin.execute_batch:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/optimization/mixins/parallel_execution.py:ParallelExecutionMixin.execute_batch:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/optimization/multi_gauge/metrics.py:MultiGaugeMetrics._extract_simulated_at_segment:except Exception as e:  # noqa: BLE001 — calibration resilience
-src/symfluence/optimization/multi_gauge/metrics.py:MultiGaugeMetrics._load_observed_streamflow:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/optimization/optimization_manager.py:OptimizationManager._calibrate_with_registry:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/optimization/optimizers/algorithms/sce_ua.py:SCEUAAlgorithm.optimize.log_complex_batch:except Exception as e:  # noqa: BLE001
-src/symfluence/optimization/optimizers/algorithms/sce_ua.py:SCEUAAlgorithm.optimize:except Exception as e:  # noqa: BLE001
-src/symfluence/optimization/optimizers/algorithms/sce_ua.py:SCEUAAlgorithm.optimize:except Exception as e:  # noqa: BLE001 - best-effort path setup
-src/symfluence/optimization/optimizers/base_model_optimizer.py:BaseModelOptimizer._build_algorithm_callbacks.save_checkpoint:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/optimization/optimizers/final_evaluation/runner.py:FinalEvaluationRunner._worker_period_metrics:except Exception as e:  # noqa: BLE001 — resilience in final eval
+src/symfluence/optimization/optimization_manager.py:OptimizationManager._evaluate_self_training_model:except Exception as e:  # noqa: BLE001 — calibration resilience
+src/symfluence/project/logging_manager.py:CountingHandler.emit:except Exception:  # noqa: BLE001 — logging must never raise
+src/symfluence/project/model_manager.py:ModelManager._try_dcoupler_execution:except Exception as e:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/project/project_manager.py:ProjectManager.create_pour_point:except Exception as e:  # noqa: BLE001 — configuration resilience
 src/symfluence/project/system.py:SYMFLUENCE.run_all_diagnostics:except Exception as e:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/project/system.py:SYMFLUENCE.run_diagnostics_for_step:except Exception as e:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/project/system.py:SYMFLUENCE.run_workflow:except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
 src/symfluence/project/workflow_orchestrator.py:WorkflowOrchestrator.run_individual_steps:except Exception as e:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/project/workflow_orchestrator.py:WorkflowOrchestrator.run_workflow:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/reporting/core/base_plotter.py:BasePlotter._plot_safe.decorator.wrapper:except Exception as e:  # noqa: BLE001 — plotting resilience
-src/symfluence/reporting/core/base_plotter.py:BasePlotter._save_and_close:except Exception as e:  # noqa: BLE001 — plotting resilience
-src/symfluence/reporting/core/shapefile_helper.py:ShapefileHelper._load_shapefile:except Exception as e:  # noqa: BLE001 — must-not-raise contract
-src/symfluence/reporting/core/shapefile_helper.py:ShapefileHelper.get_basin_area:except Exception as e:  # noqa: BLE001 — must-not-raise contract
 src/symfluence/reporting/panels/metrics_table_panel.py:MetricsTablePanel._apply_cell_colors:except Exception as e:  # noqa: BLE001 — reporting resilience
 src/symfluence/reporting/plotters/analysis_plotter.py:AnalysisPlotter.plot_streamflow_comparison:except Exception as e:  # noqa: BLE001 — reporting resilience
 src/symfluence/reporting/plotters/analysis_plotter.py:AnalysisPlotter.plot_streamflow_comparison:except Exception as e:  # noqa: BLE001 — reporting resilience
@@ -1229,7 +1134,9 @@ src/symfluence/reporting/plotters/workflow_diagnostic_plotter.py:WorkflowDiagnos
 src/symfluence/reporting/plotters/workflow_diagnostic_plotter.py:WorkflowDiagnosticPlotter.plot_attributes_diagnostic:except Exception as e:  # noqa: BLE001 — reporting resilience
 src/symfluence/reporting/plotters/workflow_diagnostic_plotter.py:WorkflowDiagnosticPlotter.plot_attributes_diagnostic:except Exception as e:  # noqa: BLE001 — reporting resilience
 src/symfluence/reporting/plotters/workflow_diagnostic_plotter.py:WorkflowDiagnosticPlotter.plot_domain_definition_diagnostic:except Exception as e:  # noqa: BLE001 — reporting resilience
+src/symfluence/resources/manager.py:parse_frontmatter:except Exception:  # noqa: BLE001 — malformed frontmatter is "no frontmatter"
 src/symfluence/tui/screens/workflow_launcher.py:WorkflowLauncherScreen._run_mode:except Exception as exc:  # noqa: BLE001 — UI resilience
+src/symfluence/tui/services/agent_session.py:AgentChatSession.send:except Exception as e:  # noqa: BLE001 — the UI must get an event, not a traceback
 src/symfluence/tui/services/workflow_service.py:WorkflowService.get_domain_name:except Exception:  # noqa: BLE001 — UI resilience
 src/symfluence/tui/services/workflow_service.py:WorkflowService.get_experiment_id:except Exception:  # noqa: BLE001 — UI resilience
 src/symfluence/tui/services/workflow_service.py:WorkflowService.get_status:except Exception as exc:  # noqa: BLE001 — UI resilience

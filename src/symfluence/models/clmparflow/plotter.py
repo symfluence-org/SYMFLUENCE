@@ -17,8 +17,8 @@ import numpy as np
 import pandas as pd
 
 from symfluence.core.registries import R
-from symfluence.reporting.core.base_plotter import BasePlotter
-from symfluence.reporting.core.plot_utils import (
+from symfluence.core.reporting.base_plotter import BasePlotter
+from symfluence.core.reporting.plot_utils import (
     calculate_flow_duration_curve,
     calculate_metrics,
 )
@@ -98,39 +98,24 @@ class CLMParFlowPlotter(BasePlotter):
 
         timestep_hours = float(self._get_config_value(
             lambda: self.config.model.clmparflow.timestep_hours,
-            default=1.0, dict_key='CLMPARFLOW_TIMESTEP_HOURS',
+            dict_key='CLMPARFLOW_TIMESTEP_HOURS',
         ))
         start_date = str(self._get_config_value(
             lambda: self.config.domain.time_start,
             default='2000-01-01', dict_key='EXPERIMENT_TIME_START',
         ))
-        k_sat = float(self._get_config_value(
-            lambda: self.config.model.clmparflow.k_sat,
-            default=5.0, dict_key='CLMPARFLOW_K_SAT',
-        ))
-        dx = float(self._get_config_value(
-            lambda: self.config.model.clmparflow.dx,
-            default=1000.0, dict_key='CLMPARFLOW_DX',
-        ))
-        dy = float(self._get_config_value(
-            lambda: self.config.model.clmparflow.dy,
-            default=1000.0, dict_key='CLMPARFLOW_DY',
-        ))
-        dz = float(self._get_config_value(
-            lambda: self.config.model.clmparflow.dz,
-            default=2.0, dict_key='CLMPARFLOW_DZ',
-        ))
-        top = float(self._get_config_value(
-            lambda: self.config.model.clmparflow.top,
-            default=2.0, dict_key='CLMPARFLOW_TOP',
-        ))
-        bot = float(self._get_config_value(
-            lambda: self.config.model.clmparflow.bot,
-            default=0.0, dict_key='CLMPARFLOW_BOT',
-        ))
+        k_sat = float(self._get_config_value(lambda: self.config.model.clmparflow.k_sat, dict_key='CLMPARFLOW_K_SAT'))
+        dx = float(self._get_config_value(lambda: self.config.model.clmparflow.dx, dict_key='CLMPARFLOW_DX'))
+        dy = float(self._get_config_value(lambda: self.config.model.clmparflow.dy, dict_key='CLMPARFLOW_DY'))
+        dz = float(self._get_config_value(lambda: self.config.model.clmparflow.dz, dict_key='CLMPARFLOW_DZ'))
+        top = float(self._get_config_value(lambda: self.config.model.clmparflow.top, dict_key='CLMPARFLOW_TOP'))
+        bot = float(self._get_config_value(lambda: self.config.model.clmparflow.bot, dict_key='CLMPARFLOW_BOT'))
 
+        from symfluence.models.parflow.extractor import resolve_dump_interval_hours
         common_kwargs = dict(
-            timestep_hours=timestep_hours, start_date=start_date,
+            timestep_hours=timestep_hours,
+            dump_interval_hours=resolve_dump_interval_hours(self.config, 'clmparflow'),
+            start_date=start_date,
             k_sat=k_sat, dx=dx, dy=dy, dz=dz,
         )
 

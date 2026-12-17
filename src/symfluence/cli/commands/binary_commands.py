@@ -16,13 +16,14 @@ from pathlib import Path
 from typing import List, Optional
 
 from ..exit_codes import ExitCode
-from .base import BaseCommand, cli_exception_handler
+from .base import BaseCommand, cli_exception_handler, supports_dry_run
 
 
 class BinaryCommands(BaseCommand):
     """Handlers for binary/tool management commands."""
 
     @staticmethod
+    @supports_dry_run
     @cli_exception_handler
     def install(args: Namespace) -> int:
         """
@@ -42,13 +43,38 @@ class BinaryCommands(BaseCommand):
         tools = args.tools if args.tools else None  # None means install all
         force = args.force
         patched = getattr(args, 'patched', False)
+
+        if getattr(args, 'paper_repro', False):
+            from symfluence.cli.argument_parser import PAPER_REPRO_TOOLS
+            if tools:
+                BaseCommand._console.error(
+                    "--paper-repro installs a fixed tool set; do not also name tools."
+                )
+                return 1
+            tools = list(PAPER_REPRO_TOOLS)
+            # The paper's RHESSys runs use the SYMFLUENCE subsurface-GW patch;
+            # an unpatched binary silently caps calibration.
+            patched = True
         branch_override = getattr(args, 'branch', None)
         git_hash = getattr(args, 'git_hash', None)
+        dry_run = bool(BaseCommand.get_arg(args, 'dry_run', False))
+
+        if (branch_override or git_hash) and not args.tools:
+            # A branch or commit belongs to one repository; applying it to a
+            # whole tool set (or to auto-added dependencies) cannot be right.
+            BaseCommand._console.error(
+                "--branch/--git-hash apply to the tools named on the command line; "
+                "name the tool(s) to install."
+            )
+            return ExitCode.USAGE_ERROR
 
         if tools:
             BaseCommand._console.info(f"Installing tools: {', '.join(tools)}")
         else:
-            BaseCommand._console.info("Installing all available tools...")
+            BaseCommand._console.info(
+                "Installing the default tools (optional tools are installed "
+                "only when named; see 'symfluence binary install --help')..."
+            )
 
         if force:
             BaseCommand._console.indent("(Force reinstall mode)")
@@ -67,6 +93,7 @@ class BinaryCommands(BaseCommand):
             results = binary_manager.get_executables(
                 specific_tools=tools,
                 force=force,
+                dry_run=dry_run,
                 patched=patched,
                 branch_override=branch_override,
                 git_hash=git_hash,
@@ -87,6 +114,9 @@ class BinaryCommands(BaseCommand):
                     f"Tool installation failed for: {', '.join(failed)}"
                 )
                 return ExitCode.BINARY_ERROR
+            elif dry_run:
+                BaseCommand._console.success("Dry run complete; nothing was installed")
+                return ExitCode.SUCCESS
             elif successful or skipped:
                 BaseCommand._console.success("Tool installation completed successfully")
                 return ExitCode.SUCCESS
@@ -101,6 +131,7 @@ class BinaryCommands(BaseCommand):
             return ExitCode.BINARY_ERROR
 
     @staticmethod
+    @supports_dry_run
     @cli_exception_handler
     def validate(args: Namespace) -> int:
         """
@@ -120,21 +151,42 @@ class BinaryCommands(BaseCommand):
 
         BaseCommand._console.info("Validating installed binaries...")
 
+        # --paper-repro makes the 13 paper tools mandatory. Without it the ones
+        # marked optional are skipped when missing and validation passes over a
+        # partial install — exactly what a reproducibility bundle must not do.
+        required_tools = None
+        if BaseCommand.get_arg(args, 'paper_repro', False):
+            from symfluence.cli.argument_parser import PAPER_REPRO_TOOLS
+            required_tools = list(PAPER_REPRO_TOOLS)
+
         # Handle subprocess errors specifically
         try:
-            success = binary_manager.validate_binaries(verbose=verbose)
+            result = binary_manager.validate_binaries(
+                verbose=verbose, required_tools=required_tools
+            )
         except subprocess.CalledProcessError as e:
             BaseCommand._console.error(f"Binary test command failed: {e}")
             return ExitCode.BINARY_ERROR
 
-        if success:
+        # validate_binaries returns True on success, or a results dict on
+        # failure. That dict is always non-empty, so a plain truthiness test
+        # passes for both and the command could never fail — compare to True.
+        if result is True:
             BaseCommand._console.success("All binaries validated successfully")
             return ExitCode.SUCCESS
-        else:
-            BaseCommand._console.error("Binary validation failed")
-            return ExitCode.BINARY_ERROR
+
+        BaseCommand._console.error("Binary validation failed")
+        if isinstance(result, dict):
+            missing = result.get("missing_tools") or []
+            failed = result.get("failed_tools") or []
+            if missing:
+                BaseCommand._console.indent(f"Missing: {', '.join(sorted(missing))}")
+            if failed:
+                BaseCommand._console.indent(f"Failed: {', '.join(sorted(failed))}")
+        return ExitCode.BINARY_ERROR
 
     @staticmethod
+    @supports_dry_run
     @cli_exception_handler
     def doctor(args: Namespace) -> int:
         """
@@ -168,6 +220,7 @@ class BinaryCommands(BaseCommand):
             return ExitCode.DEPENDENCY_ERROR
 
     @staticmethod
+    @supports_dry_run
     @cli_exception_handler
     def install_sysdeps(args: Namespace) -> int:
         """
@@ -289,6 +342,7 @@ class BinaryCommands(BaseCommand):
             return ExitCode.GENERAL_ERROR
 
     @staticmethod
+    @supports_dry_run
     @cli_exception_handler
     def info(args: Namespace) -> int:
         """
@@ -414,6 +468,10 @@ class BinaryCommands(BaseCommand):
             # process segfaults during cleanup before flushing its buffer.
             # stderr is piped separately so we can filter noisy WARN lines.
             pty_master_fd = None
+            # Bound together with pty_master_fd by openpty() below, but only on
+            # the success path; initialise it so the close() at the end of this
+            # block cannot reference an unbound name if openpty() raises.
+            pty_slave_fd = None
             stdout_target = sys.stdout
 
             if sys.platform != "win32":

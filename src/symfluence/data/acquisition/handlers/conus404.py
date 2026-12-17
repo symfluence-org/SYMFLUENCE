@@ -9,10 +9,10 @@ dataset for the contiguous United States via the HyTEST data catalog.
 """
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 
-import intake
 import numpy as np
 from aiohttp.client_exceptions import ClientError, ClientPayloadError
 
@@ -20,6 +20,11 @@ from symfluence.core.registries import R
 
 from ...utils import VariableStandardizer, create_spatial_mask, find_nearest_grid_point, get_bbox_center
 from ..base import BaseAcquisitionHandler
+
+try:
+    import intake
+except ImportError:  # optional CONUS404 catalog dependency
+    intake = None
 
 
 def _load_with_retry(dataset, logger, max_retries=5, initial_delay=5):
@@ -187,6 +192,11 @@ class CONUS404Acquirer(BaseAcquisitionHandler):
             - data.utils.create_spatial_mask: Bounding box masking utility
             - data.preprocessing.dataset_handlers.conus404_utils: Variable processing
         """
+        if intake is None:
+            from symfluence.core.exceptions import OptionalDependencyError
+            raise OptionalDependencyError(
+                "CONUS404 acquisition", "conus404", dependency="intake-xarray"
+            )
         self.logger.info("Downloading CONUS404 data")
 
         # Configure fsspec/s3fs with better timeout and retry settings
@@ -278,7 +288,30 @@ class CONUS404Acquirer(BaseAcquisitionHandler):
             if var:
                 req_vars.append(var)
 
-        ds_raw = _load_with_retry(ds_subset[req_vars], self.logger)
+        # Load year-by-year with a persistent cache: a single whole-period
+        # load means one dropped chunk after hours restarts from zero on a
+        # flaky route, whereas cached yearly files make retries cumulative.
+        import xarray as xr
+
+        cache_dir = output_dir / "conus404_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        yearly_files = []
+        for yr in range(self.start_date.year, self.end_date.year + 1):
+            yf = cache_dir / f"{self.domain_name}_CONUS404_{yr}.nc"
+            yearly_files.append(yf)
+            if yf.exists():
+                self.logger.info(f"CONUS404 {yr}: using cached year file")
+                continue
+            self.logger.info(f"CONUS404 {yr}: extracting")
+            ds_year = ds_subset[req_vars].sel(time=str(yr))
+            ds_raw_year = _load_with_retry(ds_year, self.logger)
+            tmp = yf.with_name(f"{yf.name}.part.{os.getpid()}")
+            ds_raw_year.to_netcdf(tmp)
+            tmp.replace(yf)
+
+        ds_raw = xr.concat(
+            [xr.open_dataset(f) for f in yearly_files], dim="time"
+        )
 
         # Standardize variable names using centralized utility
         standardizer = VariableStandardizer(self.logger)

@@ -37,8 +37,32 @@ import numpy as np
 import pandas as pd
 import pint
 
+from symfluence.core.exceptions import ValidationError
+from symfluence.core.mixins.config import resolve_config_value
+
 if TYPE_CHECKING:
     pass
+
+
+# grwdown of a subid that does not exist: HYPE resolves it to "outside the model
+# domain". (All-zero grwdown would instead be replaced by maindown.)
+GROUNDWATER_OUT_OF_DOMAIN_SUBID = 999999999
+
+
+OLAKE_CLASS_MODEL = 1   # HYPE modvar.f90 olake_model
+ILAKE_CLASS_MODEL = 2   # HYPE modvar.f90 ilake_model
+
+
+def groundwater_export_enabled(config) -> bool:
+    """Regional groundwater leaves HYPE for an external groundwater model.
+
+    On with HYPE_GROUNDWATER_EXPORT, or by default when GROUNDWATER_MODEL is
+    MODFLOW (HYPE_GROUNDWATER_EXPORT: false turns it off).
+    """
+    explicit = resolve_config_value(config, lambda: config.model.hype.groundwater_export, None, 'HYPE_GROUNDWATER_EXPORT')
+    if explicit is not None:
+        return bool(explicit)
+    return str(resolve_config_value(config, lambda: config.model.groundwater_model, None, 'GROUNDWATER_MODEL') or '').strip().upper() == 'MODFLOW'
 
 
 def load_elevation_band_table(shapefile: Path | str) -> list[dict[str, float]]:
@@ -82,7 +106,7 @@ class HYPEGeoDataManager:
         - maindown: ID of downstream sub-basin (0 for outlets)
         - area: Sub-basin area (m²)
         - rivlen: River length through sub-basin (m)
-        - slope_mean: Mean river slope (m/m)
+        - slope_mean: Mean land slope of the sub-basin (%), from the DEM slope raster
         - latitude/longitude: Centroid coordinates
         - elev_mean: Mean elevation (m)
         - SLC_1, SLC_2, ...: Fractions of each Soil-Landcover Class
@@ -200,13 +224,17 @@ class HYPEGeoDataManager:
         else:
             base_df['rivlen'] = 0
 
+        # HYPE slope_mean is the sub-basin's mean land slope in percent (file
+        # reference: "slope_mean  %"; rrcs3 is per %). Filled from the DEM slope
+        # raster below; river slope (m/m) x 100 is only a fallback.
         if 'Slope' in riv.columns:
-            base_df['slope_mean'] = riv['Slope']
+            base_df['slope_mean'] = riv['Slope'].astype(float).clip(lower=0) * 100.0
         else:
-            base_df['slope_mean'] = 0.001
+            base_df['slope_mean'] = 0.1
 
         # 3. Catchment properties
         cat = gpd.read_file(subbasins_shapefile)
+        self._apply_land_slope(base_df, cat, basin_id_col)
         area_info = self.geofabric_mapping['area']
 
         # Calculate centroids in projected CRS
@@ -241,7 +269,40 @@ class HYPEGeoDataManager:
             gistool_output, intersect_base_path, basin_id_col
         )
 
+        # Canonical statistics may be keyed by elevation HRU while topology
+        # still contains parent basins. Aggregate before building parent SLCs.
+        if elevation_band_shapefile is not None:
+            parent_bands = self._load_elevation_bands(Path(elevation_band_shapefile), base_df)
+            soil_data, landcover_data, elevation_data = (
+                self._aggregate_band_stats(frame, parent_bands)
+                for frame in (soil_data, landcover_data, elevation_data)
+            )
+
+        for label, frame in (('soil', soil_data), ('land cover', landcover_data), ('elevation', elevation_data)):
+            if frame.index.duplicated().any():
+                raise ValidationError(
+                    f'GIS {label} statistics have several rows per basin id; '
+                    'pass the elevation-band shapefile or build the model-ready attributes store')
+
         # 5. SLC processing
+        glacier_fraction = resolve_config_value(self.config, lambda: self.config.model.hype.glacier_fraction, None, 'HYPE_GLACIER_FRACTION')
+        if glacier_fraction is not None:
+            if len(base_df) != 1:
+                raise ValidationError('HYPE_GLACIER_FRACTION currently requires one parent basin')
+            landcover_data = landcover_data.copy()
+            lc_cols = [c for c in landcover_data if isinstance(c, str) and c.startswith('IGBP_') and c[5:].isdigit()]
+            if not lc_cols:
+                lc_cols = [c for c in landcover_data if isinstance(c, str) and c.startswith('frac_') and c[5:].isdigit()]
+            if not lc_cols:
+                raise ValidationError('Cannot apply glacier fraction without land-cover class fractions')
+            ice_col = ('IGBP_' if lc_cols[0].startswith('IGBP_') else 'frac_') + '15'
+            other_cols = [c for c in lc_cols if c != ice_col]
+            total = landcover_data[other_cols].sum(axis=1)
+            if (total <= 0).any() and glacier_fraction < 1:
+                raise ValidationError('No non-glacier land cover available for fraction override')
+            landcover_data[other_cols] = landcover_data[other_cols].div(total.replace(0, 1), axis=0) * (1 - glacier_fraction)
+            landcover_data[ice_col] = glacier_fraction
+            frac_threshold = 0.0  # Retain measured fractions without renormalizing away small classes.
         slc_df, base_df = self._process_slc(base_df, landcover_data, soil_data, frac_threshold)
 
         # 6. Final merging
@@ -312,6 +373,10 @@ class HYPEGeoDataManager:
         if slc_cols:
             base_df[slc_cols] = base_df[slc_cols].div(base_df[slc_cols].sum(axis=1), axis=0).fillna(0)
 
+        # Keep glacier metadata consistent with the classes actually simulated.
+        glacier_slc_cols = [f'SLC_{int(r.SLC)}' for r in slc_df.itertuples() if r.landcover == 15]
+        base_df['glacier_fraction'] = base_df[glacier_slc_cols].sum(axis=1)
+
         # 7. Drop sub-basins with missing geometry (no area/lat/lon from join)
         required_cols = ['area', 'latitude', 'longitude']
         missing_mask = base_df[required_cols].isna().any(axis=1)
@@ -322,7 +387,11 @@ class HYPEGeoDataManager:
             )
             base_df = base_df[~missing_mask].copy()
             # Remove any maindown references to dropped sub-basins
-            base_df.loc[base_df['maindown'].isin(dropped_ids), 'maindown'] = 0
+            base_df.loc[base_df['maindown'].isin(dropped_ids), 'maindown'] = self._OUTLET
+
+        # Remember each row's original id through banding and the id shift, so
+        # ids from the user's config (SIM_REACH_ID) can be translated later.
+        base_df['_orig_id'] = base_df['subid'].astype(int)
 
         # 7b. Expand into elevation-band sub-basins (semi-distributed HYPE).
         # Done after geometry/SLC/glacier are resolved per original sub-basin so
@@ -334,7 +403,7 @@ class HYPEGeoDataManager:
             )
             if bands_by_parent:
                 n_before = len(base_df)
-                base_df = self._build_banded_geodata(base_df, bands_by_parent)
+                base_df = self._build_banded_geodata(base_df, bands_by_parent, glacier_slc_cols)
                 self.logger.info(
                     "Elevation banding: expanded %d sub-basin(s) into %d "
                     "elevation-band sub-basins (elev range %.0f-%.0f m).",
@@ -342,11 +411,23 @@ class HYPEGeoDataManager:
                     base_df['elev_mean'].min(), base_df['elev_mean'].max(),
                 )
 
+        # 7c. Water land cover -> internal lake class; outlet lakes, keyed by the
+        # final (band) sub-basin ids before any shift
+        base_df, slc_df = self._apply_internal_lakes(base_df, slc_df)
+        base_df, slc_df = self._apply_outlet_lakes(base_df, slc_df, glacier_slc_cols)
+
         # 8. Handle ID shifting (HYPE requires IDs > 0)
         base_df = self._shift_ids_if_needed(base_df)
+        self._write_subid_map(base_df.pop('_orig_id'), base_df)
 
         # 9. Sort and save
         sorted_df = self.sort_geodata(base_df)
+        sorted_df = self.apply_river_length_overrides(sorted_df)
+        volume_correction = sorted_df.pop('_glacier_logvolcor') if '_glacier_logvolcor' in sorted_df else None
+        if groundwater_export_enabled(self.config):
+            if (sorted_df['subid'] == GROUNDWATER_OUT_OF_DOMAIN_SUBID).any():
+                raise ValidationError(f'subid {GROUNDWATER_OUT_OF_DOMAIN_SUBID} is reserved for groundwater export')
+            sorted_df['grwdown'] = GROUNDWATER_OUT_OF_DOMAIN_SUBID
         sorted_df.to_csv(self.output_path / 'GeoData.txt', sep='\t', index=False)
 
         # 9. Write ForcKey.txt (required for readobsid=y)
@@ -354,6 +435,15 @@ class HYPEGeoDataManager:
 
         # 10. Write GeoClass.txt
         self._write_geoclass(slc_df)
+
+        glacier_type = resolve_config_value(self.config, lambda: self.config.model.hype.glacier_type, None, 'HYPE_GLACIER_TYPE')
+        if glacier_type is not None:
+            glacier_cols = [f'SLC_{int(r.SLC)}' for r in slc_df.itertuples() if r.landcover == 15]
+            glacier_rows = sorted_df.loc[sorted_df[glacier_cols].sum(axis=1) > 0, ['subid']].copy()
+            glacier_rows['glactype'] = glacier_type
+            if volume_correction is not None:
+                glacier_rows['logvolcor'] = volume_correction.loc[glacier_rows.index]
+            glacier_rows.to_csv(self.output_path / 'GlacierData.txt', sep='\t', index=False)
 
         self.logger.debug("GeoData.txt, GeoClass.txt, and ForcKey.txt created successfully")
 
@@ -439,20 +529,27 @@ class HYPEGeoDataManager:
         if store_stats is not None:
             return store_stats
 
+        def index_rows(df: pd.DataFrame) -> pd.DataFrame:
+            idx_col = basin_id_col if basin_id_col in df.columns else ('ID' if 'ID' in df.columns else df.columns[0])
+            # Elevation-band intersections carry one row per HRU, all sharing the
+            # parent basin id. Key them by HRU (as the attributes store does) so
+            # band statistics are area-weighted to the parent, not read row-by-row.
+            if df[idx_col].duplicated().any():
+                hru_col = next((c for c in ('HRU_ID', 'hru_id', 'hruId', 'HRUID')
+                                if c in df.columns and not df[c].duplicated().any()), None)
+                if hru_col is not None:
+                    idx_col = hru_col
+            return df.set_index(idx_col)
+
         def find_data(pattern: str, fallback_shp_path: Optional[str] = None) -> Optional[pd.DataFrame]:
             files = list(gistool_output.glob(pattern))
             if files:
-                df = pd.read_csv(files[0])
-                # Be robust with index name
-                idx_col = basin_id_col if basin_id_col in df.columns else ('ID' if 'ID' in df.columns else df.columns[0])
-                return df.set_index(idx_col)
+                return index_rows(pd.read_csv(files[0]))
 
             if intersect_base_path and fallback_shp_path:
                 shp_files = list(Path(intersect_base_path).parent.glob(fallback_shp_path))
                 if shp_files:
-                    gdf = gpd.read_file(shp_files[0])
-                    idx_col = basin_id_col if basin_id_col in gdf.columns else ('ID' if 'ID' in gdf.columns else gdf.columns[0])
-                    return gdf.set_index(idx_col)
+                    return index_rows(gpd.read_file(shp_files[0]))
             return None
 
         soil = find_data('*stats_soil_classes.csv', 'with_soilgrids/*soilclass.shp')
@@ -513,10 +610,10 @@ class HYPEGeoDataManager:
         same intersection shapefiles the CSV/shapefile fallback reads.
         """
         try:
-            from symfluence.data.model_ready import open_canonical_attributes
+            from symfluence.core.modeling.model_ready import open_canonical_attributes
 
-            data_dir = self.config.get('SYMFLUENCE_DATA_DIR')
-            domain = self.config.get('DOMAIN_NAME')
+            data_dir = resolve_config_value(self.config, lambda: self.config.system.data_dir, None, 'SYMFLUENCE_DATA_DIR')
+            domain = resolve_config_value(self.config, lambda: self.config.domain.name, None, 'DOMAIN_NAME')
             if not data_dir or not domain:
                 return None
             project_dir = Path(data_dir) / f'domain_{domain}'
@@ -549,6 +646,29 @@ class HYPEGeoDataManager:
             self.logger.debug(
                 f"Could not load GIS stats from attributes store: {e}", exc_info=True)
             return None
+
+    @staticmethod
+    def _aggregate_band_stats(frame: pd.DataFrame, bands_by_parent: dict) -> pd.DataFrame:
+        """Area-weight HRU statistics to parents; preserve categorical soil IDs."""
+        ids = [int(b['hru_id']) for bands in bands_by_parent.values() for b in bands]
+        if not ids or set(frame.index) != set(ids):
+            return frame
+        rows = {}
+        for parent, bands in bands_by_parent.items():
+            selected = frame.loc[[int(b['hru_id']) for b in bands]]
+            weights = np.asarray([b['area_frac'] for b in bands], dtype=float)
+            if not np.isfinite(weights).all() or weights.sum() <= 0:
+                raise ValidationError('Invalid elevation-band areas for GIS aggregation')
+            weights /= weights.sum()
+            values = selected.select_dtypes(include=np.number)
+            row = values.mul(weights, axis=0).sum().to_dict()
+            if 'majority' in selected:
+                vote = pd.Series(weights).groupby(selected['majority'].to_numpy()).sum()
+                row['majority'] = vote.idxmax()
+            rows[parent] = row
+        result = pd.DataFrame.from_dict(rows, orient='index')
+        result.index.name = frame.index.name
+        return result
 
     def _process_slc(
         self,
@@ -609,11 +729,12 @@ class HYPEGeoDataManager:
             else:
                 soil_value = [1]
 
+            # HYPE requires soil types >= 1. Remap before building the set, or
+            # (lc, 0) and (lc, 1) become two SLC rows that both match the basin.
+            soil_value = [1 if int(s) == 0 else s for s in soil_value]
             combinations_set.update(product(lc_values, soil_value))
 
         slc_df = pd.DataFrame(list(combinations_set), columns=['landcover', 'soil'])
-        # HYPE requires soil types >= 1, so remap 0 to 1
-        slc_df['soil'] = slc_df['soil'].replace(0, 1)
         slc_df['SLC'] = range(1, len(slc_df) + 1)
 
         # Calculate SLC fractions for each basin
@@ -723,6 +844,7 @@ class HYPEGeoDataManager:
         self,
         base_df: pd.DataFrame,
         bands_by_parent: dict[int, list[dict[str, float]]],
+        glacier_slc_cols: list[str] | None = None,
     ) -> pd.DataFrame:
         """Expand each sub-basin into a vertical cascade of elevation bands.
 
@@ -737,8 +859,9 @@ class HYPEGeoDataManager:
           temperature/precipitation lapse — the point of banding).
         - ``glacier_fraction``: the parent's glacier *area* concentrated into the
           highest band(s), which is where alpine ice actually sits.
-        - SLC fractions are inherited from the parent (land partitioning is
-          unchanged; banding adds the elevation/routing dimension HYPE needs).
+        - With glacier SLC columns supplied, actual glacier classes follow the
+          redistributed ice area; non-glacier classes retain their relative shares.
+          Otherwise SLC fractions are inherited for backward compatibility.
         """
         mult = self._BAND_ID_MULTIPLIER
         # Use real HRU ids as sub-basin ids only when every band carries one.
@@ -750,26 +873,40 @@ class HYPEGeoDataManager:
             # rank is 1-based position by ascending elevation.
             return int(band['hru_id']) if use_hru_id else pid * mult + rank
 
-        # Each parent's outlet (lowest-elevation) band, for downstream routing.
+        def is_expanded(bands: list[dict[str, float]] | None) -> bool:
+            # A parent with too many bands for the id scheme stays lumped.
+            return bool(bands) and (use_hru_id or len(bands) < mult)
+
+        # Outlet (lowest-elevation) band of each parent that is actually
+        # expanded, for downstream routing. A parent that keeps its own row
+        # (no bands, or kept lumped) is routed to by its own subid.
+        parent_ids = {int(v) for v in base_df['subid']}
         parent_outlet: dict[int, int] = {}
         for pid, bands in bands_by_parent.items():
-            if bands:
+            if is_expanded(bands):
                 low = sorted(bands, key=lambda b: b['elev_mean'])[0]
                 parent_outlet[pid] = band_subid(pid, 1, low)
+
+        def downstream_subid(parent_maindown: int) -> int:
+            # Membership first: with 0-based ids, 0 can be a real parent. Band
+            # ids are parent*100+k (k >= 1), so 0 is unambiguous as the outlet.
+            if parent_maindown in parent_outlet:
+                return parent_outlet[parent_maindown]
+            return parent_maindown if parent_maindown in parent_ids else 0
 
         out_rows: list[dict[str, Any]] = []
         for _, prow in base_df.iterrows():
             pid = int(prow['subid'])
             bands = bands_by_parent.get(pid)
             if not bands:
-                out_rows.append(prow.to_dict())
+                out_rows.append(self._route_to_outlet_band(prow.to_dict(), parent_outlet))
                 continue
             n = len(bands)
-            if not use_hru_id and n >= mult:
+            if not is_expanded(bands):
                 self.logger.warning(
                     "Sub-basin %d has %d elevation bands (>= id multiplier %d); "
                     "keeping it lumped to avoid id collisions.", pid, n, mult)
-                out_rows.append(prow.to_dict())
+                out_rows.append(self._route_to_outlet_band(prow.to_dict(), parent_outlet))
                 continue
 
             bands_sorted = sorted(bands, key=lambda b: b['elev_mean'])
@@ -779,7 +916,10 @@ class HYPEGeoDataManager:
             subids = [band_subid(pid, k + 1, b) for k, b in enumerate(bands_sorted)]
 
             # Distribute the parent's glacier area from the top band downward.
-            remaining_glac = float(prow.get('glacier_fraction', 0.0)) * parent_area
+            parent_glacier_fraction = (float(prow[glacier_slc_cols].sum())
+                                       if glacier_slc_cols is not None
+                                       else float(prow.get('glacier_fraction', 0.0)))
+            remaining_glac = parent_glacier_fraction * parent_area
             band_glac = [0.0] * n
             for j in range(n - 1, -1, -1):
                 take = min(band_areas[j], remaining_glac)
@@ -794,8 +934,7 @@ class HYPEGeoDataManager:
                 row = prow.to_dict()
                 row['subid'] = subids[k]
                 if k == 0:
-                    row['maindown'] = (0 if parent_maindown <= 0
-                                       else parent_outlet.get(parent_maindown, 0))
+                    row['maindown'] = downstream_subid(parent_maindown)
                 else:
                     row['maindown'] = subids[k - 1]
                 row['grwdown'] = row['maindown']
@@ -803,6 +942,31 @@ class HYPEGeoDataManager:
                 row['elev_mean'] = band['elev_mean']
                 row['glacier_fraction'] = (
                     band_glac[k] / band_areas[k] if band_areas[k] > 0 else 0.0)
+                if resolve_config_value(
+                    self.config,
+                    lambda: self.config.model.hype.preserve_icecap_volume,
+                    dict_key='HYPE_PRESERVE_ICECAP_VOLUME',
+                ):
+                    if resolve_config_value(self.config, lambda: self.config.model.hype.glacier_type, None, 'HYPE_GLACIER_TYPE') != 1:
+                        raise ValidationError('HYPE_PRESERVE_ICECAP_VOLUME requires glacier type 1')
+                    # HYPE defaults: V = exp(logvolcor) * 1.701 * A**1.25.
+                    # Each band retains the parent's mean ice thickness; the
+                    # inverse area relationship consequently retains its area.
+                    row['_glacier_logvolcor'] = (
+                        0.25 * np.log(parent_glacier_fraction * parent_area / band_glac[k])
+                        if band_glac[k] > 0 else 0.0)
+                # HYPE consumes SLC fractions, not the glacier_fraction metadata.
+                # Redistribute actual glacier classes and preserve the relative
+                # shares of non-glacier classes, conserving every class's area.
+                if glacier_slc_cols:
+                    target = row['glacier_fraction']
+                    for col in (c for c in base_df.columns if c.startswith('SLC_')):
+                        if col in glacier_slc_cols:
+                            row[col] = (float(prow[col]) * target / parent_glacier_fraction
+                                        if parent_glacier_fraction > 0 else 0.0)
+                        else:
+                            row[col] = (float(prow[col]) * (1 - target) / (1 - parent_glacier_fraction)
+                                        if parent_glacier_fraction < 1 else 0.0)
                 # Full channel length only for the valley (outlet) band; internal
                 # band-to-band links are vertical, not channel reaches.
                 if k > 0:
@@ -817,30 +981,77 @@ class HYPEGeoDataManager:
                 result[col] = result[col].astype(int)
         return result
 
+    @staticmethod
+    def _route_to_outlet_band(row: dict[str, Any], parent_outlet: dict[int, int]) -> dict[str, Any]:
+        """Point an unexpanded sub-basin at its downstream parent's outlet band.
+
+        The downstream parent's own subid no longer exists once it has been
+        expanded into bands.
+        """
+        for col in ('maindown', 'grwdown'):
+            if col in row and int(row[col]) in parent_outlet:
+                row[col] = parent_outlet[int(row[col])]
+        return row
+
+    # Internal "drains out of the model" marker used before ids are final. It
+    # cannot collide with a real sub-basin id, unlike 0 when ids are 0-based.
+    _OUTLET = -1
+
     def _shift_ids_if_needed(self, base_df: pd.DataFrame) -> pd.DataFrame:
         """
-        Shift IDs if they start from 0 (HYPE requires > 0).
+        Shift IDs if they start from 0 (HYPE requires > 0) and write outlets as 0.
+
+        Links are resolved against the pre-shift ids: a maindown/grwdown that
+        names an existing *other* sub-basin is a real link (shifted with it);
+        anything else (the -1 outlet marker, a self-reference, an unknown id)
+        is an outlet and becomes 0. grwdown keeps its out-of-domain code.
 
         Note: HYPEForcingProcessor also shifts forcing IDs, so this must be consistent.
         """
-        if base_df['subid'].min() == 0:
+        shift = 1 if base_df['subid'].min() == 0 else 0
+        if shift:
             self.logger.debug("Shifting subids +1 for HYPE compatibility (0-based to 1-based)")
 
-            # Get original IDs for checking connectivity
-            original_ids = set(base_df['subid'])
+        original_ids = set(base_df['subid'])
+        own = base_df['subid']
 
-            # Shift subids
-            base_df['subid'] = base_df['subid'] + 1
+        def relink(col: str, keep_special: bool) -> None:
+            vals = base_df[col]
+            linked = vals.isin(original_ids) & (vals != own)
+            out = vals.where(~linked, vals + shift)
+            outlet = ~linked
+            if keep_special:
+                # e.g. GROUNDWATER_OUT_OF_DOMAIN_SUBID must survive as-is
+                outlet &= (vals <= 0) | (vals == own)
+            base_df[col] = out.where(~outlet, 0)
 
-            # Update maindown: map valid connections to shifted ID, set others (outlets) to 0
-            def update_downstream(val):
-                if val in original_ids:
-                    return val + 1
-                return 0  # Outlet
-
-            base_df['maindown'] = base_df['maindown'].apply(update_downstream)
-
+        relink('maindown', keep_special=False)
+        # The regional groundwater target is an id too; left unshifted it
+        # points each sub-basin at itself (or at a non-existent id).
+        if 'grwdown' in base_df.columns:
+            relink('grwdown', keep_special=True)
+        base_df['subid'] = base_df['subid'] + shift
         return base_df
+
+    SUBID_MAP_FILE = 'subid_map.csv'
+
+    def _write_subid_map(self, orig_ids: pd.Series, base_df: pd.DataFrame) -> None:
+        """Write original sub-basin id -> HYPE outlet subid.
+
+        HYPE subids differ from the input ids after the 0-based shift (+1) and
+        elevation banding (a parent becomes several band subids). Each original
+        id maps to the subid where its water leaves: the row whose maindown is
+        outside its own group.
+        """
+        rows = []
+        frame = pd.DataFrame({'orig': orig_ids.astype(int), 'subid': base_df['subid'].astype(int),
+                              'maindown': base_df['maindown'].astype(int)})
+        for orig, group in frame.groupby('orig'):
+            members = set(group['subid'])
+            outlet = group.loc[~group['maindown'].isin(members), 'subid']
+            rows.append((orig, int(outlet.iloc[0] if len(outlet) else group['subid'].iloc[0])))
+        pd.DataFrame(rows, columns=['original_id', 'hype_subid']).to_csv(
+            self.output_path / self.SUBID_MAP_FILE, index=False)
 
     def _write_forckey(self, sorted_df: pd.DataFrame) -> None:
         """
@@ -946,19 +1157,166 @@ class HYPEGeoDataManager:
             self.logger.error(f"Error during topological sorting: {str(e)}", exc_info=True)
             return geodata
 
+    def apply_river_length_overrides(self, geodata: pd.DataFrame) -> pd.DataFrame:
+        """Apply explicit, validated reach lengths to final model subbasin IDs."""
+        overrides = resolve_config_value(self.config, lambda: self.config.model.hype.river_length_overrides, None, 'HYPE_RIVER_LENGTH_OVERRIDES') or {}
+        result = geodata.copy()
+        for subid, length in overrides.items():
+            if not np.isfinite(length) or length <= 0:
+                raise ValidationError('HYPE river length overrides must be finite and positive')
+            mask = result.subid == int(subid)
+            if mask.sum() != 1:
+                raise ValidationError(f'River length override subid {subid} does not identify one subbasin')
+            result.loc[mask, 'rivlen'] = float(length)
+        return result
+
+    def _apply_internal_lakes(self, base_df: pd.DataFrame,
+                              slc_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Model water land cover as HYPE's internal lake class (class model 2).
+
+        As a land class, water (HYPE_LAKE_LANDUSE, default IGBP 17) has soil
+        layers and land-use snow/ET parameters; as an ilake, precipitation falls
+        on the lake, it evaporates at potential rate and drains through the
+        ilake rating curve. HYPE allows one ilake class per model, so every water
+        SLC's fraction is moved into the first water SLC, which becomes the
+        ilake; the other water SLCs stay in GeoClass with zero area (keeping the
+        SLC numbering). par.txt gets gldepi/gicatch/gratk/gratp from
+        HYPEConfigManager when GeoClass has an ilake. Off with
+        HYPE_WATER_AS_ILAKE: false.
+        """
+        if not resolve_config_value(self.config, lambda: self.config.model.hype.water_as_ilake, True, 'HYPE_WATER_AS_ILAKE'):
+            return base_df, slc_df
+        water_lu = int(resolve_config_value(self.config, lambda: self.config.model.hype.lake_landuse, 17, 'HYPE_LAKE_LANDUSE'))
+        rows = slc_df[slc_df['landcover'] == water_lu]
+        cols = [f'SLC_{int(slc)}' for slc in rows['SLC'] if f'SLC_{int(slc)}' in base_df.columns]
+        if not cols or not (base_df[cols].sum(axis=1) > 0).any():
+            return base_df, slc_df
+        base_df, slc_df = base_df.copy(), slc_df.copy()
+        base_df[cols[0]] = base_df[cols].sum(axis=1)
+        base_df[cols[1:]] = 0.0
+        if 'special' not in slc_df:
+            slc_df['special'] = np.nan
+        slc_df.loc[slc_df['SLC'] == int(cols[0].split('_')[1]), 'special'] = ILAKE_CLASS_MODEL
+        n = int((base_df[cols[0]] > 0).sum())
+        self.logger.info(f"HYPE internal lakes: water land cover in {n} sub-basin(s) modelled as ilake class {cols[0]}")
+        return base_df, slc_df
+
+    def _find_slope_raster(self) -> Optional[Path]:
+        """DEM slope raster (degrees) written by the elevation attribute processor."""
+        data_dir = resolve_config_value(self.config, lambda: self.config.system.data_dir, None, 'SYMFLUENCE_DATA_DIR')
+        domain = resolve_config_value(self.config, lambda: self.config.domain.name, None, 'DOMAIN_NAME')
+        candidates = []
+        if data_dir and domain:
+            candidates.append(Path(data_dir) / f'domain_{domain}' / 'attributes' / 'elevation' / 'slope')
+        # output_path is <project>/settings/HYPE
+        candidates.append(self.output_path.parent.parent / 'attributes' / 'elevation' / 'slope')
+        for folder in candidates:
+            files = sorted(folder.glob('*_slope.tif')) if folder.is_dir() else []
+            if files:
+                return files[0]
+        return None
+
+    def _apply_land_slope(self, base_df: pd.DataFrame, cat: gpd.GeoDataFrame, basin_id_col: str) -> None:
+        """Set slope_mean to each sub-basin's mean land slope (%) from the DEM slope raster.
+
+        Per-pixel 100*tan(slope) is averaged inside each catchment polygon. Basins
+        without raster coverage (or no raster at all) keep the river-slope fallback.
+        """
+        raster = self._find_slope_raster()
+        if raster is None or basin_id_col not in cat.columns:
+            self.logger.warning(
+                "HYPE slope_mean: no DEM slope raster (attributes/elevation/slope/*_slope.tif); "
+                "using river slope x 100 as the sub-basin slope (%)")
+            return
+        try:
+            import rasterio
+            from rasterio.mask import mask as rio_mask
+        except ImportError:
+            self.logger.warning("HYPE slope_mean: rasterio unavailable; using river slope x 100")
+            return
+        slopes: dict = {}
+        with rasterio.open(raster) as src:
+            shapes = cat.to_crs(src.crs) if cat.crs is not None and src.crs is not None else cat
+            for basin_id, geom in zip(shapes[basin_id_col], shapes.geometry):
+                if geom is None or geom.is_empty:
+                    continue
+                try:
+                    data, _ = rio_mask(src, [geom], crop=True, filled=False, all_touched=True)
+                except ValueError:  # polygon outside the raster
+                    continue
+                deg = np.ma.masked_invalid(data[0].astype(float))
+                deg = np.ma.masked_outside(deg, 0.0, 89.9)
+                if deg.count():
+                    slopes[basin_id] = float(np.ma.mean(100.0 * np.tan(np.radians(deg))))
+        if not slopes:
+            self.logger.warning(f"HYPE slope_mean: {raster.name} does not cover the sub-basins; using river slope x 100")
+            return
+        mapped = base_df['subid'].map(slopes)
+        if mapped.isna().all() and len(cat) == len(base_df):
+            # Same fallback as the catchment-property join: ids differ, rows align
+            mapped = pd.Series([slopes.get(b) for b in cat[basin_id_col]], index=base_df.index, dtype=float)
+        base_df['slope_mean'] = mapped.fillna(base_df['slope_mean'])
+        self.logger.info(f"HYPE slope_mean from {raster.name}: {int(mapped.notna().sum())}/{len(base_df)} sub-basins")
+
+    def _apply_outlet_lakes(self, base_df: pd.DataFrame, slc_df: pd.DataFrame,
+                            glacier_slc_cols: list[str]) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Outlet lakes (HYPE class model 1) in the sub-basins listed in HYPE_OUTLET_LAKES.
+
+        ``HYPE_OUTLET_LAKES`` maps sub-basin id -> ``{depth: mean depth (m), fraction: lake share of the
+        sub-basin (default 1)}``. One lake class (land use HYPE_LAKE_LANDUSE, default 17 = water) is added to
+        GeoClass; in each listed sub-basin it takes ``fraction`` and the other classes are scaled by
+        ``1 - fraction``. GeoData gains ``lake_depth`` (0 elsewhere). The outflow uses HYPE's general rating
+        curve (gratk, gratp; written to par.txt by HYPEConfigManager).
+        """
+        lakes = resolve_config_value(self.config, lambda: self.config.model.hype.outlet_lakes, None, 'HYPE_OUTLET_LAKES')
+        if not lakes:
+            return base_df, slc_df
+        slc = int(slc_df['SLC'].max()) + 1
+        lake_row = {'landcover': int(resolve_config_value(
+            self.config,
+            lambda: self.config.model.hype.lake_landuse,
+            dict_key='HYPE_LAKE_LANDUSE',
+        )), 'soil': 1, 'SLC': slc,
+                    'special': OLAKE_CLASS_MODEL}
+        slc_df = pd.concat([slc_df, pd.DataFrame([lake_row])], ignore_index=True)
+        land_cols = [c for c in base_df.columns if c.startswith('SLC_')]
+        col = f'SLC_{slc}'
+        base_df = base_df.copy()
+        base_df[col] = 0.0
+        base_df['lake_depth'] = 0.0
+        for key, spec in lakes.items():
+            subid, spec = int(key), dict(spec or {})
+            depth, frac = float(spec.get('depth', 0.0)), float(spec.get('fraction', 1.0))
+            if not depth > 0 or not 0 < frac <= 1:
+                raise ValidationError(f'HYPE outlet lake {subid}: depth must be > 0 and fraction in (0, 1]')
+            mask = base_df['subid'] == subid
+            if mask.sum() != 1:
+                raise ValidationError(f'HYPE outlet lake subid {subid} does not identify one sub-basin')
+            base_df.loc[mask, land_cols] = base_df.loc[mask, land_cols] * (1.0 - frac)
+            base_df.loc[mask, col] = frac
+            base_df.loc[mask, 'lake_depth'] = depth
+        base_df['glacier_fraction'] = base_df[glacier_slc_cols].sum(axis=1) if glacier_slc_cols else 0.0
+        self.logger.info(f"HYPE outlet lakes in sub-basins {sorted(int(k) for k in lakes)} (class SLC_{slc})")
+        return base_df, slc_df
+
     def _write_geoclass(self, slc_df: pd.DataFrame) -> None:
         """Write GeoClass.txt file with full metadata and specific formatting."""
         combination = slc_df.copy()
+        # Explicit class models (e.g. outlet lakes) win; otherwise glacier land cover -> glacier_model
+        rule = combination['landcover'].apply(lambda x: 3 if x == 15 else 0)
+        special = combination['special'].fillna(rule) if 'special' in combination else rule
         combination = combination.rename(columns={'landcover': 'LULC', 'soil': 'SOIL TYPE'})
         combination = combination[['SLC', 'LULC', 'SOIL TYPE']]
 
         combination['Main crop cropid'] = 0
         combination['Second crop cropid'] = 0
         combination['Crop rotation group'] = 0
-        combination['Vegetation type'] = 1
-        # IGBP 15 (Snow/Ice) → HYPE glacier class (special code 2)
-        combination['Special class code'] = combination['LULC'].apply(lambda x: 2 if x == 15 else 0)
-        soil_depths = self.config.get('HYPE_SOIL_LAYER_DEPTHS')
+        # HYPE vegetation types: 1 open, 2 forest, 3 water (lake classes should be water)
+        water_lu = int(resolve_config_value(self.config, lambda: self.config.model.hype.lake_landuse, 17, 'HYPE_LAKE_LANDUSE'))
+        combination['Vegetation type'] = np.where(combination['LULC'] == water_lu, 3, 1)
+        # HYPE class models: 1 outlet lake, 2 internal lake, 3 glacier (modvar.f90)
+        combination['Special class code'] = special.astype(int).to_numpy()
+        soil_depths = resolve_config_value(self.config, lambda: self.config.model.hype.soil_layer_depths, None, 'HYPE_SOIL_LAYER_DEPTHS')
         if soil_depths and len(soil_depths) == 3:
             d1, d2, d3 = [float(d) for d in soil_depths]
         else:
@@ -970,13 +1328,25 @@ class HYPEGeoDataManager:
         combination['Soil layer depth 2'] = d2
         combination['Soil layer depth 3'] = d3
 
-        with open(self.output_path / 'GeoClass.txt', 'w', encoding='utf-8') as f:
+        # newline='' + an explicit lineterminator, or this file is silently
+        # corrupt on Windows. Without newline='', pandas writes os.linesep
+        # ('\r\n' here) and Python's text layer translates the '\n' again, so
+        # every data row ends '\r\r\n' while the f.write header ends '\r\n'.
+        # HYPE then parses only the header, reports nclass=1, and skips the
+        # remaining land classes with "slc larger than nclass skipped" — on
+        # this catchment that silently removed 85% of the area from runoff
+        # generation and collapsed every calibration score to ~0.
+        # Pinning '\n' also makes the file byte-identical across platforms,
+        # which a reproduction campaign depends on.
+        with open(self.output_path / 'GeoClass.txt', 'w', encoding='utf-8',
+                  newline='') as f:
             f.write(
                 "!          SLC\tLULC\tSOIL TYPE\tMain crop cropid\tSecond crop cropid\t"
                 "Crop rotation group\tVegetation type\tSpecial class code\tTile depth\t"
                 "Stream depth\tNumber of soil layers\tSoil layer depth 1\tSoil layer depth 2\t"
                 "Soil layer depth 3 \n"
             )
-            combination.to_csv(f, sep='\t', index=False, header=False)
+            combination.to_csv(f, sep='\t', index=False, header=False,
+                               lineterminator='\n')
 
         self.logger.debug("GeoClass.txt created")

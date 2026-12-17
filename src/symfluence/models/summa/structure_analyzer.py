@@ -21,8 +21,8 @@ import pandas as pd
 import xarray as xr
 
 from symfluence.core.exceptions import ConfigValidationError, FileOperationError, ModelExecutionError
-from symfluence.evaluation.metrics import kge, kge_prime, mae, nse, rmse
-from symfluence.evaluation.structure_ensemble import BaseStructureEnsembleAnalyzer
+from symfluence.core.metrics import kge, kge_prime, mae, nse, rmse
+from symfluence.core.modeling.structure_ensemble import BaseStructureEnsembleAnalyzer
 
 # Import MizuRouteRunner at module level for test mocking,
 # but still use lazy loading in the property to avoid circular imports
@@ -68,7 +68,7 @@ class SummaStructureAnalyzer(BaseStructureEnsembleAnalyzer):
             True if routing is needed, False otherwise
         """
         if self._routing_needed is None:
-            from symfluence.models.utilities.routing_decider import RoutingDecider
+            from symfluence.core.modeling.utilities.routing_decider import RoutingDecider
             decider = RoutingDecider()
             settings_dir = self.project_dir / "settings" / "SUMMA"
             self._routing_needed = decider.needs_routing(
@@ -183,7 +183,7 @@ class SummaStructureAnalyzer(BaseStructureEnsembleAnalyzer):
 
     def _calculate_evaluator_metrics(self, opt_target: str) -> Dict[str, float]:
         """Delegate metric calculation to the appropriate evaluator."""
-        from symfluence.evaluation.registry import EvaluationRegistry
+        from symfluence.core.modeling.evaluation_registry import EvaluationRegistry
 
         target_to_family = {
             'swe': 'SNOW', 'sca': 'SNOW', 'snow_depth': 'SNOW', 'snow': 'SNOW',
@@ -204,7 +204,7 @@ class SummaStructureAnalyzer(BaseStructureEnsembleAnalyzer):
             )
             return {'kge': np.nan, 'kgep': np.nan, 'nse': np.nan, 'mae': np.nan, 'rmse': np.nan}
 
-        sim_dir = self.project_dir / 'simulations' / self.experiment_id / 'SUMMA'
+        sim_dir = self.get_simulation_dir('SUMMA')
         result = evaluator.calculate_metrics(
             sim=sim_dir, calibration_only=False,
         )
@@ -332,7 +332,7 @@ class SummaStructureAnalyzer(BaseStructureEnsembleAnalyzer):
     def _read_summa_native_series(self) -> pd.Series:
         """Fallback: build a m³/s streamflow series from SUMMA's own
         ``averageRoutedRunoff`` (m/s) scaled by HRU area."""
-        summa_dir = self.project_dir / 'simulations' / self.experiment_id / 'SUMMA'
+        summa_dir = self.get_simulation_dir('SUMMA')
         candidates = sorted(summa_dir.glob(f"{self.experiment_id}*.nc"))
         candidates = [p for p in candidates if 'day' not in p.stem]
         if not candidates:
@@ -371,4 +371,4 @@ class SummaStructureAnalyzer(BaseStructureEnsembleAnalyzer):
             )
 
         series_cms.index = pd.to_datetime(series_cms.index).round(freq='h')
-        return series_cms
+        return pd.Series(series_cms)

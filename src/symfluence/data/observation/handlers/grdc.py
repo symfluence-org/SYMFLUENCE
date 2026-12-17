@@ -40,7 +40,7 @@ class GRDCHandler(BaseObservationHandler):
         """Acquire GRDC data via cloud acquisition."""
         grdc_dir = Path(self._get_config_value(lambda: None, default=self.project_observations_dir / "streamflow" / "grdc", dict_key='GRDC_DATA_DIR'))
 
-        force_download = self._get_config_value(lambda: self.config.data.force_download, default=False)
+        force_download = self._get_config_value(lambda: self.config.data.force_download, dict_key='FORCE_DOWNLOAD')
         has_files = grdc_dir.exists() and any(grdc_dir.glob("grdc_*.csv"))
 
         if not has_files or force_download:
@@ -177,8 +177,9 @@ class GRDCHandler(BaseObservationHandler):
                 self.logger.warning(f"Cannot identify date column in {csv_file}")
                 return None
 
-        # Parse dates if string
-        if df['date'].dtype == 'object':
+        # Parse dates unless already datetime (strings are ``object`` on
+        # pandas 2 and ``str`` on pandas 3)
+        if not pd.api.types.is_datetime64_any_dtype(df['date']):
             df['date'] = pd.to_datetime(df['date'])
 
         # Set index

@@ -1,5 +1,5 @@
 recursive-include src/symfluence/resources *
+recursive-include src/symfluence/models *.sh
 include README.md
 include LICENSE
-include requirements.txt
 recursive-include examples *

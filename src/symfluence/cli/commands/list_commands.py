@@ -12,7 +12,7 @@ from __future__ import annotations
 from argparse import Namespace
 
 from ..exit_codes import ExitCode
-from .base import BaseCommand, cli_exception_handler
+from .base import BaseCommand, cli_exception_handler, supports_dry_run
 
 # Catalog kinds, in display order. Values are the CLI tokens.
 LIST_KINDS = [
@@ -23,11 +23,18 @@ LIST_KINDS = [
 
 def _catalog() -> dict[str, list[str]]:
     """Build the live catalog from the registry + config schema (lazy imports)."""
+    from symfluence.core.calibration.optimizers.algorithms import list_algorithms
     from symfluence.core.config.canonical_mappings import FLAT_TO_NESTED_MAP
     from symfluence.core.registries import R
-    from symfluence.optimization.optimizers.algorithms import list_algorithms
     from symfluence.resources import list_config_templates
     from symfluence.workflow_steps import WORKFLOW_STEP_ITEMS
+
+    # Presets register as a side effect of importing each package's
+    # ``init_preset`` module, which packages declare rather than the framework
+    # discovering on disk. A plain ``R.presets.keys()`` therefore reported zero
+    # presets even though ``symfluence init --preset fuse-basic`` worked --
+    # listing is exactly the consumer that must drain the declarations first.
+    R.presets.load_modules()
 
     return {
         'models': sorted(R.runners.keys()),
@@ -47,6 +54,7 @@ class ListCommands(BaseCommand):
     """Handler for `symfluence list [KIND]`."""
 
     @staticmethod
+    @supports_dry_run
     @cli_exception_handler
     def list_items(args: Namespace) -> int:
         """

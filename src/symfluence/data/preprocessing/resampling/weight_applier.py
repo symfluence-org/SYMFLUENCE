@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import os
 import shutil
 import time
 import uuid
@@ -64,6 +65,11 @@ class RemappingWeightApplier(ConfigMixin):
         self.cached_target_shp_wgs84: Optional[Path] = None
         self.cached_hru_field: Optional[str] = None
 
+        # Elevation corrections of the ``lapse`` section (set by the resampler;
+        # None or inactive leaves remapped files untouched).
+        self.elevation_corrections = None
+        self._elevation_differences: dict = {}
+
     def set_shapefile_cache(
         self,
         target_shp_wgs84: Path,
@@ -80,12 +86,35 @@ class RemappingWeightApplier(ConfigMixin):
         self.cached_hru_field = hru_field
         self.logger.debug(f"Cached shapefile: {target_shp_wgs84}, HRU field: {hru_field}")
 
+    def _apply_elevation_corrections(self, temp_dir: Path, remap_file: Path) -> None:
+        """Apply the active ``lapse`` corrections to the staged remapped file(s)."""
+        settings = self.elevation_corrections
+        if settings is None or not settings.active:
+            return
+        from .elevation_correction import (
+            apply_elevation_corrections,
+            find_intersection_table,
+            hru_elevation_differences,
+        )
+        key = str(remap_file)
+        if key not in self._elevation_differences:
+            hru_field = self.cached_hru_field or self._get_config_value(
+                lambda: self.config.paths.catchment_hruid,
+                dict_key='CATCHMENT_SHP_HRUID',
+            )
+            self._elevation_differences[key] = hru_elevation_differences(
+                find_intersection_table(remap_file), hru_field, self.logger)
+        for candidate in temp_dir.glob('*.nc'):
+            apply_elevation_corrections(
+                candidate, self._elevation_differences[key], settings, self.logger)
+
     def apply_weights(
         self,
         file: Path,
         remap_file: Path,
         output_file: Path,
-        worker_id: Optional[int] = None
+        worker_id: Optional[int] = None,
+        overwrite: bool = False,
     ) -> bool:
         """
         Apply pre-computed remapping weights to a forcing file.
@@ -95,6 +124,10 @@ class RemappingWeightApplier(ConfigMixin):
             remap_file: Path to pre-computed remapping weights CSV
             output_file: Path for output file
             worker_id: Optional worker ID for logging
+            overwrite: Republish *output_file* even when it already exists.
+                Callers that have already judged the existing output stale
+                (``FileProcessor.filter_processed_files``) set this; the
+                existing file is replaced by an atomic rename, never unlinked.
 
         Returns:
             bool: True if successful, False otherwise
@@ -103,8 +136,16 @@ class RemappingWeightApplier(ConfigMixin):
         worker_str = f"Worker {worker_id}: " if worker_id is not None else ""
 
         try:
+            from .grid_identity import grid_signature, output_matches, read_manifest
+            manifest = read_manifest(remap_file)
+            if manifest:
+                actual = grid_signature(file, manifest['coordinate_names'])
+                if actual != manifest['grid_signature']:
+                    raise ValueError(f'Remapping weights do not match coordinates of {file}')
+                overwrite = overwrite or not output_matches(output_file, manifest['signature'])
+
             # Check if output already exists
-            if output_file.exists():
+            if output_file.exists() and not overwrite:
                 file_size = output_file.stat().st_size
                 if file_size > 1000:
                     self.logger.debug(f"{worker_str}Output already exists: {file.name}")
@@ -133,7 +174,16 @@ class RemappingWeightApplier(ConfigMixin):
                 if 'empty' in stdout.lower() or 'empty' in stderr.lower():
                     self.logger.warning(f"{worker_str}EASYMORE reported 'empty' for {file.name}")
 
-                # Find and move output file
+                # Elevation corrections and provenance go onto the staged file,
+                # before atomic publication, never afterward.
+                self._apply_elevation_corrections(temp_dir, remap_file)
+                if manifest:
+                    from netCDF4 import Dataset
+
+                    from .grid_identity import ATTRIBUTE
+                    for candidate in temp_dir.glob('*.nc'):
+                        with Dataset(candidate, 'a') as nc:
+                            nc.setncattr(ATTRIBUTE, manifest['signature'])
                 success = self._move_output_file(temp_dir, output_file, file, worker_str)
                 if not success:
                     return False
@@ -405,14 +455,21 @@ class RemappingWeightApplier(ConfigMixin):
             # Ensure output directory exists
             self.output_dir.mkdir(parents=True, exist_ok=True)
 
-            # Move to final location
-            shutil.move(str(temp_output), str(output_file))
-            self.logger.debug(f"{worker_str}Moved {temp_output.name} to {output_file.name}")
+            # Publish atomically. The remapped forcing is shared by every model
+            # on this domain, so a reader must see either the complete previous
+            # file or the complete new one — never a partial write and never a
+            # gap. os.replace is atomic within a filesystem; the fallback stages
+            # the copy *inside the destination directory* before renaming, so it
+            # is atomic across filesystems too.
+            try:
+                os.replace(str(temp_output), str(output_file))
+            except OSError:
+                staged = output_file.with_name(f"{output_file.name}.staging.{os.getpid()}")
+                shutil.copy2(str(temp_output), str(staged))
+                os.replace(str(staged), str(output_file))
+            self.logger.debug(f"{worker_str}Published {temp_output.name} as {output_file.name}")
             return True
 
-        elif output_file.exists():
-            self.logger.debug(f"{worker_str}Output file already exists: {output_file.name}")
-            return True
         else:
             self.logger.error(
                 f"{worker_str}EASYMORE created NO valid output files for input {input_file.name}. "

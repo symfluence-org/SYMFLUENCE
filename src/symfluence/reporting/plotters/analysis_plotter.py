@@ -40,23 +40,23 @@ class AnalysisPlotter(BasePlotter):
     @property
     def _scatter_panel(self) -> ScatterPanel:
         """Lazy-loaded scatter panel."""
-        if not hasattr(self, '__scatter_panel'):
-            self.__scatter_panel = ScatterPanel(self.plot_config, self.logger)
-        return self.__scatter_panel
+        if getattr(self, '_cached_scatter_panel', None) is None:
+            self._cached_scatter_panel = ScatterPanel(self.plot_config, self.logger)
+        return self._cached_scatter_panel
 
     @property
     def _fdc_panel(self) -> FDCPanel:
         """Lazy-loaded FDC panel."""
-        if not hasattr(self, '__fdc_panel'):
-            self.__fdc_panel = FDCPanel(self.plot_config, self.logger)
-        return self.__fdc_panel
+        if getattr(self, '_cached_fdc_panel', None) is None:
+            self._cached_fdc_panel = FDCPanel(self.plot_config, self.logger)
+        return self._cached_fdc_panel
 
     @property
     def _ts_panel(self) -> TimeSeriesPanel:
         """Lazy-loaded time series panel."""
-        if not hasattr(self, '__ts_panel'):
-            self.__ts_panel = TimeSeriesPanel(self.plot_config, self.logger)
-        return self.__ts_panel
+        if getattr(self, '_cached_ts_panel', None) is None:
+            self._cached_ts_panel = TimeSeriesPanel(self.plot_config, self.logger)
+        return self._cached_ts_panel
 
     # -------------------------------------------------------------------------
     # Plotting methods
@@ -656,7 +656,7 @@ class AnalysisPlotter(BasePlotter):
         # Find SWE column
         swe_col = None
         for col in df.columns:
-            if col.lower() in ('swe', 'snw', 'snow_water_equivalent'):
+            if col.lower() in ('swe', 'swe_mm', 'swe_in', 'snw', 'snow_water_equivalent'):
                 swe_col = col
                 break
         if swe_col is None:
@@ -670,9 +670,9 @@ class AnalysisPlotter(BasePlotter):
 
         obs_series = df[swe_col].astype(float)
 
-        return UnitConverter.swe_inches_to_mm(
+        return UnitConverter.swe_series_to_mm(
             obs_series,
-            auto_detect=True,
+            swe_col,
             logger=self.logger,
         )
 
@@ -862,7 +862,7 @@ class AnalysisPlotter(BasePlotter):
         }
 
         if summa_file is None:
-            summa_file = self.project_dir / "simulations" / experiment_id / "SUMMA" / f"{experiment_id}_day.nc"
+            summa_file = self.get_simulation_dir('SUMMA', experiment_id) / f"{experiment_id}_day.nc"
         if not summa_file.exists():
             return {}
 

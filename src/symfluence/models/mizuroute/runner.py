@@ -10,16 +10,27 @@ Refactored to use the Unified Model Execution Framework.
 from __future__ import annotations
 
 import logging
-import traceback
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-import numpy as np
 import pandas as pd
 
 from symfluence.core.exceptions import ModelExecutionError, symfluence_error_handler
+from symfluence.core.modeling.base import BaseModelRunner
+from symfluence.core.modeling.utilities.runoff_loader import (
+    MODEL_CONFIGS,
+    normalize_cf_time_units,
+    resolve_runoff_file,
+    round_time_stamps,
+)
+from symfluence.core.modeling.utilities.runoff_loader import (
+    fix_time_precision as shared_fix_time_precision,
+)
 from symfluence.core.registries import R
-from symfluence.models.base import BaseModelRunner
+
+#: Slack for filesystems that store whole-second modification times.
+_MTIME_TOLERANCE_S = 1.0
 
 
 @R.runners.add('MIZUROUTE', runner_method='run_mizuroute')
@@ -53,6 +64,35 @@ class MizuRouteRunner(BaseModelRunner):  # type: ignore[misc]
         """MizuRoute creates directories on-demand."""
         return False
 
+    @staticmethod
+    def _normalize_time_units(units: str) -> str:
+        """Keep the same CF epoch while spelling it for the Fortran parser."""
+        return normalize_cf_time_units(units)
+
+    @staticmethod
+    def _validate_routing_output(log_path: Path, output_path: Path, run_started: float) -> None:
+        """Require output written by *this* run.
+
+        Fortran STOP may return zero after fatal initialization errors, and
+        the output directory usually still holds the previous run's files, so
+        neither the exit status nor "some .nc exists" is evidence of a routed
+        result. ``run_started`` is ``time.time()`` taken before launch.
+        """
+        if 'FATAL ERROR' in log_path.read_text(errors='replace').upper():
+            raise ModelExecutionError(f'mizuRoute reported a fatal error; see {log_path}')
+        outputs = list(output_path.glob('*.nc'))
+        if not outputs:
+            raise ModelExecutionError(f'mizuRoute produced no NetCDF output in {output_path}')
+        # Whole-second mtimes on some filesystems: allow the truncation.
+        fresh = [f for f in outputs if f.stat().st_mtime >= run_started - _MTIME_TOLERANCE_S]
+        if not fresh:
+            newest = max(outputs, key=lambda f: f.stat().st_mtime)
+            raise ModelExecutionError(
+                f'mizuRoute wrote no NetCDF output during this run: the newest '
+                f'file in {output_path} ({newest.name}) predates the run start. '
+                f'Refusing to treat stale output as the result; see {log_path}'
+            )
+
     def _get_time_rounding_freq(self) -> Optional[str]:
         """Get time rounding frequency from config.
 
@@ -60,11 +100,35 @@ class MizuRouteRunner(BaseModelRunner):  # type: ignore[misc]
             Rounding frequency string (e.g., 'h', 'min', 's') or None if disabled.
         """
         freq = self._get_config_value(
-            lambda: self.config.model.mizuroute.time_rounding_freq, default='h'
+            lambda: self.config.model.mizuroute.time_rounding_freq,
+            dict_key='MIZUROUTE_TIME_ROUNDING_FREQ',
         )
         if freq and freq.lower() == 'none':
             return None
         return freq
+
+    def _times_misaligned(self, stamps) -> bool:
+        """Whether ANY timestamp is off the rounding grid.
+
+        SUMMA writes times computed from Julian days, so later steps can carry
+        microsecond jitter even when the first is exact. mizuRoute derives the
+        runoff step from the first two times and then needs the last step to
+        end exactly at <sim_end>; a 3599.99998 s step fails there with
+        "index of idxFront lower than idxEnd".
+        """
+        freq = self._get_time_rounding_freq()
+        if not freq:
+            return False
+        stamps = pd.DatetimeIndex(stamps)
+        return bool((stamps != self._round_stamps(stamps, freq)).any())
+
+    def _round_stamps(self, stamps, freq):
+        """Round *stamps* to *freq*, or to whole seconds if that would merge steps.
+
+        Thin wrapper: the rule lives in runoff_loader.round_time_stamps, the
+        one implementation every routing model uses.
+        """
+        return round_time_stamps(pd.DatetimeIndex(stamps), freq)
 
     def fix_time_precision(self) -> Optional[Path]:
         """
@@ -77,9 +141,7 @@ class MizuRouteRunner(BaseModelRunner):  # type: ignore[misc]
         """
         # Determine which model's output to process
         models_raw = self.hydrological_model or ''
-        mizu_from = self._get_config_value(
-            lambda: self.config.model.mizuroute.from_model, default=''
-        )
+        mizu_from = self._get_config_value(lambda: self.config.model.mizuroute.from_model, dict_key='MIZU_FROM_MODEL')
 
         # Combine models and filter out 'DEFAULT' or empty strings
         all_models = f"{models_raw},{mizu_from}".split(',')
@@ -90,289 +152,77 @@ class MizuRouteRunner(BaseModelRunner):  # type: ignore[misc]
 
         self.logger.debug(f"Detected active models for time precision fix: {active_models}")
 
-        # For FUSE, check if it has already converted its output
-        if 'FUSE' in active_models:
-            self.logger.info("Fixing FUSE time precision for mizuRoute compatibility")
-            experiment_output_fuse = self._get_config_value(
-                lambda: self.config.model.fuse.experiment_output, default='default'
+        # Which source model's output to route: the routable active models, in
+        # the alphabetical order ``active_models`` is already sorted into, first
+        # match wins. The routable set comes from the registered runoff
+        # declarations rather than a literal tuple, so an external model package
+        # becomes selectable by registering a schema -- and a model that cannot
+        # feed a routing model (HYPE: its 'cout' is already routed discharge) is
+        # excluded by not declaring one, instead of by a name in a list here.
+        #
+        # Alphabetical reproduces the precedence this method has always applied
+        # (FUSE > GR > NGEN > SUMMA), but only incidentally: a future routable
+        # model sorting before FUSE would take precedence over it. Precedence
+        # only bites when two source models are active at once, which is not a
+        # supported configuration -- pin an explicit order here if it becomes
+        # one.
+        routable = {name.upper() for name in MODEL_CONFIGS}
+        candidates = [m for m in active_models if m in routable]
+
+        # KNOWN GAP, behaviour preserved: with no routable active model this
+        # still falls back to SUMMA, re-introducing the silent default that
+        # get_model_config() deliberately dropped (it now raises rather than
+        # resolving SUMMA paths for an unroutable model). A HYPE-only or
+        # MESH-only run therefore resolves SUMMA paths, and touches a SUMMA
+        # file of the same experiment id if one exists. Made loud rather than
+        # changed, because the fallback is pinned by
+        # tests/unit/models/test_mizuroute_runner_source_resolution.py.
+        source_model = candidates[0] if candidates else 'SUMMA'
+        if not candidates:
+            self.logger.warning(
+                f"No active model declares a routable runoff artifact "
+                f"(active models: {active_models}; routable: {sorted(routable)}). "
+                f"Falling back to SUMMA — any file found is a guess, not a "
+                f"resolved output of the model that was run."
             )
-            if experiment_output_fuse == 'default' or not experiment_output_fuse:
-                experiment_output_dir = self.project_dir / f"simulations/{self.experiment_id}" / 'FUSE'
-            else:
-                experiment_output_dir = Path(experiment_output_fuse)
-            fuse_file_id = self._get_config_value(
-                lambda: self.config.model.fuse.file_id, default=None
+
+        self.logger.info(
+            f"Fixing {source_model} time precision for mizuRoute compatibility "
+            f"(active models: {active_models})"
+        )
+
+        # Directory, filename pattern and the FUSE 6-char file-id truncation all
+        # come from the model's registered runoff declaration; this method used
+        # to carry its own if/elif copy, which is how it came to expect a HYPE
+        # file nothing produces.
+        runoff_filepath = resolve_runoff_file(
+            source_model=source_model,
+            project_dir=self.project_dir,
+            experiment_id=self.experiment_id,
+            domain_name=self.domain_name,
+            config=self.config,
+        )
+
+        if runoff_filepath is None:
+            self.logger.error(
+                f"No routable {source_model} output found for experiment "
+                f"'{self.experiment_id}'. mizuRoute needs a NetCDF runoff file "
+                f"from the source model before it can route."
             )
-            if not fuse_file_id:
-                fuse_file_id = self.experiment_id or 'fuse'
-                # Replicate FUSE preprocessor's 6-char truncation for Fortran compatibility
-                if len(fuse_file_id) > 6:
-                    import hashlib
-                    fuse_file_id = hashlib.md5(fuse_file_id.encode(), usedforsecurity=False).hexdigest()[:6]
-            runoff_filename = f"{self.domain_name}_{fuse_file_id}_runs_def.nc"
-        elif 'GR' in active_models:
-            self.logger.info("Fixing GR time precision for mizuRoute compatibility")
-            experiment_output_gr = self._get_config_value(lambda: None, default='default', dict_key='EXPERIMENT_OUTPUT_GR')
-            if experiment_output_gr == 'default' or not experiment_output_gr:
-                experiment_output_dir = self.project_dir / f"simulations/{self.experiment_id}" / 'GR'
-            else:
-                experiment_output_dir = Path(experiment_output_gr)
-            runoff_filename = f"{self.domain_name}_{self.experiment_id}_runs_def.nc"
-        elif 'HYPE' in active_models:
-            self.logger.info("Fixing HYPE time precision for mizuRoute compatibility")
-            experiment_output_hype = self._get_config_value(lambda: None, default='default', dict_key='EXPERIMENT_OUTPUT_HYPE')
-            if experiment_output_hype == 'default' or not experiment_output_hype:
-                experiment_output_dir = self.project_dir / f"simulations/{self.experiment_id}" / 'HYPE'
-            else:
-                experiment_output_dir = Path(experiment_output_hype)
-            runoff_filename = f"{self.experiment_id}_timestep.nc"
-        elif 'NGEN' in active_models:
-            self.logger.info("NGEN runoff NetCDF for mizuRoute — checking time precision")
-            experiment_output_dir = self.project_dir / f"simulations/{self.experiment_id}" / 'NGEN'
-            runoff_filename = f"{self.experiment_id}_runoff.nc"
-        else:
-            self.logger.info(f"Fixing SUMMA time precision for mizuRoute compatibility (Active models: {active_models})")
-            experiment_output_summa = self._get_config_value(
-                lambda: self.config.model.summa.experiment_output, default='default'
-            )
-            if experiment_output_summa == 'default' or not experiment_output_summa:
-                experiment_output_dir = self.project_dir / f"simulations/{self.experiment_id}" / 'SUMMA'
-            else:
-                experiment_output_dir = Path(experiment_output_summa)
-            runoff_filename = f"{self.experiment_id}_timestep.nc"
+            return None
 
-        runoff_filepath = experiment_output_dir / runoff_filename
-        self.logger.info(f"Resolved runoff filepath: {runoff_filepath} (Exists: {runoff_filepath.exists()})")
+        self.logger.info(f"Resolved runoff filepath: {runoff_filepath}")
 
-        if not runoff_filepath.exists():
-            self.logger.warning(f"Model output file not found: {runoff_filepath}. Checking if any other output files exist in {experiment_output_dir}...")
-            if experiment_output_dir.exists():
-                nc_files = [f for f in experiment_output_dir.glob("*.nc") if '_para_' not in f.name]
-                if nc_files:
-                    runoff_filepath = nc_files[0]
-                    self.logger.info(f"Using fallback output file: {runoff_filepath}")
-                else:
-                    self.logger.error(f"No NetCDF output files found in {experiment_output_dir}")
-                    return None
-            else:
-                self.logger.error(f"Output directory does not exist: {experiment_output_dir}")
-                return None
-
-        try:
-            import os
-
-            import xarray as xr
-
-            self.logger.debug(f"Processing {runoff_filepath}")
-
-            # Check file size before opening — empty files from SIGSEGV crashes
-            if runoff_filepath.stat().st_size < 1000:
-                self.logger.error(f"Model output file too small ({runoff_filepath.stat().st_size} bytes): {runoff_filepath}")
-                return None
-
-            # Open dataset and examine time format
-            try:
-                ds = xr.open_dataset(runoff_filepath, decode_times=False)
-            except (OSError, RuntimeError, ValueError) as nc_err:
-                self.logger.error(f"Failed to open model output file: {runoff_filepath}")
-                self.logger.error("The file appears to be corrupt or incomplete.")
-                self.logger.error("This usually happens when the upstream hydrological model (e.g., SUMMA) fails or times out before finishing.")
-                self.logger.error(f"Underlying error: {nc_err}")
-                raise
-
-            # Detect the time format by examining attributes and values
-            time_attrs = ds.time.attrs
-            time_values = ds.time.values
-
-            self.logger.debug(f"Time units: {time_attrs.get('units', 'No units specified')}")
-
-            # Check if time_values is empty
-            if len(time_values) == 0:
-                self.logger.error(f"Time dimension in {runoff_filepath} is empty (no time values found)")
-                self.logger.error("This indicates the upstream model output is incomplete or corrupted")
-                self.logger.error("Please verify the model run completed successfully and produced valid output")
-                ds.close()
-                raise ModelExecutionError(f"Empty time dimension in model output: {runoff_filepath}")
-
-            self.logger.debug(f"Time range: {time_values.min()} to {time_values.max()}")
-
-            # Check if time precision fix is needed and determine format
-            needs_fix = False
-            time_format_detected = None
-
-            if 'units' in time_attrs:
-                units_str = time_attrs['units'].lower()
-
-                if 'since 1990-01-01' in units_str:
-                    # SUMMA-style format: seconds since 1990-01-01
-                    time_format_detected = 'summa_seconds_1990'
-                    first_time = pd.to_datetime(time_values[0], unit='s', origin='1990-01-01')
-                    rounded_time = first_time.round('h')
-                    needs_fix = (first_time != rounded_time)
-
-                elif 'since' in units_str:
-                    # Other reference time format - extract the reference
-                    import re
-                    since_match = re.search(r'since\s+([0-9-]+(?:\s+[0-9:]+)?)', units_str)
-                    if since_match:
-                        ref_time_str = since_match.group(1).strip()
-                        time_format_detected = f'generic_since_{ref_time_str}'
-
-                        # Determine the unit (seconds, hours, days)
-                        if 'second' in units_str:
-                            first_time = pd.to_datetime(time_values[0], unit='s', origin=ref_time_str)
-                            time_unit = 's'
-                        elif 'hour' in units_str:
-                            first_time = pd.Timestamp(ref_time_str) + pd.Timedelta(hours=float(time_values[0]))
-                            time_unit = 'h'
-                        elif 'day' in units_str:
-                            first_time = pd.to_datetime(time_values[0], unit='D', origin=ref_time_str)
-                            time_unit = 'D'
-                        else:
-                            # Default to seconds
-                            first_time = pd.to_datetime(time_values[0], unit='s', origin=ref_time_str)
-                            time_unit = 's'
-
-                        rounded_time = first_time.round('h')
-                        needs_fix = (first_time != rounded_time)
-
-                else:
-                    # No 'since' found, might be already in datetime format
-                    time_format_detected = 'unknown'
-                    try:
-                        # Try to interpret as datetime directly
-                        ds_decoded = xr.open_dataset(runoff_filepath, decode_times=True)
-                        first_time = pd.Timestamp(ds_decoded.time.values[0])
-                        rounded_time = first_time.round('h')
-                        needs_fix = (first_time != rounded_time)
-                        ds_decoded.close()
-                        time_format_detected = 'datetime64'
-                    except (ValueError, TypeError, KeyError) as e:
-                        self.logger.warning(f"Could not determine time format - skipping time precision fix: {e}")
-                        ds.close()
-                        return runoff_filepath
-            else:
-                # No units attribute - try to decode directly
-                try:
-                    ds_decoded = xr.open_dataset(runoff_filepath, decode_times=True)
-                    first_time = pd.Timestamp(ds_decoded.time.values[0])
-                    rounded_time = first_time.round('h')
-                    needs_fix = (first_time != rounded_time)
-                    ds_decoded.close()
-                    time_format_detected = 'datetime64'
-                except (ValueError, TypeError, KeyError) as e:
-                    self.logger.warning(f"No time units and cannot decode times - skipping time precision fix: {e}")
-                    ds.close()
-                    return runoff_filepath
-
-            self.logger.debug(f"Detected time format: {time_format_detected}")
-            self.logger.debug(f"Needs time precision fix: {needs_fix}")
-
-            if not needs_fix:
-                self.logger.debug("Time precision is already correct")
-                ds.close()
-                return runoff_filepath
-
-            # Apply the appropriate fix based on detected format
-            if time_format_detected == 'summa_seconds_1990':
-                # Original SUMMA logic
-                rounding_freq = self._get_time_rounding_freq()
-                self.logger.info(f"Applying SUMMA-style time precision fix (rounding to '{rounding_freq}')")
-                time_stamps = pd.to_datetime(time_values, unit='s', origin='1990-01-01')
-                if rounding_freq:
-                    rounded_stamps = time_stamps.round(rounding_freq)
-                    max_shift = np.abs(rounded_stamps - time_stamps).max()
-                    if max_shift > pd.Timedelta(minutes=5):
-                        self.logger.info(f"Time rounding applied, max shift: {max_shift}")
-                else:
-                    rounded_stamps = time_stamps  # No rounding
-                reference = pd.Timestamp('1990-01-01')
-                rounded_seconds = (rounded_stamps - reference).total_seconds().values
-
-                ds = ds.assign_coords(time=rounded_seconds)
-                ds.time.attrs.clear()
-                ds.time.attrs['units'] = 'seconds since 1990-01-01 00:00:00'
-                ds.time.attrs['calendar'] = 'standard'
-                ds.time.attrs['long_name'] = 'time'
-
-            elif time_format_detected.startswith('generic_since_'):
-                # Generic 'since' format
-                rounding_freq = self._get_time_rounding_freq()
-                self.logger.info(f"Applying generic time precision fix for format: {time_format_detected} (rounding to '{rounding_freq}')")
-                ref_time_str = time_format_detected.split('generic_since_')[1]
-
-                reference = pd.Timestamp(ref_time_str)
-                # Convert time values based on unit
-                if time_unit == 's':
-                    time_stamps = reference + pd.to_timedelta(time_values, unit='s')
-                elif time_unit == 'h':
-                    time_stamps = reference + pd.to_timedelta(time_values, unit='h')
-                elif time_unit == 'D':
-                    time_stamps = reference + pd.to_timedelta(time_values, unit='D')
-                else:
-                    time_stamps = reference + pd.to_timedelta(time_values, unit='s')
-                if rounding_freq:
-                    rounded_stamps = time_stamps.round(rounding_freq)
-                    max_shift = np.abs(rounded_stamps - time_stamps).max()
-                    if max_shift > pd.Timedelta(minutes=5):
-                        self.logger.info(f"Time rounding applied, max shift: {max_shift}")
-                else:
-                    rounded_stamps = time_stamps  # No rounding
-
-                if time_unit == 's':
-                    rounded_values = (rounded_stamps - reference).total_seconds().values
-                elif time_unit == 'h':
-                    rounded_values = (rounded_stamps - reference) / pd.Timedelta(hours=1)
-                elif time_unit == 'D':
-                    rounded_values = (rounded_stamps - reference) / pd.Timedelta(days=1)
-
-                ds = ds.assign_coords(time=rounded_values)
-                ds.time.attrs.clear()
-                # Normalize unit name and reference time for CF/mizuRoute compliance
-                _unit_names = {'s': 'seconds', 'h': 'hours', 'D': 'days'}
-                full_unit_name = _unit_names.get(time_unit, time_unit)
-                normalized_ref = reference.strftime('%Y-%m-%d %H:%M:%S')
-                ds.time.attrs['units'] = f"{full_unit_name} since {normalized_ref}"
-                ds.time.attrs['calendar'] = 'standard'
-                ds.time.attrs['long_name'] = 'time'
-
-            elif time_format_detected == 'datetime64':
-                # Already in datetime format, just round
-                rounding_freq = self._get_time_rounding_freq()
-                self.logger.info(f"Applying datetime64 time precision fix (rounding to '{rounding_freq}')")
-                ds_decoded = xr.open_dataset(runoff_filepath, decode_times=True)
-                time_stamps = pd.to_datetime(ds_decoded.time.values)
-                if rounding_freq:
-                    rounded_stamps = time_stamps.round(rounding_freq)
-                    max_shift = np.abs(rounded_stamps - time_stamps).max()
-                    if max_shift > pd.Timedelta(minutes=5):
-                        self.logger.info(f"Time rounding applied, max shift: {max_shift}")
-                else:
-                    rounded_stamps = time_stamps  # No rounding
-
-                # Keep original format but with rounded times
-                ds = ds_decoded.assign_coords(time=rounded_stamps)
-                ds_decoded.close()
-
-            # Save the corrected file safely using a temp file
-            ds.load()
-            temp_filepath = runoff_filepath.with_suffix('.tmp.nc')
-
-            # Ensure permissions are set on temp file after creation
-            ds.to_netcdf(temp_filepath, format='NETCDF4')
-            ds.close()
-
-            if os.name != 'nt':
-                os.chmod(temp_filepath, 0o664)  # nosec B103 - Group-writable for HPC shared access
-            temp_filepath.replace(runoff_filepath)
-
-            self.logger.info("Time precision fixed successfully")
-            return runoff_filepath
-
-        except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
-            self.logger.error(f"Error fixing time precision: {e}")
-            self.logger.error(f"Traceback: {traceback.format_exc()}")
-            raise
+        # One implementation for every routing model (runoff_loader): decodes
+        # the CF units, rounds every stamp, refuses to create duplicates and
+        # leaves an already-clean file untouched. normalize_epoch respells an
+        # ISO reference ('T', timezone suffix) that mizuRoute's Fortran parser
+        # rejects, even when rounding is disabled.
+        return shared_fix_time_precision(
+            runoff_filepath,
+            rounding_freq=self._get_time_rounding_freq(),
+            normalize_epoch=True,
+        )
 
     def sync_control_file_dimensions(self, control_path: Path, netcdf_path: Path):
         """
@@ -383,19 +233,44 @@ class MizuRouteRunner(BaseModelRunner):  # type: ignore[misc]
             import xarray as xr
             self.logger.debug(f"Syncing control file dimensions for {netcdf_path}")
 
+            # Which variable mizuRoute will read. Its dimensions are the only
+            # authoritative answer: a SUMMA file carries BOTH 'gru' and 'hru',
+            # so picking from the file's dimension list (as this did, gru
+            # first) is a guess that happens to be right for SUMMA and wrong
+            # for any model whose runoff sits on the other one.
+            qsim_var = None
+            try:
+                for line in control_path.read_text(encoding='utf-8').splitlines():
+                    if '<vname_qsim>' in line:
+                        parts = line.split('!')[0].split()
+                        if len(parts) > 1:
+                            qsim_var = parts[-1]
+                        break
+            except OSError:
+                pass
+
             with xr.open_dataset(netcdf_path, decode_times=False) as ds:
                 dname = None
-                # Detect dimension name
-                if 'gru' in ds.dims:
-                    dname = 'gru'
-                elif 'hru' in ds.dims:
-                    dname = 'hru'
-                else:
-                    self.logger.warning(f"Could not find 'gru' or 'hru' dimension in {netcdf_path}. Available: {list(ds.dims)}")
+                if qsim_var and qsim_var in ds.variables:
+                    spatial = [d for d in ds[qsim_var].dims if d != 'time']
+                    if len(spatial) == 1:
+                        dname = spatial[0]
+                if dname is None:
+                    # Fall back to the file's dimensions when the runoff
+                    # variable cannot be identified.
+                    if 'gru' in ds.dims:
+                        dname = 'gru'
+                    elif 'hru' in ds.dims:
+                        dname = 'hru'
+                    else:
+                        self.logger.warning(f"Could not find 'gru' or 'hru' dimension in {netcdf_path}. Available: {list(ds.dims)}")
 
                 # Detect ID variable
                 vname = None
-                if 'gruId' in ds.variables:
+                # Prefer the ID variable matching the dimension actually used.
+                if dname and f'{dname}Id' in ds.variables:
+                    vname = f'{dname}Id'
+                elif 'gruId' in ds.variables:
                     vname = 'gruId'
                 elif 'hruId' in ds.variables:
                     vname = 'hruId'
@@ -422,8 +297,17 @@ class MizuRouteRunner(BaseModelRunner):  # type: ignore[misc]
                 modified = False
                 for line in lines:
                     if '<dname_hruid>' in line:
-                        # Check if update is needed
-                        if dname not in line:
+                        # Compare the VALUE, not the whole line. `dname not in
+                        # line` was a substring test against a line whose own
+                        # tag is '<dname_hruid>' — which contains 'hru'. So for
+                        # dname='hru' the test was always False and the sync
+                        # could never rewrite gru -> hru, while the vname test
+                        # below could (its tag is lowercase 'hruid' vs the value
+                        # 'hruId'). The result was a control file left
+                        # internally inconsistent — dimension 'gru', variable
+                        # 'hruId' — while logging that it had applied 'hru'.
+                        current = line.split('!')[0].split()[-1] if line.split('!')[0].split()[1:] else ''
+                        if current != dname:
                             parts = line.split('!')
                             comment = '!' + parts[1] if len(parts) > 1 else ''
                             new_lines.append(f"<dname_hruid>           {dname}    {comment}")
@@ -431,8 +315,9 @@ class MizuRouteRunner(BaseModelRunner):  # type: ignore[misc]
                         else:
                             new_lines.append(line)
                     elif '<vname_hruid>' in line:
-                         # Check if update is needed
-                        if vname not in line:
+                        # Value comparison, for the same reason as above.
+                        current = line.split('!')[0].split()[-1] if line.split('!')[0].split()[1:] else ''
+                        if current != vname:
                             parts = line.split('!')
                             comment = '!' + parts[1] if len(parts) > 1 else ''
                             new_lines.append(f"<vname_hruid>           {vname}    {comment}")
@@ -483,13 +368,15 @@ class MizuRouteRunner(BaseModelRunner):  # type: ignore[misc]
             )
             settings_path = self.get_config_path('SETTINGS_MIZU_PATH', 'settings/mizuRoute/')
             control_file = self._get_config_value(
-                lambda: self.config.model.mizuroute.control_file, default='mizuroute.control'
+                lambda: self.config.model.mizuroute.control_file,
+                dict_key='SETTINGS_MIZU_CONTROL_FILE',
             )
 
             # Sane defaults for control file if not specified
             if not control_file or control_file == 'default':
                 mizu_from = self._get_config_value(
-                    lambda: self.config.model.mizuroute.from_model, default=''
+                    lambda: self.config.model.mizuroute.from_model,
+                    dict_key='MIZU_FROM_MODEL',
                 ).upper()
                 if mizu_from == 'GR':
                     control_file = 'mizuRoute_control_GR.txt'
@@ -516,10 +403,10 @@ class MizuRouteRunner(BaseModelRunner):  # type: ignore[misc]
 
             # Backup settings if required
             backup = self._get_config_value(
-                lambda: self.config.model.summa.backup_settings, default='no',
-                dict_key='EXPERIMENT_BACKUP_SETTINGS'
+                lambda: self.config.model.summa.backup_settings,
+                dict_key='EXPERIMENT_BACKUP_SETTINGS',
             )
-            if backup == 'yes':
+            if backup is True or str(backup).strip().lower() == 'yes':
                 self.backup_settings(settings_path, backup_subdir="run_settings")
 
             # Run mizuRoute (with OpenMP thread count if configured)
@@ -528,16 +415,22 @@ class MizuRouteRunner(BaseModelRunner):  # type: ignore[misc]
 
             mizu_num_threads = self._get_config_value(
                 lambda: self.config.model.mizuroute.num_threads,
-                default=1, dict_key='MIZUROUTE_NUM_THREADS',
+                dict_key='MIZUROUTE_NUM_THREADS',
             )
             mizu_env = {**__import__('os').environ, 'OMP_NUM_THREADS': str(mizu_num_threads)}
             self.logger.debug(f'Running mizuRoute with command: {" ".join(mizu_command)} (OMP_NUM_THREADS={mizu_num_threads})')
 
+            run_started = time.time()
             self.execute_subprocess(
                 mizu_command,
                 mizu_log_path / mizu_log_name,
-                success_message="mizuRoute run completed successfully",
+                success_message="mizuRoute process exited",
                 env=mizu_env,
             )
+
+            # Fortran STOP can return zero even after a fatal initialization
+            # error. Exit status alone is not evidence of a routed result.
+            self._validate_routing_output(mizu_log_path / mizu_log_name, mizu_out_path, run_started)
+            self.logger.info('mizuRoute run completed successfully')
 
             return mizu_out_path

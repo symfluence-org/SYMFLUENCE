@@ -16,8 +16,8 @@ from typing import Dict, Optional, Tuple
 
 import pandas as pd
 
+from symfluence.core.modeling.base.standard_postprocessor import StandardModelPostProcessor
 from symfluence.core.registries import R
-from symfluence.models.base.standard_postprocessor import StandardModelPostProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -59,10 +59,16 @@ class CLMParFlowPostProcessor(StandardModelPostProcessor):
             Tuple of (streamflow Series in m3/s, metadata dict)
         """
         if output_dir is None:
-            output_dir = (
-                self.project_dir / "simulations"
-                / self.config.domain.experiment_id / "CLMPARFLOW"
-            )
+            output_dir = self.get_simulation_dir('CLMPARFLOW', self.config.domain.experiment_id)
+
+        basin_outlet = output_dir / 'clmparflow_basin_outlet.csv'
+        if basin_outlet.exists():
+            # Basin mode: ParFlow routes overland flow to the outlet itself (PrintOverlandSum, daily m3/s)
+            streamflow = pd.read_csv(basin_outlet, index_col='date', parse_dates=True)['discharge_cms']
+            streamflow.name = 'streamflow_m3s'
+            self.save_streamflow_to_results(streamflow)
+            return streamflow, {'units': 'm3/s', 'source': 'CLMParFlow basin-mode outlet overland flow',
+                                'mode': 'basin'}
 
         try:
             from .extractor import CLMParFlowResultExtractor
@@ -70,7 +76,6 @@ class CLMParFlowPostProcessor(StandardModelPostProcessor):
 
             timestep_hours = self._get_config_value(
                 lambda: self.config.model.clmparflow.timestep_hours,
-                default=1.0,
                 dict_key='CLMPARFLOW_TIMESTEP_HOURS',
             )
 
@@ -80,29 +85,15 @@ class CLMParFlowPostProcessor(StandardModelPostProcessor):
                 dict_key='EXPERIMENT_TIME_START',
             )
 
-            k_sat = self._get_config_value(
-                lambda: self.config.model.clmparflow.k_sat,
-                default=5.0,
-                dict_key='CLMPARFLOW_K_SAT',
-            )
-            dx = self._get_config_value(
-                lambda: self.config.model.clmparflow.dx,
-                default=1000.0,
-                dict_key='CLMPARFLOW_DX',
-            )
-            dy = self._get_config_value(
-                lambda: self.config.model.clmparflow.dy,
-                default=1000.0,
-                dict_key='CLMPARFLOW_DY',
-            )
-            dz = self._get_config_value(
-                lambda: self.config.model.clmparflow.dz,
-                default=2.0,
-                dict_key='CLMPARFLOW_DZ',
-            )
+            k_sat = self._get_config_value(lambda: self.config.model.clmparflow.k_sat, dict_key='CLMPARFLOW_K_SAT')
+            dx = self._get_config_value(lambda: self.config.model.clmparflow.dx, dict_key='CLMPARFLOW_DX')
+            dy = self._get_config_value(lambda: self.config.model.clmparflow.dy, dict_key='CLMPARFLOW_DY')
+            dz = self._get_config_value(lambda: self.config.model.clmparflow.dz, dict_key='CLMPARFLOW_DZ')
 
+            from symfluence.models.parflow.extractor import resolve_dump_interval_hours
             common_kwargs = dict(
                 timestep_hours=float(timestep_hours),
+                dump_interval_hours=resolve_dump_interval_hours(self.config, 'clmparflow'),
                 start_date=str(start_date),
                 k_sat=float(k_sat),
                 dx=float(dx),

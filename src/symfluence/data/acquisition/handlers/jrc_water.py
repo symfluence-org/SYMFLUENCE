@@ -105,7 +105,7 @@ class JRCWaterAcquirer(BaseAcquisitionHandler):
 
         # Get dataset type from config
         dataset = self._get_config_value(
-            lambda: self.config.evaluation.jrc_water.dataset,
+            lambda: None,
             default='occurrence',
             dict_key='JRC_WATER_DATASET'
         )
@@ -201,8 +201,7 @@ class JRCWaterAcquirer(BaseAcquisitionHandler):
 
             if out_file.exists() and not self._get_config_value(
                 lambda: self.config.data.force_download,
-                default=False,
-                dict_key='FORCE_DOWNLOAD'
+                dict_key='FORCE_DOWNLOAD',
             ):
                 return out_file
 
@@ -258,8 +257,7 @@ class JRCWaterAcquirer(BaseAcquisitionHandler):
 
         if out_file.exists() and not self._get_config_value(
             lambda: self.config.data.force_download,
-            default=False,
-            dict_key='FORCE_DOWNLOAD'
+            dict_key='FORCE_DOWNLOAD',
         ):
             return out_file
 

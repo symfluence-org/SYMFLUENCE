@@ -26,9 +26,9 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from symfluence.core.calibration.optimizers.base_model_optimizer import BaseModelOptimizer
 from symfluence.core.file_utils import copy_file
 from symfluence.core.registries import R
-from symfluence.optimization.optimizers.base_model_optimizer import BaseModelOptimizer
 
 from .targets import CoupledGWStreamflowTarget  # noqa: F401 - triggers target registration
 from .worker import CoupledGWWorker  # noqa: F401 - triggers worker registration
@@ -63,12 +63,8 @@ class CoupledGWModelOptimizer(BaseModelOptimizer):
     @staticmethod
     def _resolve_land_model_name(config: Dict[str, Any]) -> str:
         """Resolve land surface model name from config."""
-        if isinstance(config, dict):
-            return config.get('LAND_SURFACE_MODEL', 'SUMMA').upper()
-        try:
-            return config.model.land_surface.upper()
-        except (AttributeError, TypeError):
-            return 'SUMMA'
+        from symfluence.models.modflow.land_adapters import resolve_land_model
+        return resolve_land_model(config)
 
     def _get_model_name(self) -> str:
         return 'COUPLED_GW'
@@ -79,7 +75,6 @@ class CoupledGWModelOptimizer(BaseModelOptimizer):
         if self.land_model_name == 'SUMMA':
             summa_fm = self._get_config_value(
                 lambda: self.config.model.summa.filemanager,
-                default='fileManager.txt',
                 dict_key='SETTINGS_SUMMA_FILEMANAGER',
             )
             if summa_fm == 'default':
@@ -173,7 +168,6 @@ class CoupledGWModelOptimizer(BaseModelOptimizer):
 
         algorithm = self._get_config_value(
             lambda: self.config.optimization.algorithm,
-            default='optimization',
             dict_key='ITERATIVE_OPTIMIZATION_ALGORITHM',
         ).lower()
 
@@ -215,7 +209,6 @@ class CoupledGWModelOptimizer(BaseModelOptimizer):
             if self.land_model_name == 'SUMMA':
                 fm_name = self._get_config_value(
                     lambda: self.config.model.summa.filemanager,
-                    default='fileManager.txt',
                     dict_key='SETTINGS_SUMMA_FILEMANAGER',
                 )
                 if fm_name == 'default':

@@ -8,37 +8,43 @@ Worker implementation for GSFLOW model optimization.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import pandas as pd
 
-from symfluence.core.constants import ModelDefaults
+from symfluence.core.calibration.workers.base_worker import (
+    MACOS_MALLOC_QUIET_ENV,
+    run_worker_task,
+)
+from symfluence.core.calibration.workers.streamflow_worker import StreamflowWorker
+from symfluence.core.exceptions import ModelExecutionError
+from symfluence.core.mixins.config import resolve_config_value
+from symfluence.core.path_resolver import resolve_install_executable
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.evaluation.utilities import StreamflowMetrics
-from symfluence.optimization.workers.base_worker import BaseWorker, WorkerTask
 
 
 @R.workers.add('GSFLOW')
-class GSFLOWWorker(BaseWorker):
+class GSFLOWWorker(StreamflowWorker):
     """Worker for GSFLOW model calibration."""
 
     def __init__(self, config: Optional[Dict[str, Any]] = None, logger: Optional[logging.Logger] = None):
         super().__init__(config, logger)
 
-    _streamflow_metrics = StreamflowMetrics()
-
     def apply_parameters(self, params: Dict[str, float], settings_dir: Path, **kwargs) -> bool:
         """Apply parameters to GSFLOW PRMS params.dat and MODFLOW UPW package."""
         try:
             config = kwargs.get('config', self.config) or {}
-            domain_name = config.get('DOMAIN_NAME', '')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
             original_setup_dir = data_dir / f'domain_{domain_name}' / 'settings' / 'GSFLOW'
 
             # Copy entire settings tree (including modflow/ subdir) to sim dir
@@ -61,65 +67,18 @@ class GSFLOWWorker(BaseWorker):
                     break
 
             params = self._enforce_constraints(params)
-
-            # Update PRMS params
-            param_file_name = config.get('GSFLOW_PARAMETER_FILE', 'params.dat')
-            param_file = settings_dir / param_file_name
-            if param_file.exists():
-                prms_params = {k: v for k, v in params.items() if k not in ('K', 'SY')}
-                if prms_params:
-                    self._update_parameter_file(param_file, prms_params)
-
-            # Update MODFLOW UPW params (K, SY) in modflow/ subdir
-            modflow_params = {k: v for k, v in params.items() if k in ('K', 'SY')}
-            if modflow_params:
-                modflow_dir = settings_dir / 'modflow'
-                if not modflow_dir.exists():
-                    modflow_dir = settings_dir  # fallback
-                self._update_upw_parameters(modflow_dir, modflow_params)
-
+            self._trial_params = dict(params)
+            from ..parameter_files import apply_gsflow_parameters
+            apply_gsflow_parameters(settings_dir, params, resolve_config_value(
+                config,
+                lambda: config.model.gsflow.parameter_file,
+                dict_key='GSFLOW_PARAMETER_FILE',
+            ))
             return True
         except Exception as e:  # noqa: BLE001 — calibration resilience
             self.logger.error(f"Error applying GSFLOW parameters: {e}", exc_info=True)
             import traceback
             self.logger.error(traceback.format_exc())
-            return False
-
-    def _update_upw_parameters(self, search_dir: Path, params: Dict[str, float]) -> bool:
-        """Update K and SY in UPW package file.
-
-        UPW layout (after header + layer flags):
-          CONSTANT <HK>      # line index 7
-          CONSTANT <VKA>     # line index 8
-          CONSTANT <SS>      # line index 9
-          CONSTANT <SY>      # line index 10
-        """
-        upw_files = list(search_dir.glob('*.upw'))
-        if not upw_files:
-            self.logger.warning(f"No UPW package file found in {search_dir}")
-            return True
-
-        try:
-            upw_file = upw_files[0]
-            lines = upw_file.read_text(encoding='utf-8').split('\n')
-
-            # Find the CONSTANT lines after the layer flag lines
-            const_indices = [i for i, l in enumerate(lines)
-                             if l.strip().upper().startswith('CONSTANT')]
-
-            # Expected: HK=0, VKA=1, SS=2, SY=3 (in order of CONSTANT lines)
-            if len(const_indices) >= 4:
-                if 'K' in params:
-                    lines[const_indices[0]] = f"  CONSTANT  {params['K']:.6e}"
-                    lines[const_indices[1]] = f"  CONSTANT  {params['K']:.6e}"  # VKA = HK
-                if 'SY' in params:
-                    lines[const_indices[3]] = f"  CONSTANT  {params['SY']:.6e}"
-
-            upw_file.write_text('\n'.join(lines), encoding='utf-8')
-            self.logger.debug(f"Updated MODFLOW UPW: {params}")
-            return True
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error updating UPW: {e}", exc_info=True)
             return False
 
     @staticmethod
@@ -139,58 +98,26 @@ class GSFLOWWorker(BaseWorker):
                 p['tmax_allsnow'] = p['tmax_allrain'] - 2.0
         return p
 
-    def _update_parameter_file(self, param_file: Path, params: Dict[str, float]) -> bool:
-        """Update PRMS ####-delimited parameter file."""
-        try:
-            content = param_file.read_text(encoding='utf-8')
-            blocks = content.split('####\n')
-            updated_blocks = []
-            for block in blocks:
-                updated_block = block
-                for param_name, value in params.items():
-                    lines = block.strip().split('\n')
-                    for line in lines:
-                        if line.strip() == param_name:
-                            updated_block = self._replace_block_values(block, param_name, value)
-                            break
-                updated_blocks.append(updated_block)
-            param_file.write_text('####\n'.join(updated_blocks), encoding='utf-8')
-            return True
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error updating parameter file: {e}", exc_info=True)
-            return False
-
-    def _replace_block_values(self, block: str, param_name: str, value: float) -> str:
-        stripped = block.strip()
-        lines = stripped.split('\n')
-        param_idx = None
-        for i, line in enumerate(lines):
-            if line.strip() == param_name:
-                param_idx = i
-                break
-        if param_idx is None:
-            return block
-        try:
-            dim_size = int(lines[param_idx + 3].strip())
-        except (IndexError, ValueError):
-            dim_size = 1
-        value_start = param_idx + 5
-        formatted = f"{value:.6f}"
-        new_lines = lines[:value_start]
-        for _ in range(dim_size):
-            new_lines.append(formatted)
-        remaining = value_start + dim_size
-        if remaining < len(lines):
-            new_lines.extend(lines[remaining:])
-        result = '\n'.join(new_lines)
-        if block.endswith('\n'):
-            result += '\n'
-        return result
-
     def run_model(self, config: Dict[str, Any], settings_dir: Path, output_dir: Path, **kwargs) -> bool:
-        """Run GSFLOW model."""
+        """Run GSFLOW model; with GSFLOW_EVALUATION_LOG set, append one JSON line per run."""
+        self._last_error = ''
+        start = time.monotonic()
+        ok = self._run_model(config, settings_dir, output_dir, **kwargs)
+        log_path = resolve_config_value(config, lambda: config.model.gsflow.evaluation_log, None, 'GSFLOW_EVALUATION_LOG')
+        if log_path:
+            record = dict(time=pd.Timestamp.now().isoformat(timespec='seconds'), run_dir=str(settings_dir),
+                          ok=ok, seconds=round(time.monotonic() - start, 1), error=self._last_error or None,
+                          params=getattr(self, '_trial_params', None))
+            try:
+                with open(log_path, 'a') as f:
+                    f.write(json.dumps(record) + '\n')
+            except OSError as e:
+                self.logger.warning(f'Could not write GSFLOW evaluation log {log_path}: {e}')
+        return ok
+
+    def _run_model(self, config: Dict[str, Any], settings_dir: Path, output_dir: Path, **kwargs) -> bool:
         try:
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
             sim_dir = Path(kwargs.get('sim_dir', output_dir))
             sim_dir.mkdir(parents=True, exist_ok=True)
 
@@ -201,17 +128,28 @@ class GSFLOWWorker(BaseWorker):
             # Localize control/NAM file paths for this trial:
             # data_file → local data.dat (copied in apply_parameters)
             # output paths → absolute paths into sim_dir
-            control_file = config.get('GSFLOW_CONTROL_FILE', 'gsflow.control')
+            control_file = resolve_config_value(
+                config,
+                lambda: config.model.gsflow.control_file,
+                dict_key='GSFLOW_CONTROL_FILE',
+            )
             self._localize_control_paths(settings_dir, sim_dir, control_file)
             self._localize_nam_paths(settings_dir, sim_dir)
 
-            install_path = config.get('GSFLOW_INSTALL_PATH', 'default')
-            exe_name = config.get('GSFLOW_EXE', 'gsflow')
-            if install_path == 'default':
-                gsflow_exe = data_dir / "installs" / "gsflow" / "bin" / exe_name
-            else:
-                p = Path(install_path)
-                gsflow_exe = p / exe_name if p.is_dir() else p
+            install_path = resolve_config_value(
+                config,
+                lambda: config.model.gsflow.install_path,
+                dict_key='GSFLOW_INSTALL_PATH',
+            )
+            exe_name = resolve_config_value(config, lambda: config.model.gsflow.exe, dict_key='GSFLOW_EXE')
+            gsflow_exe = resolve_install_executable(install_path, data_dir, 'installs/gsflow/bin', exe_name)
+
+            # Windows builds land as <name>.exe even though the declared name
+            # is bare — mirror BaseModelRunner._exe_name_variants.
+            if not gsflow_exe.exists() and sys.platform == 'win32' and not gsflow_exe.suffix:
+                windows_exe = gsflow_exe.with_name(f"{gsflow_exe.name}.exe")
+                if windows_exe.exists():
+                    gsflow_exe = windows_exe
 
             if not gsflow_exe.exists():
                 self.logger.error(f"GSFLOW executable not found: {gsflow_exe}")
@@ -225,18 +163,19 @@ class GSFLOWWorker(BaseWorker):
             cmd = [str(gsflow_exe), str(control_path)]
             env = os.environ.copy()
             env['MallocStackLogging'] = '0'
-            timeout = config.get('GSFLOW_TIMEOUT', 7200)
+            timeout = resolve_config_value(config, lambda: config.model.gsflow.timeout, dict_key='GSFLOW_TIMEOUT')
 
             try:
                 with open(sim_dir / 'gsflow_stdout.log', 'w') as out, \
                      open(sim_dir / 'gsflow_stderr.log', 'w') as err:
-                    result = subprocess.run(
+                    result = run_subprocess(
                         cmd, cwd=str(settings_dir), env=env,
                         stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                         timeout=timeout
                     )
             except subprocess.TimeoutExpired:
-                self.logger.warning(f"GSFLOW timed out after {timeout}s")
+                self._last_error = f'GSFLOW timed out after {timeout}s'
+                self.logger.warning(self._last_error)
                 return False
 
             if result.returncode != 0:
@@ -254,6 +193,19 @@ class GSFLOWWorker(BaseWorker):
                 self._last_error = "No GSFLOW output files produced"
                 self.logger.error(self._last_error)
                 return False
+            budget_file = sim_dir / 'gsflow.csv'
+            if budget_file.exists() and self._extract_streamflow_from_csv(budget_file) is None:
+                self._last_error = "Invalid GSFLOW coupled budget; refusing to score finite outlet flow alone"
+                self.logger.error(self._last_error)
+                return False
+            budget_log = sim_dir / 'gsflow.out'
+            if budget_log.exists():
+                import re
+                failures = re.findall(r'Number of non-convergence:\s*(\d+)', budget_log.read_text())
+                if any(int(n) > 0 for n in failures):
+                    self._last_error = f'GSFLOW reported non-converged time steps ({max(int(n) for n in failures)})'
+                    self.logger.warning(self._last_error)
+                    return False
             return True
         except Exception as e:  # noqa: BLE001 — calibration resilience
             self._last_error = str(e)
@@ -325,118 +277,86 @@ class GSFLOWWorker(BaseWorker):
 
         return content[:dtype_end] + new_value + content[value_end:]
 
-    def calculate_metrics(self, output_dir: Path, config: Dict[str, Any], **kwargs) -> Dict[str, Any]:
-        """Calculate metrics from GSFLOW output.
+    def read_simulated_streamflow(
+        self,
+        output_dir: Path,
+        config: Dict[str, Any],
+        **kwargs
+    ) -> Optional[pd.Series]:
+        """Routed outlet streamflow (m3/s) for this trial.
 
-        Args:
-            output_dir: Directory containing model outputs.
-            config: Configuration dictionary.
-            **kwargs: Optional overrides.
-                period: Comma-separated "start, end" date string to override
-                    the default CALIBRATION_PERIOD (used for evaluation-period
-                    metrics in split-sample validation).
-                sim_dir: Alternative simulation output directory.
-                settings_dir: Fallback directory for statvar files.
+        In COUPLED GSFLOW the basin outlet flow is routed through MODFLOW
+        SFR and reported as StreamOut_Q in gsflow.csv (m3/day); the PRMS
+        statvar 'basin_cfs' is NOT the routed streamflow (near-zero in
+        coupled mode), so the CSV is the authoritative source. Shared
+        with the postprocessor (models.gsflow.extractor).
         """
-        try:
-            sim_dir = Path(kwargs.get('sim_dir', output_dir))
-            settings_dir = kwargs.get('settings_dir', None)
+        from symfluence.models.gsflow.extractor import extract_gsflow_streamflow
+        sim_dir = Path(kwargs.get('sim_dir', output_dir))
+        return extract_gsflow_streamflow(sim_dir, kwargs.get('settings_dir'))
 
-            # In COUPLED GSFLOW the basin outlet flow is routed through MODFLOW
-            # SFR and reported as StreamOut_Q in gsflow.csv (m3/day); the PRMS
-            # statvar 'basin_cfs' is NOT the routed streamflow (near-zero in
-            # coupled mode), so the CSV is the authoritative source.
-            sim_series = None
-            csv_files = (list(sim_dir.glob('gsflow.csv'))
-                         or list(sim_dir.glob('gsflow_*.csv'))
-                         or list(sim_dir.glob('*.csv')))
-            if csv_files:
-                sim_series = self._extract_streamflow_from_csv(csv_files[0])
+    def additional_metrics(
+        self,
+        output_dir: Path,
+        config: Dict[str, Any],
+        *,
+        project_dir: Path,
+        **kwargs
+    ) -> Dict[str, Any]:
+        """Snow-cover and glacier mass-balance scores when GSFLOW_CRYOSPHERE_CONSTRAINTS is on.
 
-            if sim_series is None or len(sim_series) == 0:
-                output_files = list(sim_dir.glob('statvar*'))
-                if not output_files and settings_dir:
-                    output_files = list(Path(settings_dir).glob('statvar*'))
-                if output_files:
-                    sim_series = self._extract_streamflow_from_statvar(output_files[0])
-
-            if sim_series is None or len(sim_series) == 0:
-                return {'kge': self.penalty_score, 'error': 'No streamflow data'}
-
-            domain_name = config.get('DOMAIN_NAME')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-            project_dir = data_dir / f'domain_{domain_name}'
-
-            obs_values, obs_index = self._streamflow_metrics.load_observations(
-                config, project_dir, domain_name, resample_freq='D'
-            )
-            if obs_values is None:
-                return {'kge': self.penalty_score, 'error': 'No observations'}
-
-            obs_series = pd.Series(obs_values, index=obs_index)
-
-            # Allow explicit period override (for evaluation-period metrics)
-            period_str = kwargs.get('period', '') or config.get('CALIBRATION_PERIOD', '')
-            period_tuple = None
-            if period_str and ',' in str(period_str):
-                parts = str(period_str).split(',')
-                period_tuple = (parts[0].strip(), parts[1].strip())
-
-            obs_aligned, sim_aligned = self._streamflow_metrics.align_timeseries(
-                sim_series, obs_series, calibration_period=period_tuple
-            )
-            return self._streamflow_metrics.calculate_metrics(
-                obs_aligned, sim_aligned, metrics=['kge', 'nse']
-            )
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error calculating GSFLOW metrics: {e}", exc_info=True)
-            return {'kge': self.penalty_score, 'error': str(e)}
+        Same scores as PRMS (GSFLOW embeds PRMS); always scored over the
+        calibration period, also when ``period`` overrides the streamflow
+        window.
+        """
+        if not resolve_config_value(
+            config,
+            lambda: config.model.gsflow.cryosphere_constraints,
+            dict_key='GSFLOW_CRYOSPHERE_CONSTRAINTS',
+        ):
+            return {}
+        from symfluence.models.prms.cryosphere import calculate_constraints
+        sim_dir = Path(kwargs.get('sim_dir', output_dir))
+        settings_dir = kwargs.get('settings_dir')
+        statvar = next(iter(sorted(sim_dir.glob('statvar*'))), None)
+        if statvar is None:
+            raise ModelExecutionError('No statvar for cryosphere constraints')
+        param_dir = Path(settings_dir) if settings_dir else project_dir / 'settings' / 'GSFLOW'
+        return calculate_constraints(
+            statvar,
+            param_dir / resolve_config_value(
+                config,
+                lambda: config.model.gsflow.parameter_file,
+                dict_key='GSFLOW_PARAMETER_FILE',
+            ),
+            project_dir,
+            resolve_config_value(config, lambda: config.domain.calibration_period, '', 'CALIBRATION_PERIOD'),
+            resolve_config_value(
+                config,
+                lambda: config.model.gsflow.snow_cover_error_scale,
+                dict_key='GSFLOW_SNOW_COVER_ERROR_SCALE',
+            ),
+            resolve_config_value(
+                config,
+                lambda: config.model.gsflow.glacier_mb_error_scale,
+                dict_key='GSFLOW_GLACIER_MB_ERROR_SCALE',
+            ))
 
     def _extract_streamflow_from_csv(self, csv_file: Path) -> Optional[pd.Series]:
-        """Extract basin outlet streamflow from the GSFLOW CSV budget file.
-
-        Uses StreamOut_Q (basin streamflow leaving the SFR network, m3/day)
-        and converts to m3/s. This is the routed streamflow in COUPLED mode.
-        """
+        """Basin outlet streamflow (m3/s) from the GSFLOW budget CSV."""
+        from symfluence.models.gsflow.extractor import read_gsflow_csv_streamflow
         try:
-            df = pd.read_csv(csv_file)
-            df.columns = [c.strip() for c in df.columns]
-            date_col = df.columns[0]
-            flow_col = next((c for c in df.columns
-                             if c.lower() in ('streamout_q', 'streamflow_out',
-                                              'basinstreamflow_q')), None)
-            if flow_col is None:
-                return None
-            idx = pd.to_datetime(df[date_col])
-            series = pd.Series(pd.to_numeric(df[flow_col], errors='coerce').values,
-                               index=idx, name='GSFLOW_discharge_cms') / 86400.0
-            return series.dropna()
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error reading GSFLOW CSV {csv_file}: {e}",
-                              exc_info=True)
+            return read_gsflow_csv_streamflow(csv_file)
+        except (OSError, ValueError, KeyError) as e:
+            self.logger.error(f"Error reading GSFLOW CSV {csv_file}: {e}", exc_info=True)
             return None
 
     def _extract_streamflow_from_statvar(self, statvar_file: Path) -> Optional[pd.Series]:
-        """Extract streamflow from GSFLOW statvar file."""
+        """Streamflow (m3/s) from a GSFLOW/PRMS statvar file (shared parser)."""
+        from symfluence.models.prms.statvar import read_statvar_streamflow
         try:
-            lines = statvar_file.read_text(encoding='utf-8').strip().split('\n')
-            dates, values = [], []
-            for line in lines:
-                parts = line.strip().split()
-                if len(parts) >= 8:
-                    try:
-                        year, month, day = int(parts[1]), int(parts[2]), int(parts[3])
-                        # basin_cfs is the first statvar (index 7 after
-                        # id year month day hour min sec)
-                        streamflow_cfs = float(parts[7])
-                        dates.append(pd.Timestamp(year=year, month=month, day=day))
-                        values.append(streamflow_cfs * 0.0283168)  # cfs → cms
-                    except (ValueError, IndexError):
-                        continue
-            if dates:
-                return pd.Series(values, index=dates, name='GSFLOW_discharge_cms')
-            return None
-        except Exception as e:  # noqa: BLE001 — calibration resilience
+            return read_statvar_streamflow(statvar_file).rename('GSFLOW_discharge_cms')
+        except (OSError, ModelExecutionError) as e:
             self.logger.error(f"Error extracting GSFLOW streamflow: {e}", exc_info=True)
             return None
 
@@ -446,37 +366,10 @@ class GSFLOWWorker(BaseWorker):
 
 
 def _evaluate_gsflow_parameters_worker(task_data: Dict[str, Any]) -> Dict[str, Any]:
-    """Module-level worker function for process pool execution."""
-    import os
-    import random
-    import signal
-    import time
-    import traceback
-
-    def signal_handler(signum, frame):
-        sys.exit(1)
-    try:
-        signal.signal(signal.SIGTERM, signal_handler)
-        signal.signal(signal.SIGINT, signal_handler)
-    except ValueError:
-        pass
-
-    os.environ.update({
-        'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1',
-        'OPENBLAS_NUM_THREADS': '1', 'MallocStackLogging': '0',
-    })
-    time.sleep(random.uniform(0.1, 0.5))
-
-    try:
-        worker = GSFLOWWorker(config=task_data.get('config'))
-        task = WorkerTask.from_legacy_dict(task_data)
-        result = worker.evaluate(task)
-        return result.to_legacy_dict()
-    except Exception as e:  # noqa: BLE001 — calibration resilience
-        return {
-            'individual_id': task_data.get('individual_id', -1),
-            'params': task_data.get('params', {}),
-            'score': ModelDefaults.PENALTY_SCORE,
-            'error': f'GSFLOW worker exception: {str(e)}\n{traceback.format_exc()}',
-            'proc_id': task_data.get('proc_id', -1)
-        }
+    """Module-level worker function for process pool execution (delegates to ``run_worker_task``)."""
+    return run_worker_task(
+        GSFLOWWorker,
+        task_data,
+        model_name='GSFLOW',
+        extra_env=MACOS_MALLOC_QUIET_ENV,
+    )

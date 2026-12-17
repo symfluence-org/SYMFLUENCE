@@ -21,8 +21,8 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
+from symfluence.core.modeling.evaluators.streamflow import StreamflowEvaluator
 from symfluence.core.registries import R
-from symfluence.evaluation.evaluators.streamflow import StreamflowEvaluator
 
 # Reuse ParFlow's linear reservoir routing function
 from symfluence.models.parflow.calibration.targets import _linear_reservoir_routing
@@ -84,10 +84,8 @@ class CLMParFlowStreamflowTarget(StreamflowEvaluator):
                 lambda: self.config.model.clmparflow.timestep_hours if self.config.model and self.config.model.clmparflow else None,
                 default=1.0
             ))
-            dump_interval_hours = float(self._get_config_value(
-                lambda: self.config.model.clmparflow.dump_interval_hours if self.config.model and self.config.model.clmparflow else None,
-                default=24.0
-            ))
+            from symfluence.models.parflow.extractor import resolve_dump_interval_hours
+            dump_interval_hours = resolve_dump_interval_hours(self.config, 'clmparflow')
             start_date = str(self._get_config_value(
                 lambda: self.config.domain.time_start,
                 default='2000-01-01'

@@ -11,8 +11,9 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from symfluence.core.modeling.base import BaseModelRunner
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.models.base import BaseModelRunner
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +46,7 @@ def _find_pcraster_site_packages() -> Optional[str]:
 
     # Try any env whose name starts with "pcraster"
     try:
-        result = subprocess.run(
+        result = run_subprocess(
             ["conda", "env", "list", "--json"],
             capture_output=True,
             text=True,
@@ -81,7 +82,7 @@ def _find_pcraster_site_packages() -> Optional[str]:
 def _conda_env_site_packages(env_name: str) -> Optional[str]:
     """Return site-packages path for a named conda environment, or None."""
     try:
-        result = subprocess.run(
+        result = run_subprocess(
             ["conda", "run", "-n", env_name, "python", "-c", "import site; print(site.getsitepackages()[0])"],
             capture_output=True,
             text=True,
@@ -113,7 +114,7 @@ class LisfloodRunner(BaseModelRunner):
     def run(self, **kwargs) -> Optional[Path]:
         settings_file = self._get_config_value(
             lambda: self.config.model.lisflood.settings_file,
-            default="settings.xml",
+            dict_key='LISFLOOD_SETTINGS_FILE',
         )
         settings_path = self.settings_dir / settings_file
         if not settings_path.exists():
@@ -129,7 +130,7 @@ class LisfloodRunner(BaseModelRunner):
 
         num_threads = self._get_config_value(
             lambda: self.config.model.lisflood.num_threads,
-            default=1,
+            dict_key='LISFLOOD_NUM_THREADS',
         )
         if num_threads > 1:
             env["PCRASTER_NR_WORKER_THREADS"] = str(num_threads)
@@ -141,12 +142,9 @@ class LisfloodRunner(BaseModelRunner):
             "-c",
             f'from lisflood.main import main; main("{settings_path}")',
         ]
-        timeout = self._get_config_value(
-            lambda: self.config.model.lisflood.timeout,
-            default=7200,
-        )
+        timeout = self._get_config_value(lambda: self.config.model.lisflood.timeout, dict_key='LISFLOOD_TIMEOUT')
 
-        log_dir = self.project_dir / "simulations" / self._get_experiment_id() / "LISFLOOD" / "logs"
+        log_dir = self.get_simulation_dir('LISFLOOD', self._get_experiment_id()) / 'logs'
         log_dir.mkdir(parents=True, exist_ok=True)
 
         self.logger.info(f"Running LISFLOOD for domain: {self.domain_name}")
@@ -159,7 +157,7 @@ class LisfloodRunner(BaseModelRunner):
         )
         if not result.success:
             self.logger.error(f"LISFLOOD simulation failed (rc={result.returncode})")
-        output_dir = self.project_dir / "simulations" / self._get_experiment_id() / "LISFLOOD"
+        output_dir = self.get_simulation_dir('LISFLOOD', self._get_experiment_id())
         return output_dir if result.success else None
 
     def _get_experiment_id(self) -> str:

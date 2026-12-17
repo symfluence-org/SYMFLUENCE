@@ -100,15 +100,36 @@ class RunOptionsConfigBuilder(ConfigMixin):
             with open(self._path, 'r', encoding='utf-8') as f:
                 content = f.read()
 
-            runmode = self._get_config_value('MESH_RUNMODE', 'runrte')
+            # Run mode. Unset (None) => auto-pick from domain size below; an
+            # explicit 'runrte'/'noroute' is always honoured. (The previous
+            # call passed the key string as the typed accessor and omitted
+            # dict_key, so MESH_RUNMODE was silently ignored and every domain
+            # defaulted to 'runrte' before the single-cell override.)
+            runmode = self._get_config_value(
+                lambda: self.config.model.mesh.run_mode,
+                default=None,
+                dict_key='MESH_RUNMODE',
+            )
+            explicit_runmode = runmode is not None
 
             num_cells = get_num_cells_fn()
-            if num_cells == 1 and runmode != 'noroute':
+            if not explicit_runmode:
+                # A single cell has no channel network for WATROUTE to route
+                # through, so the wf_lzs lower-zone baseflow store cannot be
+                # exercised — use 'noroute' (extractor handles RFF+DRAINSOL).
+                # Multi-cell domains route and get the baseflow store.
+                runmode = 'noroute' if num_cells == 1 else 'runrte'
+                if num_cells == 1:
+                    self.logger.info(
+                        "Single-cell domain detected (lumped mode). "
+                        "Using RUNMODE 'noroute' (extractor handles RFF+DRAINSOL)."
+                    )
+            elif num_cells == 1 and runmode != 'noroute':
                 self.logger.info(
-                    "Single-cell domain detected (lumped mode). "
-                    "Using RUNMODE 'noroute' (extractor handles RFF+DRAINSOL)."
+                    "Single-cell domain with explicit MESH_RUNMODE='%s': "
+                    "honouring the routing request so the wf_lzs baseflow store "
+                    "(FLZ/PWR) stays active.", runmode
                 )
-                runmode = 'noroute'
 
             if runmode == 'noroute':
                 streamflow_flag = 'none'
@@ -121,21 +142,21 @@ class RunOptionsConfigBuilder(ConfigMixin):
 
             enable_frozen = self._get_config_value(
                 lambda: self.config.model.mesh.enable_frozen_soil,
-                default=False, dict_key="MESH_ENABLE_FROZEN_SOIL"
+                dict_key='MESH_ENABLE_FROZEN_SOIL',
             )
             frozen_flag = "1" if enable_frozen else "0"
             if enable_frozen:
-                self.logger.info("FROZENSOILINFILFLAG enabled (1) - calibration of FRZTH is recommended")
+                self.logger.info("FROZENSOILINFILFLAG enabled (1); explicit counted frozen-soil inputs will be validated")
 
             modified = False
             replacements = [
                 (r'FREZTH\s+[-\d.]+', 'FREZTH                0.0'),
-                (r'SWELIM\s+[-\d.]+', f'SWELIM                {self._get_config_value(lambda: self.config.model.mesh.swelim, default=800.0, dict_key="MESH_SWELIM")}'),
+                (r'SWELIM\s+[-\d.]+', f'SWELIM                {self._get_config_value(lambda: None, default=800.0, dict_key="MESH_SWELIM")}'),
                 (r'SNDENLIM\s+[-\d.]+', 'SNDENLIM              600.0'),
                 (r'PBSMFLAG\s+\w+', 'PBSMFLAG              off'),
                 (r'FROZENSOILINFILFLAG\s+\d+', f'FROZENSOILINFILFLAG   {frozen_flag}'),
                 (r'RUNMODE\s+\w+', f'RUNMODE               {runmode}'),
-                (r'METRICSSPINUP\s+\d+', f'METRICSSPINUP         {int(self._get_config_value(lambda: self.config.model.mesh.spinup_days, default=730, dict_key="MESH_SPINUP_DAYS"))}'),
+                (r'METRICSSPINUP\s+\d+', f'METRICSSPINUP         {int(self._get_config_value(lambda: self.config.model.mesh.spinup_days, dict_key="MESH_SPINUP_DAYS"))}'),
                 (r'DIAGNOSEMODE\s+\w+', 'DIAGNOSEMODE          off'),
                 (r'SHDFILEFLAG\s+\w+', 'SHDFILEFLAG           nc_subbasin pad_outlets'),
                 (r'BASINFORCINGFLAG\s+\w+', 'BASINFORCINGFLAG      nc_subbasin'),
@@ -285,8 +306,15 @@ class RunOptionsConfigBuilder(ConfigMixin):
         if len(date_line_indices) >= 2:
             start_idx = date_line_indices[-2]
             end_idx = date_line_indices[-1]
-            new_lines[start_idx] = f"{start_time.year:04d} {start_time.dayofyear:03d}   1   0"
-            new_lines[end_idx] = f"{end_time.year:04d} {end_time.dayofyear:03d}  23   0"
+            # Config bounds identify forcing records. MESH stops before its
+            # stop timestamp, so include the complete final forcing interval.
+            dt = int(self._get_config_value(
+                lambda: self.config.forcing.time_step_size,
+                dict_key='FORCING_TIME_STEP_SIZE',
+            ))
+            stop = pd.Timestamp(end_time) + pd.Timedelta(seconds=dt)
+            new_lines[start_idx] = f"{start_time.year:04d} {start_time.dayofyear:03d} {start_time.hour:3d} {start_time.minute:3d}"
+            new_lines[end_idx] = f"{stop.year:04d} {stop.dayofyear:03d} {stop.hour:3d} {stop.minute:3d}"
             modified = True
             self.logger.info(
                 f"Updated simulation dates: {start_time.year:04d}/{start_time.dayofyear:03d} "

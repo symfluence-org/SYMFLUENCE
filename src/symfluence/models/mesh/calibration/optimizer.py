@@ -14,9 +14,9 @@ import shutil
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from symfluence.core.calibration.optimizers.base_model_optimizer import BaseModelOptimizer
 from symfluence.core.file_utils import safe_delete
 from symfluence.core.registries import R
-from symfluence.optimization.optimizers.base_model_optimizer import BaseModelOptimizer
 
 from .worker import MESHWorker  # noqa: F401 - Import to trigger worker registration
 
@@ -128,7 +128,7 @@ class MESHModelOptimizer(BaseModelOptimizer):
 
             # Evaluation period metrics (if EVALUATION_PERIOD is configured)
             eval_metrics: dict[str, float] = {}
-            eval_period = self._get_config_value(lambda: self.config.evaluation.period, default='', dict_key='EVALUATION_PERIOD')
+            eval_period = self._get_config_value(lambda: self.config.domain.evaluation_period, default='', dict_key='EVALUATION_PERIOD')
             if eval_period and ',' in str(eval_period):
                 eval_raw = self.worker.calculate_metrics(
                     final_output_dir, self.config, period=eval_period
@@ -184,7 +184,7 @@ class MESHModelOptimizer(BaseModelOptimizer):
 
     def _get_final_file_manager_path(self) -> Path:
         """Get path to MESH input file (similar to file manager)."""
-        mesh_input = self._get_config_value(lambda: self.config.model.mesh.input_file, default='MESH_input_run_options.ini', dict_key='SETTINGS_MESH_INPUT')
+        mesh_input = self._get_config_value(lambda: self.config.model.mesh.input_file, dict_key='SETTINGS_MESH_INPUT')
         if mesh_input == 'default':
             mesh_input = 'MESH_input_run_options.ini'
         return self.project_dir / 'settings' / 'MESH' / mesh_input
@@ -202,7 +202,8 @@ class MESHModelOptimizer(BaseModelOptimizer):
         """
         # Use algorithm name for base_dir, consistent with other models
         algorithm = self._get_config_value(
-            lambda: self.config.optimization.algorithm, default='optimization'
+            lambda: self.config.optimization.algorithm,
+            dict_key='ITERATIVE_OPTIMIZATION_ALGORITHM',
         ).lower()
         base_dir = self._resolve_sim_base_dir(algorithm)
 

@@ -21,6 +21,7 @@ Categories:
 from __future__ import annotations
 
 import argparse
+import sys
 from typing import List, Optional
 
 from symfluence.workflow_steps import (
@@ -29,6 +30,8 @@ from symfluence.workflow_steps import (
     WORKFLOW_STEP_NAMES,
     resolve_workflow_step_name,
 )
+
+from .defaults import DEFAULT_CONFIG_PATH
 
 try:
     from symfluence.symfluence_version import __version__
@@ -64,37 +67,107 @@ def resolve_step_name(name: str) -> str:
 # Domain definition methods
 DOMAIN_DEFINITION_METHODS = ['lumped', 'point', 'subset', 'delineate']
 
-# Available tools for binary installation
-# Default tools are installed by `symfluence binary install` (no arguments).
-# Experimental tools require explicit naming, e.g. `symfluence binary install rhessys`.
-# The default tier is the set `symfluence binary install` (no args)
-# compiles out of the box. Every process-based model that appears in
-# the paper's Fig 4 / Fig 8 multi-model ensemble is here so a fresh
-# install is enough to reproduce the paper. JAX re-implementations
-# (HBV*, SACSMA*, XAJ*, HECHMS*, TOPMODEL*, SUMMA+MOD) arrive as
-# pip/jax dependencies in pyproject.toml and don't need a binary
-# install. LSTM and GR4J are pure-Python / R-bridge models (no binary).
-DEFAULT_TOOLS = [
-    # Framework glue
-    'sundials', 'taudem', 'gistool', 'datatool',
-    # Routing
-    'mizuroute', 'troute',
-    # Hydrology engines in the paper's ensemble (alphabetical)
-    'clm', 'clmparflow', 'crhm', 'fuse', 'gsflow', 'hype',
-    'mesh', 'mhm', 'ngen', 'ngiab', 'parflow', 'pihm',
-    'prms', 'rhessys', 'summa', 'swat', 'vic', 'watflood',
-    'wflow', 'wrfhydro',
-]
-# Experimental tier: not in the paper ensemble, still buildable on
-# explicit request.
-EXPERIMENTAL_TOOLS = [
-    'openfews', 'wmfire', 'cfuse', 'droute', 'ignacio',
-    'modflow', 'enzyme',
-]
-EXTERNAL_TOOLS = DEFAULT_TOOLS + EXPERIMENTAL_TOOLS
+# Tools for binary installation.
+#
+# The tool lists are derived from the build-instruction registry -- the same
+# registry ``ToolInstaller`` installs from -- so the help text, the lists and
+# the installer's behaviour cannot drift apart:
+#
+# * default tools: registered without ``optional`` -- what a bare
+#   ``symfluence binary install`` builds;
+# * optional tools: registered with ``optional: True`` -- built only when
+#   named, e.g. ``symfluence binary install rhessys``.
+#
+# Which tools are registered depends on the installed model packages, so the
+# lists are computed on demand rather than frozen at import time.
+# JAX re-implementations (HBV*, SACSMA*, XAJ*, HECHMS*, TOPMODEL*, SUMMA+MOD)
+# arrive as pip/jax dependencies and don't need a binary install. LSTM and
+# GR4J are pure-Python / R-bridge models (no binary).
+def _registered_tools() -> dict:
+    from .external_tools_config import get_external_tools_definitions
+    tools = get_external_tools_definitions()
+    return dict(sorted(tools.items(), key=lambda kv: (kv[1].get('order', 999), kv[0])))
 
+
+def get_default_tools() -> List[str]:
+    """Tools a bare ``symfluence binary install`` builds (install order)."""
+    return [name for name, info in _registered_tools().items()
+            if not info.get('optional', False)]
+
+
+def get_optional_tools() -> List[str]:
+    """Registered tools that are only built when named explicitly."""
+    return sorted(name for name, info in _registered_tools().items()
+                  if info.get('optional', False))
+
+
+def __getattr__(name: str):
+    # Former module constants, kept importable but now registry-derived.
+    if name == 'DEFAULT_TOOLS':
+        return get_default_tools()
+    if name == 'EXPERIMENTAL_TOOLS':
+        return get_optional_tools()
+    if name == 'EXTERNAL_TOOLS':
+        return get_default_tools() + get_optional_tools()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+# Exactly the binaries the Paper 3 case studies need (examples/
+# paper_case_studies): TauDEM+SUNDIALS for domains, mizuRoute for
+# routing, and the compiled members of the Fig 7 ensemble. RHESSys is
+# always built --patched here: the paper's runs use the SYMFLUENCE
+# subsurface-GW physics, and an unpatched binary silently caps its
+# calibration (KGE ~0.15 vs 0.85).
+PAPER_REPRO_TOOLS = [
+    'sundials', 'taudem', 'mizuroute',
+    'crhm', 'fuse', 'gsflow', 'hype', 'mesh', 'mhm',
+    'prms', 'rhessys', 'summa', 'swat',
+]
 # Hydrological models
 MODELS = ['SUMMA', 'FUSE', 'GR', 'HYPE', 'MESH', 'RHESSys', 'NGEN', 'LSTM']
+
+# The global options, defined once. _create_common_parser registers them, and the
+# derived GLOBAL_FLAG_OPTIONS / GLOBAL_VALUE_OPTIONS sets drive both
+# _normalize_global_options and main_cli's binary pass-through prefix handling —
+# a new global option added here propagates everywhere.
+_GLOBAL_OPTION_SPECS: tuple = (
+    (('--config',), {
+        'type': str,
+        'help': f'Path to configuration file (default: {DEFAULT_CONFIG_PATH})'}),
+    (('--debug',), {
+        'action': 'store_true', 'help': 'Enable debug output'}),
+    (('--quiet', '-q'), {
+        'action': 'store_true', 'dest': 'quiet',
+        'help': 'Suppress console INFO output (warnings/errors still shown; '
+                'the file log is unaffected)'}),
+    (('--visualise', '--visualize'), {
+        'action': 'store_true', 'dest': 'visualise',
+        'help': 'Enable visualization during workflow execution'}),
+    (('--diagnostic',), {
+        'action': 'store_true',
+        'help': 'Enable diagnostic plots for workflow validation'}),
+    (('--dry-run',), {
+        'action': 'store_true', 'dest': 'dry_run',
+        'help': 'Preview supported operations without making changes'}),
+    (('--profile',), {
+        'action': 'store_true', 'dest': 'profile',
+        'help': 'Enable I/O profiling for workflow execution'}),
+    (('--profile-output',), {
+        'type': str, 'dest': 'profile_output',
+        'help': 'Workflow profiling report path (default: profile_report.json)'}),
+    (('--profile-stacks',), {
+        'action': 'store_true', 'dest': 'profile_stacks',
+        'help': 'Capture workflow profiling stacks (expensive)'}),
+)
+
+GLOBAL_FLAG_OPTIONS = frozenset(
+    flag for flags, kwargs in _GLOBAL_OPTION_SPECS
+    if kwargs.get('action') == 'store_true' for flag in flags
+)
+GLOBAL_VALUE_OPTIONS = frozenset(
+    flag for flags, kwargs in _GLOBAL_OPTION_SPECS
+    if kwargs.get('action') != 'store_true' for flag in flags
+)
 
 
 class CLIParser:
@@ -120,23 +193,9 @@ class CLIParser:
         # Use SUPPRESS to avoid overwriting global flags with subcommand defaults
         parser = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
 
-        # Global options available to all commands
-        parser.add_argument('--config', type=str,
-                          help='Path to configuration file (default: ./config.yaml)')
-        parser.add_argument('--debug', action='store_true',
-                          help='Enable debug output')
-        parser.add_argument('--visualise', '--visualize', action='store_true', dest='visualise',
-                          help='Enable visualization during execution')
-        parser.add_argument('--diagnostic', action='store_true',
-                          help='Enable diagnostic plots for workflow validation')
-        parser.add_argument('--dry-run', action='store_true', dest='dry_run',
-                          help='Show what would be executed without running')
-        parser.add_argument('--profile', action='store_true', dest='profile',
-                          help='Enable I/O profiling to diagnose IOPS bottlenecks')
-        parser.add_argument('--profile-output', type=str, dest='profile_output',
-                          help='Path for profiling report output (default: profile_report.json)')
-        parser.add_argument('--profile-stacks', action='store_true', dest='profile_stacks',
-                          help='Capture stack traces in profiling (expensive, for debugging)')
+        # Global options available to all commands (single source: _GLOBAL_OPTION_SPECS)
+        for flags, kwargs in _GLOBAL_OPTION_SPECS:
+            parser.add_argument(*flags, **kwargs)
         return parser
 
     def _create_parser(self) -> argparse.ArgumentParser:
@@ -184,6 +243,7 @@ For more help on a specific command:
         self._register_tui_commands(subparsers)
         self._register_data_commands(subparsers)
         self._register_doctor_commands(subparsers)
+        self._register_ensemble_commands(subparsers)
         self._register_fews_commands(subparsers)
         self._register_list_commands(subparsers)
 
@@ -213,6 +273,8 @@ For more help on a specific command:
         )
         run_parser.add_argument('--force-rerun', action='store_true', dest='force_rerun',
                               help='Force rerun of all steps')
+        run_parser.add_argument('--resume', action='store_true', dest='resume_calibration',
+                              help='Resume an interrupted calibration from its checkpoint (sets CALIBRATION_RESUME)')
         run_parser.add_argument('--continue-on-error', action='store_true', dest='continue_on_error',
                               help='Continue executing steps even if errors occur')
         run_parser.set_defaults(func=WorkflowCommands.run)
@@ -227,6 +289,8 @@ For more help on a specific command:
                                help='Step to execute (use full name or alias; see "workflow list-steps")')
         step_parser.add_argument('--force-rerun', action='store_true', dest='force_rerun',
                                help='Force rerun of this step')
+        step_parser.add_argument('--resume', action='store_true', dest='resume_calibration',
+                              help='Resume an interrupted calibration from its checkpoint (sets CALIBRATION_RESUME)')
         step_parser.set_defaults(func=WorkflowCommands.run_step)
 
         # workflow steps (multiple)
@@ -239,6 +303,8 @@ For more help on a specific command:
                                 help='Steps to execute in order (use full names or aliases; see "workflow list-steps")')
         steps_parser.add_argument('--force-rerun', action='store_true', dest='force_rerun',
                                 help='Force rerun of these steps')
+        steps_parser.add_argument('--resume', action='store_true', dest='resume_calibration',
+                              help='Resume an interrupted calibration from its checkpoint (sets CALIBRATION_RESUME)')
         steps_parser.set_defaults(func=WorkflowCommands.run_steps)
 
         # workflow status
@@ -274,6 +340,8 @@ For more help on a specific command:
                                  help='Step to resume from (use full name or alias; see "workflow list-steps")')
         resume_parser.add_argument('--force-rerun', action='store_true', dest='force_rerun',
                                  help='Force rerun from this step')
+        resume_parser.add_argument('--resume', action='store_true', dest='resume_calibration',
+                              help='Resume an interrupted calibration from its checkpoint (sets CALIBRATION_RESUME)')
         resume_parser.set_defaults(func=WorkflowCommands.resume)
 
         # workflow clean
@@ -412,13 +480,17 @@ For more help on a specific command:
             'install',
             help='Install external tools'
         )
+        default_tools = get_default_tools()
+        optional_tools = get_optional_tools()
         _tools_help = (
-            'Tools to install. If not specified, installs all default tools.\n'
+            'Tools to install. If none are named, installs the default tools.\n'
             '\n'
-            f'  Default ({len(DEFAULT_TOOLS)} tools — covers every process-based model '
-            'in the paper Fig 4/Fig 8 ensemble):\n'
-            f'    {", ".join(DEFAULT_TOOLS)}\n'
-            f'  Experimental (explicit opt-in): {", ".join(EXPERIMENTAL_TOOLS)}\n'
+            f'  Default ({len(default_tools)} tools):\n'
+            f'    {", ".join(default_tools)}\n'
+            f'  Optional ({len(optional_tools)} tools, installed only when named):\n'
+            f'    {", ".join(optional_tools)}\n'
+            '  Tools required by a named tool (e.g. sundials for summa) are\n'
+            '  added automatically. --paper-repro installs the Paper 3 set.\n'
             '\n'
             '  JAX re-implementations (HBV*, SACSMA*, XAJ*, HECHMS*, TOPMODEL*,\n'
             '  SUMMA+MOD) arrive automatically with "pip install symfluence"\n'
@@ -430,14 +502,25 @@ For more help on a specific command:
         )
         install_parser.add_argument('tools', nargs='*', metavar='TOOL',
                                   help=_tools_help)
+        install_parser.add_argument('--paper-repro', action='store_true',
+                                  help=(
+                                      'Install exactly the binaries the Paper 3 case studies need '
+                                      f'({len(PAPER_REPRO_TOOLS)} tools: {", ".join(PAPER_REPRO_TOOLS)}). '
+                                      'Implies --patched (the paper runs RHESSys with the '
+                                      'SYMFLUENCE subsurface-GW physics).'
+                                  ))
         install_parser.add_argument('--force', action='store_true',
-                                  help='Force reinstall even if already installed')
+                                  help='Force reinstall of the named tools even if already '
+                                       'installed (auto-added dependencies are only rebuilt '
+                                       'when they fail verification)')
         install_parser.add_argument('--patched', action='store_true',
-                                  help='Apply SYMFLUENCE patches (currently: RHESSys GW recharge + NaN guards)')
+                                  help='Apply SYMFLUENCE patches (currently: RHESSys GW recharge + NaN guards; GSFLOW glacier conservation; mHM non-hourly time step; SUMMA glacier diagnostics/snow routing)')
         install_parser.add_argument('--branch', type=str, default=None,
-                                  help='Override the default git branch for the tool(s) being installed')
+                                  help='Override the default git branch for the named tool(s) '
+                                       '(not applied to auto-added dependencies)')
         install_parser.add_argument('--git-hash', type=str, default=None,
-                                  help='Checkout a specific git commit hash after cloning')
+                                  help='Checkout a specific git commit hash after cloning the '
+                                       'named tool(s) (not applied to auto-added dependencies)')
         install_parser.set_defaults(func=BinaryCommands.install)
 
         # binary validate
@@ -447,6 +530,10 @@ For more help on a specific command:
         )
         validate_parser.add_argument('--verbose', action='store_true',
                                    help='Show detailed validation output')
+        validate_parser.add_argument('--paper-repro', action='store_true',
+                                   help=f'Require the {len(PAPER_REPRO_TOOLS)} Paper 3 tools '
+                                        '(validated even when marked optional, so a missing '
+                                        'one fails instead of being skipped)')
         validate_parser.set_defaults(func=BinaryCommands.validate)
 
         # binary doctor
@@ -465,8 +552,11 @@ For more help on a specific command:
             '--tool', type=str, default=None,
             help='Install deps for a specific tool only (e.g. summa, fuse)'
         )
+        # SUPPRESS: a plain store_true default (False) would overwrite a
+        # global ``--dry-run`` given before the category and run for real.
         install_sysdeps_parser.add_argument(
-            '--dry-run', action='store_true',
+            '--dry-run', action='store_true', dest='dry_run',
+            default=argparse.SUPPRESS,
             help='Show install commands without executing them'
         )
         install_sysdeps_parser.set_defaults(func=BinaryCommands.install_sysdeps)
@@ -579,14 +669,19 @@ For more help on a specific command:
                                   help='Account to charge')
         submit_parser.add_argument('--partition', dest='job_partition', type=str,
                                   help='Partition/queue name')
-        submit_parser.add_argument('--modules', dest='job_modules', type=str, default='symfluence_modules',
-                                  help='Module to restore (default: symfluence_modules)')
-        submit_parser.add_argument('--conda-env', dest='conda_env', type=str, default='symfluence',
-                                  help='Conda environment (default: symfluence)')
+        submit_parser.add_argument('--modules', dest='job_modules', type=str, default=None,
+                                  help='Saved module collection to "module restore" in the job '
+                                       '(default: none; the job inherits the submitting environment)')
+        submit_parser.add_argument('--conda-env', dest='conda_env', type=str, default=None,
+                                  help='Conda environment to activate in the job (default: none)')
         submit_parser.add_argument('--wait', dest='submit_and_wait', action='store_true',
-                                  help='Submit and monitor job until completion')
+                                  help='Submit and monitor the job until it ends; exits non-zero '
+                                       'unless the job finishes in state COMPLETED')
         submit_parser.add_argument('--template', dest='slurm_template', type=str,
-                                  help='Custom SLURM template file')
+                                  help='Batch script to use instead of the generated #SBATCH header '
+                                       'and environment setup. The SYMFLUENCE command block replaces '
+                                       'the placeholder {{SYMFLUENCE_COMMAND}}, or is appended when '
+                                       'the template has none.')
         submit_parser.add_argument('workflow_args', nargs=argparse.REMAINDER,
                                   help='Workflow command and arguments to submit')
         submit_parser.set_defaults(func=JobCommands.submit)
@@ -633,54 +728,89 @@ For more help on a specific command:
 
         agent_parser = subparsers.add_parser(
             'agent',
-            help='Launch an installed coding-agent CLI, primed with SYMFLUENCE skills',
+            help='The SYMFLUENCE agent: modelling and coding sessions primed '
+                 'with skills, project context, and MCP tools',
             description=(
-                'Hand off to an installed coding-agent CLI (Claude Code, Codex, '
-                'Gemini, ...) primed with the SYMFLUENCE skills. Set the matching '
-                'API key (e.g. ANTHROPIC_API_KEY) and run `symfluence agent launch`. '
-                'Override CLI detection with SYMFLUENCE_AGENT_CLI; skip skill '
-                'materialization with SYMFLUENCE_NO_SKILLS.'
+                'Two session modes, both primed as the SYMFLUENCE agent: '
+                '`agent model` drives experiments (configs, runs, calibrations, '
+                'results) conversationally; `agent code` extends the platform in '
+                'a host coding-agent CLI (Claude Code, Codex, Gemini, ...). '
+                'Bare `symfluence agent` opens the TUI to pick a mode. Set the '
+                'matching API key (e.g. ANTHROPIC_API_KEY). Override CLI '
+                'detection with --cli or SYMFLUENCE_AGENT_CLI; skip all priming '
+                'with --no-skills or SYMFLUENCE_NO_SKILLS.'
             )
         )
         agent_subparsers = agent_parser.add_subparsers(
             dest='action',
-            required=True,
-            help='Agent action',
+            required=False,
+            help='Agent action (omit to open the TUI agent screen)',
             metavar='<action>'
         )
+        agent_parser.set_defaults(func=AgentCommands.home)
 
-        # agent launch
+        def _add_session_args(parser, direct_flag: bool) -> None:
+            parser.add_argument('prompt', type=str, nargs='?', default=None,
+                                help='Optional one-shot prompt; omit for interactive mode')
+            parser.add_argument('--cli', type=str, default=None,
+                                help='Agent CLI to launch (e.g. claude, codex, gemini); '
+                                     'overrides auto-detection and SYMFLUENCE_AGENT_CLI')
+            parser.add_argument('--no-skills', action='store_true',
+                                help='Launch the bare CLI without any SYMFLUENCE priming')
+            if direct_flag:
+                parser.add_argument('--direct', action='store_true',
+                                    help='Skip the TUI agent screen and hand off to the '
+                                         'agent CLI immediately')
+            parser.add_argument('extra', nargs=argparse.REMAINDER,
+                                help='Extra args forwarded to the agent CLI (after --)')
+
+        # agent model
+        model_parser = agent_subparsers.add_parser(
+            'model',
+            help='Modelling session: run experiments conversationally '
+                 '(configs, runs, calibrations, results)'
+        )
+        _add_session_args(model_parser, direct_flag=False)
+        model_parser.set_defaults(func=AgentCommands.model)
+
+        # agent code
+        code_parser = agent_subparsers.add_parser(
+            'code',
+            help='Coding session: extend the platform in a coding-agent CLI'
+        )
+        _add_session_args(code_parser, direct_flag=True)
+        code_parser.set_defaults(func=AgentCommands.code)
+
+        # agent launch (deprecated alias -> code)
         launch_parser = agent_subparsers.add_parser(
             'launch',
-            help='Launch the agent (interactive, or one-shot with a PROMPT)'
+            help='[deprecated] alias for `agent code`'
         )
-        launch_parser.add_argument('prompt', type=str, nargs='?', default=None,
-                                   help='Optional one-shot prompt; omit for interactive mode')
-        launch_parser.add_argument('extra', nargs=argparse.REMAINDER,
-                                   help='Extra args forwarded to the agent CLI (after --)')
+        _add_session_args(launch_parser, direct_flag=True)
         launch_parser.set_defaults(func=AgentCommands.launch)
 
-        # agent start (deprecated alias -> launch, interactive)
-        start_parser = agent_subparsers.add_parser(
-            'start',
-            help='[deprecated] alias for `agent launch`'
+        # agent doctor
+        agent_doctor_parser = agent_subparsers.add_parser(
+            'doctor',
+            help='Diagnose the agent setup (runtimes, keys, per-mode priming, '
+                 'MCP server)'
         )
-        start_parser.add_argument('--verbose', action='store_true',
-                                  help='(deprecated, ignored)')
-        start_parser.add_argument('extra', nargs=argparse.REMAINDER,
-                                  help='Extra args forwarded to the agent CLI (after --)')
-        start_parser.set_defaults(func=AgentCommands.start)
+        agent_doctor_parser.add_argument('--json', action='store_true',
+                                         help='Emit the diagnosis as JSON')
+        agent_doctor_parser.set_defaults(func=AgentCommands.doctor)
 
-        # agent run (deprecated alias -> launch PROMPT)
-        run_parser = agent_subparsers.add_parser(
-            'run',
-            help='[deprecated] alias for `agent launch PROMPT`'
+        # agent mcp
+        mcp_parser = agent_subparsers.add_parser(
+            'mcp',
+            help='Serve the SYMFLUENCE MCP server on stdio (used by the agent '
+                 'session verbs)'
         )
-        run_parser.add_argument('prompt', type=str,
-                                help='Prompt to execute')
-        run_parser.add_argument('--verbose', action='store_true',
-                                help='(deprecated, ignored)')
-        run_parser.set_defaults(func=AgentCommands.run)
+        # Named --mode (not --profile): --profile is a global profiling flag
+        # and would be hoisted away from this subcommand.
+        mcp_parser.add_argument('--mode', type=str, default=None,
+                                choices=['model', 'code'],
+                                help="Serve only one agent mode's tool profile")
+        mcp_parser.set_defaults(func=AgentCommands.mcp)
 
     def _register_list_commands(self, subparsers):
         """Register the registry/config introspection command."""
@@ -728,7 +858,13 @@ For more help on a specific command:
         launch_parser.add_argument('--address', type=str, default='127.0.0.1', metavar='HOST',
                                    help='Interface to bind (default: 127.0.0.1, local only). '
                                         'A non-loopback value such as 0.0.0.0 exposes the GUI '
-                                        'on the network.')
+                                        'on the network (no authentication) and requires '
+                                        '--allow-origin.')
+        launch_parser.add_argument('--allow-origin', dest='allow_origin', action='append',
+                                   default=None, metavar='HOST:PORT',
+                                   help='Websocket origin to accept (the host:port browsers use '
+                                        'to reach the GUI). Repeatable. Required when --address '
+                                        'is not loopback.')
         launch_parser.add_argument('--no-browser', action='store_true', dest='no_browser',
                                    help='Do not auto-open a browser tab')
         launch_parser.add_argument('--demo', type=str, default=None, metavar='NAME',
@@ -840,6 +976,43 @@ For more help on a specific command:
         )
         doctor_parser.set_defaults(func=DoctorCommands.doctor, action='doctor')
 
+    def _register_ensemble_commands(self, subparsers):
+        """Register the top-level ensemble (multi-model comparison) command."""
+        from .commands import EnsembleCommands
+
+        parser = subparsers.add_parser(
+            'ensemble',
+            help='Combine and compare multi-model members',
+            description='Equal-weight, skill-weighted (weights fitted on the calibration '
+                        'period only), median and vote-weighted combinations of member '
+                        'discharge series; scores every member and combination per period '
+                        'and tabulates each member\'s comparison conditions.',
+            parents=[self.common_parser],
+        )
+        parser.add_argument('--manifest', type=str, default=None,
+                            help='Ensemble manifest YAML (members, observations, periods)')
+        parser.add_argument('--member', action='append', default=None, metavar='NAME=PATH',
+                            help='Member discharge CSV (repeatable; instead of --manifest)')
+        parser.add_argument('--obs', type=str, default=None, help='Observed discharge CSV')
+        parser.add_argument('--obs-column', dest='obs_column', default=None,
+                            help='Discharge column of --obs (auto-detected if omitted)')
+        parser.add_argument('--calibration-period', dest='calibration_period', default=None,
+                            metavar='"START, END"')
+        parser.add_argument('--evaluation-period', dest='evaluation_period', default=None,
+                            metavar='"START, END"')
+        parser.add_argument('--test-period', dest='test_period', default=None,
+                            metavar='"START, END"')
+        parser.add_argument('--period-config', dest='period_config', default=None,
+                            help='SYMFLUENCE config to take CALIBRATION/EVALUATION/TEST_PERIOD from')
+        parser.add_argument('--weighting', choices=['kge', 'inverse_mse'], default='kge',
+                            help='Skill weighting fitted on the calibration period (default: kge)')
+        parser.add_argument('--median', action='store_true', help='Also report the member median')
+        parser.add_argument('--resample', default=None,
+                            help="Resample members and obs first (pandas rule, e.g. 'D')")
+        parser.add_argument('--output', '-o', default='ensemble_comparison',
+                            help='Output directory (default: ./ensemble_comparison)')
+        parser.set_defaults(func=EnsembleCommands.ensemble, action='ensemble')
+
     def _register_fews_commands(self, subparsers):
         """Register Delft-FEWS adapter commands."""
         from .commands import FEWSCommands
@@ -847,7 +1020,9 @@ For more help on a specific command:
         fews_parser = subparsers.add_parser(
             'fews',
             help='Delft-FEWS adapter operations',
-            description='Run FEWS General Adapter pre/post processing and launch openFEWS'
+            description='Run FEWS General Adapter pre/post processing and launch an '
+                        'existing Delft-FEWS installation (FEWS itself is obtained '
+                        'from Deltares, not installed by SYMFLUENCE)'
         )
         fews_subparsers = fews_parser.add_subparsers(
             dest='action',
@@ -889,7 +1064,7 @@ For more help on a specific command:
         # fews run
         run_parser = fews_subparsers.add_parser(
             'run',
-            help='Run full FEWS adapter cycle (pre -> model -> post)',
+            help='Run full FEWS adapter cycle (pre -> model -> post); requires --config',
             parents=[self.common_parser]
         )
         run_parser.add_argument('--run-info', dest='run_info', type=str, required=True,
@@ -904,13 +1079,15 @@ For more help on a specific command:
         # fews launch
         launch_parser = fews_subparsers.add_parser(
             'launch',
-            help='Launch openFEWS with SYMFLUENCE adapter support',
+            help='Launch an existing Delft-FEWS installation (FEWS_HOME) with '
+                 'SYMFLUENCE adapter support',
             parents=[self.common_parser]
         )
         launch_parser.add_argument('--port', type=int, default=8080,
-                                   help='Server port for openFEWS (default: 8080)')
+                                   help='Accepted for compatibility; ignored (Delft-FEWS is '
+                                        'a desktop application)')
         launch_parser.add_argument('--no-browser', action='store_true', dest='no_browser',
-                                   help='Do not auto-open a browser')
+                                   help='Accepted for compatibility; ignored')
         launch_parser.set_defaults(func=FEWSCommands.launch)
 
     def parse_args(self, args: Optional[List[str]] = None) -> argparse.Namespace:
@@ -923,4 +1100,68 @@ For more help on a specific command:
         Returns:
             Parsed arguments namespace
         """
-        return self.parser.parse_args(args)
+        raw_args = list(sys.argv[1:] if args is None else args)
+        return self.parser.parse_args(self._normalize_global_options(raw_args))
+
+    def _passthrough_boundary(self, args: List[str]) -> int:
+        """Index where pass-through territory begins (nothing is hoisted from there).
+
+        Walks the subcommand tree along the positional tokens; the boundary is a
+        literal ``--``, or the token right after a subcommand whose parser
+        declares a ``REMAINDER`` positional (e.g. ``agent launch``'s ``extra``)
+        — everything beyond belongs to the host tool, not to symfluence.
+        """
+        parser = self.parser
+        index = 0
+        while index < len(args):
+            token = args[index]
+            # Security rationale: argv separator, not a password
+            if token == '--':  # nosec B105
+                return index
+            if token.startswith('-'):
+                option = token.partition('=')[0]
+                if option in GLOBAL_VALUE_OPTIONS and '=' not in token:
+                    index += 2
+                    continue
+                index += 1
+                continue
+            subparsers = next(
+                (a for a in parser._actions
+                 if isinstance(a, argparse._SubParsersAction)), None)
+            if subparsers is None or token not in subparsers.choices:
+                return len(args)  # leaf reached / unknown token: argparse decides
+            parser = subparsers.choices[token]
+            if any(a.nargs == argparse.REMAINDER for a in parser._actions):
+                return index + 1
+            index += 1
+        return len(args)
+
+    def _normalize_global_options(self, args: List[str]) -> List[str]:
+        """Allow global options before the category or after an action.
+
+        ``argparse`` parent parsers normally make option placement depend on
+        which leaf parser inherited the parent.  Move known global options to
+        the front before parsing — but never out of pass-through territory
+        (after ``--``, or anything following a subcommand with a ``REMAINDER``
+        positional), where identically-named flags belong to the host tool.
+        """
+        boundary = self._passthrough_boundary(args)
+        head, tail = args[:boundary], args[boundary:]
+
+        global_args: List[str] = []
+        remaining: List[str] = []
+        index = 0
+        while index < len(head):
+            token = head[index]
+            option, separator, _ = token.partition('=')
+            if option in GLOBAL_VALUE_OPTIONS:
+                global_args.append(token)
+                if not separator and index + 1 < len(head):
+                    index += 1
+                    global_args.append(head[index])
+            elif token in GLOBAL_FLAG_OPTIONS:
+                global_args.append(token)
+            else:
+                remaining.append(token)
+            index += 1
+        return global_args + remaining + tail

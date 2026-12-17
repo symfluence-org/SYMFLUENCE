@@ -26,14 +26,18 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
+from symfluence.core.modeling.evaluation_registry import EvaluationRegistry
+from symfluence.evaluation.evaluators import BasinETEvaluator as BasinETTarget
+from symfluence.evaluation.evaluators import BasinSCAEvaluator as BasinSCATarget
+from symfluence.evaluation.evaluators import BasinSWEEvaluator as BasinSWETarget
 from symfluence.evaluation.evaluators import ETEvaluator as ETTarget
+from symfluence.evaluation.evaluators import GlacierMassBalanceEvaluator as GlacierMBTarget
 from symfluence.evaluation.evaluators import GroundwaterEvaluator as GroundwaterTarget
 from symfluence.evaluation.evaluators import ModelEvaluator as CalibrationTarget
 from symfluence.evaluation.evaluators import SnowEvaluator as SnowTarget
 from symfluence.evaluation.evaluators import SoilMoistureEvaluator as SoilMoistureTarget
 from symfluence.evaluation.evaluators import StreamflowEvaluator as StreamflowTarget
 from symfluence.evaluation.evaluators import TWSEvaluator as TWSTarget
-from symfluence.evaluation.registry import EvaluationRegistry
 
 
 class MultivariateTarget(CalibrationTarget):
@@ -57,13 +61,16 @@ class MultivariateTarget(CalibrationTarget):
         self.objective_handler = obj_cls(config, logger) if obj_cls else None
 
         # Get requested variables from weights/metrics config
-        try:
-            if hasattr(config, '__getitem__'):  # Dict-like interface
-                weights = config.get('OBJECTIVE_WEIGHTS', config.get('objective_weights', {'STREAMFLOW': 1.0}))
-            else:
-                # Try attribute access for SymfluenceConfig
-                weights = getattr(config, 'OBJECTIVE_WEIGHTS', getattr(config, 'objective_weights', {'STREAMFLOW': 1.0}))
-        except (KeyError, ValueError, AttributeError):
+        from symfluence.core.mixins.config import resolve_config_value
+        weights = resolve_config_value(
+            config,
+            lambda: config.optimization.objective_weights,
+            default=None,
+            dict_key='OBJECTIVE_WEIGHTS',
+        )
+        if not weights and isinstance(config, dict):
+            weights = config.get('objective_weights')
+        if not weights:
             weights = {'STREAMFLOW': 1.0}
 
         self.variables = list(weights.keys()) if weights else ['STREAMFLOW']
@@ -185,5 +192,9 @@ __all__ = [
     'SnowTarget',
     'GroundwaterTarget',
     'TWSTarget',
-    'MultivariateTarget'
+    'MultivariateTarget',
+    'GlacierMBTarget',
+    'BasinSWETarget',
+    'BasinSCATarget',
+    'BasinETTarget',
 ]

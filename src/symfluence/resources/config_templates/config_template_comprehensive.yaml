@@ -72,6 +72,13 @@ MODEL_READY_FORCING_STRATEGY: symlink
 #   Usage:      14
 FORCE_RUN_ALL_STEPS: false
 
+# WORKFLOW_STEPS
+#   Type:        Optional[List[str]]
+#   Default:     None
+#   Source:      SystemConfig (system.py)
+#   Description: Scope `workflow run` to these steps (names or aliases); pipeline order always applies
+WORKFLOW_STEPS: null
+
 # LOG_FORMAT
 #   Type:        str
 #   Default:     detailed
@@ -120,6 +127,13 @@ STOP_ON_ERROR: true
 #   Source:      SystemConfig (system.py)
 #   Usage:      1
 RECORD_PROVENANCE: true
+
+# PROVENANCE_INPUT_HASH
+#   Type:        Literal['listing', 'content', 'none']
+#   Default:     listing
+#   Source:      SystemConfig (system.py)
+#   Description: Fingerprint forcing/observation inputs by file listing (names, sizes, mtimes), by full content SHA-256, or not at all
+PROVENANCE_INPUT_HASH: "listing"
 
 # SYMFLUENCE_CODE_DIR
 #   Type:        Path
@@ -183,73 +197,108 @@ HYPE_PARAMS_TO_CALIBRATE: ttmp,cmlt,cevp,lp,epotdist,rrcs1,rrcs2,rcgrw,rivvel,da
 
 # HYPE_SPINUP_DAYS
 #   Type:        int
-#   Default:     365
+#   Default:     None (derived from SPINUP_PERIOD; 365 when no period is set)
 #   Source:      HYPEConfig (model_configs.py)
 #   Usage:      3
-HYPE_SPINUP_DAYS: 365
+HYPE_SPINUP_DAYS: null
 
 # HYPE_INFILTRATION_MODEL
 #   Type:        Optional
 #   Default:     None
-#   Source:      HYPEConfig (model_configs_hydrology.py)
+#   Source:      HYPEConfig (models/hype/config_schema.py)
 #   Description: HYPE infiltration model option (info.txt modeloption)
 HYPE_INFILTRATION_MODEL: null
 
 # HYPE_PET_MODEL
 #   Type:        Optional
 #   Default:     None
-#   Source:      HYPEConfig (model_configs_hydrology.py)
+#   Source:      HYPEConfig (models/hype/config_schema.py)
 #   Description: HYPE potential evapotranspiration model option
 HYPE_PET_MODEL: null
 
 # HYPE_FROZEN_SOIL_MODEL
 #   Type:        Optional
 #   Default:     None
-#   Source:      HYPEConfig (model_configs_hydrology.py)
+#   Source:      HYPEConfig (models/hype/config_schema.py)
 #   Description: HYPE frozen soil model option
 HYPE_FROZEN_SOIL_MODEL: null
 
 # HYPE_SNOW_EVAPORATION
 #   Type:        Optional
 #   Default:     None
-#   Source:      HYPEConfig (model_configs_hydrology.py)
+#   Source:      HYPEConfig (models/hype/config_schema.py)
 #   Description: HYPE snow evaporation option
 HYPE_SNOW_EVAPORATION: null
 
 # HYPE_DEEP_GROUND
 #   Type:        Optional
 #   Default:     None
-#   Source:      HYPEConfig (model_configs_hydrology.py)
+#   Source:      HYPEConfig (models/hype/config_schema.py)
 #   Description: HYPE deep groundwater option
 HYPE_DEEP_GROUND: null
+
+# HYPE_GROUNDWATER_EXPORT
+#   Type:        Optional[bool]
+#   Default:     None (on when GROUNDWATER_MODEL is MODFLOW)
+#   Source:      HYPEConfig (models/hype/config_schema.py)
+#   Description: rcgrw groundwater leaves every subbasin as AQIN, the recharge of an external groundwater model
+HYPE_GROUNDWATER_EXPORT: null
 
 # HYPE_SURFACE_RUNOFF
 #   Type:        Optional
 #   Default:     None
-#   Source:      HYPEConfig (model_configs_hydrology.py)
+#   Source:      HYPEConfig (models/hype/config_schema.py)
 #   Description: HYPE surface runoff option
 HYPE_SURFACE_RUNOFF: null
 
 # HYPE_SOIL_INIT_WET
 #   Type:        Optional
 #   Default:     None
-#   Source:      HYPEConfig (model_configs_hydrology.py)
+#   Source:      HYPEConfig (models/hype/config_schema.py)
 #   Description: Initialize soil moisture at field capacity
 HYPE_SOIL_INIT_WET: null
 
 # HYPE_SOIL_LAYER_DEPTHS
 #   Type:        Optional
 #   Default:     None
-#   Source:      HYPEConfig (model_configs_hydrology.py)
+#   Source:      HYPEConfig (models/hype/config_schema.py)
 #   Description: Soil layer depths (m) for GeoData generation
 HYPE_SOIL_LAYER_DEPTHS: null
 
 # HYPE_PARAM_BOUNDS
 #   Type:        Optional
 #   Default:     None
-#   Source:      HYPEConfig (model_configs_hydrology.py)
+#   Source:      HYPEConfig (models/hype/config_schema.py)
 #   Description: Hype Param Bounds
 HYPE_PARAM_BOUNDS: null
+
+# HYPE_OUTLET_LAKES
+#   Type:        Optional[Dict[str, Dict[str, float]]]
+#   Default:     None
+#   Source:      HYPEConfig (models/hype/config_schema.py)
+#   Description: Outlet lakes: sub-basin id -> {depth: mean depth (m), fraction: lake share of the sub-basin (default 1)}
+HYPE_OUTLET_LAKES: null
+
+# HYPE_LAKE_LANDUSE
+#   Type:        int
+#   Default:     17
+#   Source:      HYPEConfig (models/hype/config_schema.py)
+#   Description: Land use id of the outlet-lake class
+HYPE_LAKE_LANDUSE: 17
+
+# HYPE_LAKE_GRATK
+#   Type:        float
+#   Default:     100.0
+#   Source:      HYPEConfig (models/hype/config_schema.py)
+#   Description: Outlet-lake general rating coefficient gratk (written when outlet lakes are set; calibration name gratk)
+HYPE_LAKE_GRATK: 100.0
+
+# HYPE_LAKE_GRATP
+#   Type:        float
+#   Default:     1.5
+#   Source:      HYPEConfig (models/hype/config_schema.py)
+#   Description: Outlet-lake general rating exponent gratp (written when outlet lakes are set; calibration name gratp)
+HYPE_LAKE_GRATP: 1.5
 
 
 # 11. NGEN Model Configuration
@@ -361,28 +410,28 @@ NGEN_MODULES_SELECTED: "SLOTH,PET,CFE"
 # SETTINGS_NGEN_REALIZATION
 #   Type:        Optional
 #   Default:     None
-#   Source:      NGENConfig (model_configs_hydrology.py)
+#   Source:      NGENConfig (models/ngen/config_schema.py)
 #   Description: Realization config filename (default realization_config.json)
 SETTINGS_NGEN_REALIZATION: null
 
 # CALIBRATION_NEXUS_ID
 #   Type:        Optional
 #   Default:     None
-#   Source:      NGENConfig (model_configs_hydrology.py)
+#   Source:      NGENConfig (models/ngen/config_schema.py)
 #   Description: Nexus ID whose output is used for calibration
 CALIBRATION_NEXUS_ID: null
 
 # CALIBRATION_WARMUP_DAYS
 #   Type:        Optional
 #   Default:     None
-#   Source:      NGENConfig (model_configs_hydrology.py)
+#   Source:      NGENConfig (models/ngen/config_schema.py)
 #   Description: Warmup days excluded from calibration metrics
 CALIBRATION_WARMUP_DAYS: null
 
 # EXPERIMENT_OUTPUT_NGEN
 #   Type:        str
 #   Default:     default
-#   Source:      NGENConfig (model_configs_hydrology.py)
+#   Source:      NGENConfig (models/ngen/config_schema.py)
 #   Description: Experiment Output Ngen
 EXPERIMENT_OUTPUT_NGEN: "default"
 
@@ -446,6 +495,13 @@ MESH_DDB_VARS: default
 #   Usage:      3
 MESH_DS_MAIN_ID: default
 
+# MESH_RUNMODE
+#   Type:        str
+#   Default:     default
+#   Source:      MESHConfig (models/mesh/config_schema.py)
+#   Usage:      1
+MESH_RUNMODE: default
+
 # MESH_EXE
 #   Type:        str
 #   Default:     mesh.exe
@@ -501,6 +557,20 @@ MESH_HRU_DIM: default
 #   Source:      MESHConfig (model_configs.py)
 #   Usage:      6
 MESH_INSTALL_PATH: default
+
+# MESH_PRECIP_LAPSE_RATE
+#   Type:        float
+#   Default:     0.0
+#   Source:      ForcingConfig (forcing.py)
+#   Description: Orographic precip gradient per metre of elevation (0.0004 = +4%/100 m); 0.0 = unchanged
+MESH_PRECIP_LAPSE_RATE: 0.0
+
+# MESH_PRECIP_MULTIPLIER
+#   Type:        float
+#   Default:     1.0
+#   Source:      ForcingConfig (forcing.py)
+#   Description: Uniform gauge-undercatch precip correction for all elevation bands; must be > 0
+MESH_PRECIP_MULTIPLIER: 1.0
 
 # MESH_SPATIAL_MODE
 #   Type:        str
@@ -602,10 +672,10 @@ MESH_APPLY_PARAMS_ALL_GRUS: true
 
 # MESH_USE_LANDCOVER_MULTIPLIERS
 #   Type:        bool
-#   Default:     True
+#   Default:     False
 #   Source:      MESHConfig (model_configs.py)
-#   Usage:      Use landcover-based parameter multipliers
-MESH_USE_LANDCOVER_MULTIPLIERS: true
+#   Usage:      Scale calibrated KSAT/SDEP/MANN_CLASS per land-cover class (heuristic, opt-in)
+MESH_USE_LANDCOVER_MULTIPLIERS: false
 
 # MESH_ENABLE_FROZEN_SOIL
 #   Type:        bool
@@ -624,9 +694,93 @@ MESH_DAILY_TOLERANCE_DAYS: 1
 # MESH_PARAM_BOUNDS
 #   Type:        Optional
 #   Default:     None
-#   Source:      MESHConfig (model_configs_hydrology.py)
+#   Source:      MESHConfig (models/mesh/config_schema.py)
 #   Description: Mesh Param Bounds
 MESH_PARAM_BOUNDS: null
+
+# MESH_SOIL_SAND
+#   Type:        Optional[List[float]]
+#   Default:     None
+#   Source:      MESHConfig (models/mesh/config_schema.py)
+#   Description: Override per-layer soil SAND percentage (CLASS line 14) across all GRU blocks.
+MESH_SOIL_SAND: null
+
+# MESH_SOIL_CLAY
+#   Type:        Optional[List[float]]
+#   Default:     None
+#   Source:      MESHConfig (models/mesh/config_schema.py)
+#   Description: Override per-layer soil CLAY percentage (CLASS line 15).
+MESH_SOIL_CLAY: null
+
+# MESH_SOIL_ORGM
+#   Type:        Optional[List[float]]
+#   Default:     None
+#   Source:      MESHConfig (models/mesh/config_schema.py)
+#   Description: Override per-layer soil organic matter fraction (CLASS line 16).
+MESH_SOIL_ORGM: null
+
+# MESH_DD
+#   Type:        Optional[float]
+#   Default:     None
+#   Source:      MESHConfig (models/mesh/config_schema.py)
+#   Description: Override CLASS drainage density DD (line 12, DRN/SDEP/FARE/DD).
+MESH_DD: null
+
+# MESH_MID
+#   Type:        Optional[int]
+#   Default:     None
+#   Source:      MESHConfig (models/mesh/config_schema.py)
+#   Description: Override CLASS MID soil-layer flag (line 13, XSLP/XDRAINH/MANN/KSAT/MID).
+MESH_MID: null
+
+# MESH_INIT_TBAR
+#   Type:        Optional[List[float]]
+#   Default:     None
+#   Source:      MESHConfig (models/mesh/config_schema.py)
+#   Description: Override initial soil-layer temperatures TBAR (CLASS line 17).
+MESH_INIT_TBAR: null
+
+# MESH_INIT_THLQ
+#   Type:        Optional[List[float]]
+#   Default:     None
+#   Source:      MESHConfig (models/mesh/config_schema.py)
+#   Description: Override initial liquid soil-moisture THLQ (CLASS line 18).
+MESH_INIT_THLQ: null
+
+# MESH_VEG_CMAS
+#   Type:        Optional[float]
+#   Default:     None
+#   Source:      MESHConfig (models/mesh/config_schema.py)
+#   Description: Override CLASS canopy mass CMAS (line 07, 4xCMAS).
+MESH_VEG_CMAS: null
+
+# MESH_VEG_QA50
+#   Type:        Optional[float]
+#   Default:     None
+#   Source:      MESHConfig (models/mesh/config_schema.py)
+#   Description: Override CLASS reference VPD QA50 (line 09, 4xQA50).
+MESH_VEG_QA50: null
+
+# MESH_VEG_VPDA
+#   Type:        Optional[float]
+#   Default:     None
+#   Source:      MESHConfig (models/mesh/config_schema.py)
+#   Description: Override CLASS VPD slope VPDA (line 10, 4xVPDA).
+MESH_VEG_VPDA: null
+
+# MESH_VEG_VPDB
+#   Type:        Optional[float]
+#   Default:     None
+#   Source:      MESHConfig (models/mesh/config_schema.py)
+#   Description: Override CLASS VPD exponent VPDB (line 10, 4xVPDB).
+MESH_VEG_VPDB: null
+
+# MESH_IWF
+#   Type:        Optional[int]
+#   Default:     None
+#   Source:      MESHConfig (models/mesh/config_schema.py)
+#   Description: Override interflow flag IWF in hydrology.ini (0=off, 1=on).
+MESH_IWF: null
 
 
 # 13. Routing Model (mizuRoute)
@@ -827,7 +981,7 @@ MIZUROUTE_TIMEOUT: 3600
 # MIZUROUTE_NUM_THREADS
 #   Type:        Optional
 #   Default:     None
-#   Source:      MizuRouteConfig (model_configs_routing.py)
+#   Source:      MizuRouteConfig (models/mizuroute/config_schema.py)
 #   Description: OpenMP thread count for the mizuRoute subprocess
 MIZUROUTE_NUM_THREADS: null
 
@@ -839,132 +993,8 @@ MIZUROUTE_NUM_THREADS: null
 MIZUROUTE_TIME_ROUNDING_FREQ: "h"
 
 
-# 14. dRoute Configuration (EXPERIMENTAL)
+# 14. t-route Routing Configuration
 # ================================================================================
-# dRoute is a C++ river routing library with Python bindings that offers:
-# - Multiple routing methods (Muskingum-Cunge, IRF, Lag, Diffusive Wave, KWT)
-# - Native automatic differentiation for gradient-based calibration
-# - mizuRoute-compatible network topology format
-
-# DROUTE_EXECUTION_MODE
-#   Type:        Literal['python', 'subprocess']
-#   Default:     python
-#   Source:      DRouteConfig (model_configs.py)
-#   Description: Execution mode - python API (preferred) or subprocess fallback
-DROUTE_EXECUTION_MODE: "python"
-
-# DROUTE_INSTALL_PATH
-#   Type:        str
-#   Default:     default
-#   Source:      DRouteConfig (model_configs.py)
-#   Description: Path to dRoute installation directory
-DROUTE_INSTALL_PATH: "default"
-
-# DROUTE_EXE
-#   Type:        str
-#   Default:     droute
-#   Source:      DRouteConfig (model_configs.py)
-#   Description: dRoute executable name
-DROUTE_EXE: "droute"
-
-# SETTINGS_DROUTE_PATH
-#   Type:        str
-#   Default:     default
-#   Source:      DRouteConfig (model_configs.py)
-#   Description: Path to dRoute settings directory
-SETTINGS_DROUTE_PATH: "default"
-
-# DROUTE_ROUTING_METHOD
-#   Type:        Literal['muskingum_cunge', 'irf', 'lag', 'diffusive_wave', 'kwt']
-#   Default:     muskingum_cunge
-#   Source:      DRouteConfig (model_configs.py)
-#   Description: Routing scheme to use
-DROUTE_ROUTING_METHOD: "muskingum_cunge"
-
-# DROUTE_ROUTING_DT
-#   Type:        int
-#   Default:     3600
-#   Source:      DRouteConfig (model_configs.py)
-#   Description: Routing timestep in seconds (60-86400)
-DROUTE_ROUTING_DT: 3600
-
-# DROUTE_ENABLE_GRADIENTS
-#   Type:        bool
-#   Default:     false
-#   Source:      DRouteConfig (model_configs.py)
-#   Description: Enable automatic differentiation for gradient-based calibration
-DROUTE_ENABLE_GRADIENTS: false
-
-# DROUTE_AD_BACKEND
-#   Type:        Literal['codipack', 'enzyme']
-#   Default:     codipack
-#   Source:      DRouteConfig (model_configs.py)
-#   Description: AD backend (requires dRoute compiled with AD support)
-DROUTE_AD_BACKEND: "codipack"
-
-# DROUTE_TOPOLOGY_FILE
-#   Type:        str
-#   Default:     topology.nc
-#   Source:      DRouteConfig (model_configs.py)
-#   Description: Network topology filename
-DROUTE_TOPOLOGY_FILE: "topology.nc"
-
-# DROUTE_TOPOLOGY_FORMAT
-#   Type:        Literal['netcdf', 'geojson', 'csv']
-#   Default:     netcdf
-#   Source:      DRouteConfig (model_configs.py)
-#   Description: Format of topology file
-DROUTE_TOPOLOGY_FORMAT: "netcdf"
-
-# DROUTE_CONFIG_FILE
-#   Type:        str
-#   Default:     droute_config.yaml
-#   Source:      DRouteConfig (model_configs.py)
-#   Description: dRoute configuration filename
-DROUTE_CONFIG_FILE: "droute_config.yaml"
-
-# DROUTE_FROM_MODEL
-#   Type:        str
-#   Default:     default
-#   Source:      DRouteConfig (model_configs.py)
-#   Description: Source model for runoff input (SUMMA, FUSE, GR, etc.)
-DROUTE_FROM_MODEL: "default"
-
-# EXPERIMENT_OUTPUT_DROUTE
-#   Type:        str
-#   Default:     default
-#   Source:      DRouteConfig (model_configs.py)
-#   Description: Path for dRoute experiment output
-EXPERIMENT_OUTPUT_DROUTE: "default"
-
-# EXPERIMENT_LOG_DROUTE
-#   Type:        str
-#   Default:     default
-#   Source:      DRouteConfig (model_configs.py)
-#   Description: Path for dRoute experiment logs
-EXPERIMENT_LOG_DROUTE: "default"
-
-# DROUTE_PARAMS_TO_CALIBRATE
-#   Type:        str
-#   Default:     velocity,diffusivity
-#   Source:      DRouteConfig (model_configs.py)
-#   Description: Comma-separated list of dRoute parameters to calibrate
-DROUTE_PARAMS_TO_CALIBRATE: "velocity,diffusivity"
-
-# CALIBRATE_DROUTE
-#   Type:        bool
-#   Default:     false
-#   Source:      DRouteConfig (model_configs.py)
-#   Description: Enable dRoute calibration
-CALIBRATE_DROUTE: false
-
-# DROUTE_TIMEOUT
-#   Type:        int
-#   Default:     3600
-#   Source:      DRouteConfig (model_configs.py)
-#   Description: Maximum execution time in seconds (60-86400)
-DROUTE_TIMEOUT: 3600
-
 
 # 15b. T-Route (NOAA OWP) Channel Routing Configuration
 # ================================================================================
@@ -1186,23 +1216,16 @@ LSTM_TRAIN_THROUGH_ROUTING: false
 # LSTM_PARAMS_TO_CALIBRATE
 #   Type:        Optional
 #   Default:     None
-#   Source:      LSTMConfig (model_configs_ml_fire.py)
+#   Source:      LSTMConfig (models/lstm/config_schema.py)
 #   Description: Comma-separated parameter names for LSTM calibration
 LSTM_PARAMS_TO_CALIBRATE: null
 
 # LSTM_PARAMETER_BOUNDS
 #   Type:        Optional
 #   Default:     None
-#   Source:      LSTMConfig (model_configs_ml_fire.py)
+#   Source:      LSTMConfig (models/lstm/config_schema.py)
 #   Description: Lstm Parameter Bounds
 LSTM_PARAMETER_BOUNDS: null
-
-# lstm
-#   Type:        LSTMConfig
-#   Default:     None
-#   Source:      ModelConfig (model_configs.py)
-#   Usage:      19
-lstm: null
 
 
 # 15. Optimization & Calibration
@@ -1472,10 +1495,10 @@ NSGA2_PRIMARY_TARGET: "streamflow"
 
 # NSGA2_SECONDARY_METRIC
 #   Type:        str
-#   Default:     KGE
+#   Default:     KGE_LOG
 #   Source:      NSGA2Config (optimization.py)
 #   Usage:      3
-NSGA2_SECONDARY_METRIC: "KGE"
+NSGA2_SECONDARY_METRIC: "KGE_LOG"
 
 # NSGA2_SECONDARY_TARGET
 #   Type:        str
@@ -1603,6 +1626,13 @@ DREAM_TEMPERATURE: 1.0
 #   Usage:      IQR multiplier for outlier chain detection
 DREAM_OUTLIER_THRESHOLD: 2.0
 
+# DREAM_LIKELIHOOD
+#   Type:        Literal
+#   Default:     formal
+#   Source:      DREAMConfig (optimization.py)
+#   Description: 'formal': DREAM samples the posterior under the Box-Cox AR(1) likelihood (OPTIMIZATION_METRIC is replaced by LOGLIK_BC_AR1). 'informal': exp(OPTIMIZATION_METRIC / DREAM_TEMPERATURE) is used as a pseudo-likelihood -- not a Bayesian posterior.
+DREAM_LIKELIHOOD: "formal"
+
 # GA_CROSSOVER_RATE
 #   Type:        float
 #   Default:     0.9
@@ -1714,6 +1744,76 @@ GLUE_SHAPING_FACTOR: 1.0
 #   Source:      GLUEConfig (optimization.py)
 #   Usage:      Sampling method (lhs or uniform)
 GLUE_SAMPLING: "lhs"
+
+# UQ_SAVE_SAMPLES
+#   Type:        bool
+#   Default:     True
+#   Source:      UncertaintyConfig (optimization.py)
+#   Description: Write DREAM posterior / GLUE behavioural parameter samples (with objective values) to <slug>_uq_samples.nc in the results dir
+UQ_SAVE_SAMPLES: true
+
+# UQ_PREDICTIVE_RUNS
+#   Type:        int
+#   Default:     50
+#   Source:      UncertaintyConfig (optimization.py)
+#   Description: Maximum number of posterior/behavioural parameter sets re-run over the full period to build predictive intervals (0 disables)
+UQ_PREDICTIVE_RUNS: 50
+
+# UQ_QUANTILES
+#   Type:        List
+#   Default:     [0.05, 0.25, 0.5, 0.75, 0.95]
+#   Source:      UncertaintyConfig (optimization.py)
+#   Description: Predictive quantiles written to <slug>_predictive_quantiles.csv
+UQ_QUANTILES: [0.05, 0.25, 0.5, 0.75, 0.95]
+
+# UQ_RESIDUAL_DRAWS
+#   Type:        int
+#   Default:     20
+#   Source:      UncertaintyConfig (optimization.py)
+#   Description: Error-model realisations per parameter set for the total predictive distribution of a formal-likelihood DREAM run (0 = parameter uncertainty only)
+UQ_RESIDUAL_DRAWS: 20
+
+# SENSITIVITY_METHODS
+#   Type:        List
+#   Default:     ['morris']
+#   Source:      SensitivityConfig (optimization.py)
+#   Description: Design-based methods to run: 'morris' (elementary effects, r*(d+1) runs) and/or 'sobol' (Saltelli design, N*(d+2) runs)
+SENSITIVITY_METHODS: ["morris"]
+
+# SENSITIVITY_SOBOL_N
+#   Type:        int
+#   Default:     256
+#   Source:      SensitivityConfig (optimization.py)
+#   Description: Base sample size N of the Saltelli design (power of 2)
+SENSITIVITY_SOBOL_N: 256
+
+# SENSITIVITY_MORRIS_TRAJECTORIES
+#   Type:        int
+#   Default:     10
+#   Source:      SensitivityConfig (optimization.py)
+#   Description: Number of Morris trajectories r
+SENSITIVITY_MORRIS_TRAJECTORIES: 10
+
+# SENSITIVITY_MORRIS_LEVELS
+#   Type:        int
+#   Default:     4
+#   Source:      SensitivityConfig (optimization.py)
+#   Description: Number of grid levels p of the Morris design (even)
+SENSITIVITY_MORRIS_LEVELS: 4
+
+# SENSITIVITY_MAX_EVALUATIONS
+#   Type:        int
+#   Default:     5000
+#   Source:      SensitivityConfig (optimization.py)
+#   Description: Budget guard: refuse a design needing more model runs than this
+SENSITIVITY_MAX_EVALUATIONS: 5000
+
+# SENSITIVITY_TRAJECTORY_CORRELATION
+#   Type:        bool
+#   Default:     True
+#   Source:      SensitivityConfig (optimization.py)
+#   Description: Also write the Spearman correlation of the calibration trajectory (a diagnostic of the optimiser path, not a sensitivity index)
+SENSITIVITY_TRAJECTORY_CORRELATION: true
 
 # BH_STEP_SIZE
 #   Type:        float
@@ -1904,6 +2004,13 @@ LBFGS_C1: 0.0001
 #   Usage:      Wolfe curvature condition
 LBFGS_C2: 0.9
 
+# LBFGS_STEPS
+#   Type:        Optional
+#   Default:     None
+#   Source:      LBFGSConfig (optimization.py)
+#   Description: Number of L-BFGS steps (falls back to NUMBER_OF_ITERATIONS if unset)
+LBFGS_STEPS: null
+
 # NUMBER_OF_ITERATIONS
 #   Type:        int
 #   Default:     1000
@@ -1911,12 +2018,47 @@ LBFGS_C2: 0.9
 #   Usage:      10
 NUMBER_OF_ITERATIONS: 1000
 
+# CALIBRATION_BUDGET_MODE
+#   Type:        Literal['fixed', 'per_parameter']
+#   Default:     fixed
+#   Source:      OptimizationConfig (optimization.py)
+#   Description: 'fixed' uses NUMBER_OF_ITERATIONS; 'per_parameter' sets the evaluation budget to EVALUATIONS_PER_PARAMETER x n calibrated parameters (capped)
+CALIBRATION_BUDGET_MODE: "fixed"
+
+# EVALUATIONS_PER_PARAMETER
+#   Type:        int
+#   Default:     100
+#   Source:      OptimizationConfig (optimization.py)
+#   Description: Model evaluations per calibrated parameter in 'per_parameter' budget mode
+EVALUATIONS_PER_PARAMETER: 100
+
+# CALIBRATION_BUDGET_MIN_EVALUATIONS
+#   Type:        int
+#   Default:     100
+#   Source:      OptimizationConfig (optimization.py)
+#   Description: Lower cap on the 'per_parameter' evaluation budget
+CALIBRATION_BUDGET_MIN_EVALUATIONS: 100
+
+# CALIBRATION_BUDGET_MAX_EVALUATIONS
+#   Type:        Optional[int]
+#   Default:     None
+#   Source:      OptimizationConfig (optimization.py)
+#   Description: Upper cap on the 'per_parameter' evaluation budget (unset = no cap)
+CALIBRATION_BUDGET_MAX_EVALUATIONS: null
+
 # OPTIMIZATION_METRIC
 #   Type:        str
 #   Default:     KGE
 #   Source:      OptimizationConfig (optimization.py)
-#   Usage:      14
+#   Description: Base metric, COMPOSITE, transformed variant (e.g. KGE_LOG, KGE_BOX_COX), formal likelihood LOGLIK_BC_AR1, or signature error (FDC_SLOPE_ERROR, PEAK_FLOW_BIAS, BFI_ERROR)
 OPTIMIZATION_METRIC: "KGE"
+
+# BOX_COX_LAMBDA
+#   Type:        float
+#   Default:     0.2
+#   Source:      OptimizationConfig (optimization.py)
+#   Description: Lambda for the Box-Cox transform in *_BOX_COX metrics (0 = log), range [0, 1]
+BOX_COX_LAMBDA: 0.2
 
 # COMPOSITE_METRIC
 #   Type:        dict | None
@@ -1953,6 +2095,13 @@ CLEANUP_PARALLEL_DIRS: true
 #   Usage:      Save best_params.json and iteration results every N iterations during optimization
 CHECKPOINT_INTERVAL: 10
 
+# CALIBRATION_RESUME
+#   Type:        bool
+#   Default:     false
+#   Source:      OptimizationConfig (optimization.py)
+#   Usage:      Resume an interrupted calibration from its resume-state checkpoint (also --resume)
+CALIBRATION_RESUME: false
+
 # INITIAL_GUESS
 #   Type:        dict | None
 #   Default:     None
@@ -1961,10 +2110,10 @@ CHECKPOINT_INTERVAL: 10
 INITIAL_GUESS: null
 
 # SKIP_WARM_START
-#   Type:        Optional
-#   Default:     None
+#   Type:        Optional[bool]
+#   Default:     None (treated as true — warm start is opt-in)
 #   Source:      OptimizationConfig (optimization.py)
-#   Description: Skip warm-starting from previous best parameters
+#   Description: Skip warm-starting from prior best parameters (seeding from the domain's optimization history makes results machine-dependent); set false to opt in deliberately
 SKIP_WARM_START: null
 
 # PARAMETER_BOUNDS
@@ -2001,6 +2150,34 @@ MODEL_ERROR_BASE: null
 #   Source:      OptimizationConfig (optimization.py)
 #   Description: Model error as a fraction of simulated value
 MODEL_ERROR_FRACTION: null
+
+# LIKELIHOOD_BOX_COX_LAMBDA
+#   Type:        float
+#   Default:     0.3
+#   Source:      OptimizationConfig (optimization.py)
+#   Description: Box-Cox lambda of the LOGLIK_BC_AR1 residual error model (0 = log; controls how error grows with flow)
+LIKELIHOOD_BOX_COX_LAMBDA: 0.3
+
+# LIKELIHOOD_AR1_PHI
+#   Type:        Optional
+#   Default:     None
+#   Source:      OptimizationConfig (optimization.py)
+#   Description: Fixed AR(1) residual coefficient for LOGLIK_BC_AR1; unset = conditional least-squares estimate per simulation
+LIKELIHOOD_AR1_PHI: null
+
+# LIKELIHOOD_SIGMA
+#   Type:        Optional
+#   Default:     None
+#   Source:      OptimizationConfig (optimization.py)
+#   Description: Fixed innovation standard deviation (Box-Cox space) for LOGLIK_BC_AR1; unset = integrated out (Jeffreys prior)
+LIKELIHOOD_SIGMA: null
+
+# LIKELIHOOD_EPSILON
+#   Type:        Optional
+#   Default:     None
+#   Source:      OptimizationConfig (optimization.py)
+#   Description: Zero-flow offset added before the Box-Cox transform; unset = 1% of the mean observed flow
+LIKELIHOOD_EPSILON: null
 
 # TRANSFER_FUNCTION_TYPE
 #   Type:        Optional
@@ -2106,6 +2283,111 @@ MULTI_GAUGE_KGE_FLOOR: null
 #   Source:      MultiGaugeConfig (optimization.py)
 #   Description: Explicit gauge-ID to river-segment mapping
 GAUGE_SEGMENT_MAPPING: null
+
+# FORCING_CORRECTION_MODE
+#   Type:        Optional
+#   Default:     None
+#   Source:      ForcingCorrectionConfig (optimization.py)
+#   Description: Shared forcing correction for every model: off | fixed | calibrated (unset = each model's own correction parameters, as before)
+FORCING_CORRECTION_MODE: null
+
+# FORCING_CORRECTION_PRECIP_MULTIPLIER
+#   Type:        Optional
+#   Default:     None
+#   Source:      ForcingCorrectionConfig (optimization.py)
+#   Description: Fixed total-precipitation multiplier, or 'water_balance' to estimate it from (Q_obs + ET) / P over CALIBRATION_PERIOD
+FORCING_CORRECTION_PRECIP_MULTIPLIER: null
+
+# FORCING_CORRECTION_SNOW_MULTIPLIER
+#   Type:        Optional
+#   Default:     None
+#   Source:      ForcingCorrectionConfig (optimization.py)
+#   Description: Fixed extra snowfall multiplier on top of the precipitation multiplier
+FORCING_CORRECTION_SNOW_MULTIPLIER: null
+
+# FORCING_CORRECTION_TEMP_OFFSET
+#   Type:        Optional
+#   Default:     None
+#   Source:      ForcingCorrectionConfig (optimization.py)
+#   Description: Fixed additive air-temperature offset (K)
+FORCING_CORRECTION_TEMP_OFFSET: null
+
+# FORCING_CORRECTION_QUANTITIES
+#   Type:        List
+#   Default:     [precip]
+#   Source:      ForcingCorrectionConfig (optimization.py)
+#   Description: Quantities calibrated in 'calibrated' mode (precip, snow, temp)
+FORCING_CORRECTION_QUANTITIES: [precip]
+
+# FORCING_CORRECTION_PRECIP_BOUNDS
+#   Type:        List
+#   Default:     [0.7, 1.6]
+#   Source:      ForcingCorrectionConfig (optimization.py)
+#   Description: Common bounds of FC_PRECIP_MULT
+FORCING_CORRECTION_PRECIP_BOUNDS: [0.7, 1.6]
+
+# FORCING_CORRECTION_SNOW_BOUNDS
+#   Type:        List
+#   Default:     [0.7, 1.6]
+#   Source:      ForcingCorrectionConfig (optimization.py)
+#   Description: Common bounds of FC_SNOW_MULT
+FORCING_CORRECTION_SNOW_BOUNDS: [0.7, 1.6]
+
+# FORCING_CORRECTION_TEMP_BOUNDS
+#   Type:        List
+#   Default:     [-3.0, 3.0]
+#   Source:      ForcingCorrectionConfig (optimization.py)
+#   Description: Common bounds of FC_TEMP_OFFSET (K)
+FORCING_CORRECTION_TEMP_BOUNDS: [-3.0, 3.0]
+
+# FORCING_CORRECTION_PRIOR_WEIGHT
+#   Type:        float
+#   Default:     0.0
+#   Source:      ForcingCorrectionConfig (optimization.py)
+#   Description: Weight of the prior penalty subtracted from the objective (0 = no prior)
+FORCING_CORRECTION_PRIOR_WEIGHT: 0.0
+
+# FORCING_CORRECTION_PRIOR_PRECIP_MEDIAN
+#   Type:        float
+#   Default:     1.0
+#   Source:      ForcingCorrectionConfig (optimization.py)
+#   Description: Median of the log-normal prior on FC_PRECIP_MULT
+FORCING_CORRECTION_PRIOR_PRECIP_MEDIAN: 1.0
+
+# FORCING_CORRECTION_PRIOR_PRECIP_SIGMA
+#   Type:        float
+#   Default:     0.2
+#   Source:      ForcingCorrectionConfig (optimization.py)
+#   Description: Standard deviation of ln(FC_PRECIP_MULT) in the prior
+FORCING_CORRECTION_PRIOR_PRECIP_SIGMA: 0.2
+
+# FORCING_CORRECTION_PRIOR_SNOW_SIGMA
+#   Type:        float
+#   Default:     0.2
+#   Source:      ForcingCorrectionConfig (optimization.py)
+#   Description: Standard deviation of ln(FC_SNOW_MULT) in the prior (median 1)
+FORCING_CORRECTION_PRIOR_SNOW_SIGMA: 0.2
+
+# FORCING_CORRECTION_PRIOR_TEMP_SIGMA
+#   Type:        float
+#   Default:     1.0
+#   Source:      ForcingCorrectionConfig (optimization.py)
+#   Description: Standard deviation (K) of the normal prior on FC_TEMP_OFFSET (mean 0)
+FORCING_CORRECTION_PRIOR_TEMP_SIGMA: 1.0
+
+# FORCING_CORRECTION_ET_MM_PER_YEAR
+#   Type:        Optional
+#   Default:     None
+#   Source:      ForcingCorrectionConfig (optimization.py)
+#   Description: Actual ET for the water-balance estimate (unset = Budyko curve from PET)
+FORCING_CORRECTION_ET_MM_PER_YEAR: null
+
+# FORCING_CORRECTION_PET_METHOD
+#   Type:        str
+#   Default:     oudin
+#   Source:      ForcingCorrectionConfig (optimization.py)
+#   Description: PET formula for the water-balance estimate: oudin | hamon
+FORCING_CORRECTION_PET_METHOD: oudin
 
 # ERROR_LOG_DIR
 #   Type:        str
@@ -2340,7 +2622,7 @@ OBJECTIVE_WEIGHTS: null
 #   Type:        dict
 #   Default:     None
 #   Source:      OptimizationConfig (optimization.py)
-#   Description: Primary metric per variable for multivariate objective (e.g., {'STREAMFLOW': 'kge'})
+#   Description: Primary metric per variable for multivariate objective (e.g., {'STREAMFLOW': 'kge', 'GLACIER_MB': 'GMB_SCORE'}); unset variables use bias-sensitive defaults (KGE; NSE for TWS; GMB_SCORE for GLACIER_MB)
 OBJECTIVE_METRICS: null
 
 # WORKER_MAX_RETRIES
@@ -2598,6 +2880,34 @@ MODIS_SCA_NORMALIZE: true
 #   Source:      MODISSnowConfig (evaluation.py)
 #   Usage:      Whether to mask SCA to catchment boundary
 MODIS_SCA_USE_CATCHMENT_MASK: false
+
+# MODIS_SCA_USE_APPEEARS
+#   Type:        bool
+#   Default:     false
+#   Source:      MODISSnowConfig (evaluation.py)
+#   Usage:       Acquire spatially subsetted NetCDF through NASA AppEEARS
+MODIS_SCA_USE_APPEEARS: false
+
+# MODIS_SCA_OBSERVATION_MODE
+#   Type:        str
+#   Default:     mean_ndsi
+#   Source:      MODISSnowConfig (evaluation.py)
+#   Usage:       mean_ndsi or snow_fraction (fraction of valid pixels above the NDSI threshold)
+MODIS_SCA_OBSERVATION_MODE: mean_ndsi
+
+# MODIS_SCA_NDSI_THRESHOLD
+#   Type:        float
+#   Default:     0.0
+#   Source:      MODISSnowConfig (evaluation.py)
+#   Usage:       Encoded NDSI threshold (0-100); snow_fraction counts pixels strictly above it
+MODIS_SCA_NDSI_THRESHOLD: 0.0
+
+# MODIS_SCA_MAX_BASIC_QA
+#   Type:        int
+#   Default:     1
+#   Source:      MODISSnowConfig (evaluation.py)
+#   Usage:       Highest accepted Basic QA code (0-3) for snow_fraction; 0=best, 1=good
+MODIS_SCA_MAX_BASIC_QA: 1
 
 # ========================================
 # MODIS Evapotranspiration (MOD16)
@@ -3057,11 +3367,20 @@ HRU_GAUGE_MAPPING: null
 EVALUATION_VARIABLE: ""
 
 # EVALUATION_SPINUP_YEARS
+# DEPRECATED: use SPINUP_PERIOD. Years from the simulation start, mapped onto
+# the same spin-up window that evaluators exclude from every score.
 #   Type:        int
 #   Default:     0
 #   Source:      EvaluationConfig (evaluation.py)
-#   Description: Number of spinup years to exclude from evaluation
+#   Description: Deprecated spin-up years (use SPINUP_PERIOD)
 EVALUATION_SPINUP_YEARS: 0
+
+# SUMMARY_REPORT
+#   Type:        bool
+#   Default:     True
+#   Source:      EvaluationConfig (evaluation.py)
+#   Description: Write the one-page results/<EXPERIMENT_ID>/summary.png (hydrograph, FDC, metrics) after postprocessing; metrics.json is written regardless
+SUMMARY_REPORT: true
 
 # ========================================
 # TWS (Total Water Storage) Evaluation
@@ -3168,6 +3487,62 @@ ET_GLEAM_MAX_RELATIVE_UNCERTAINTY: 0.5
 #   Source:      ETEvalConfig (evaluation.py)
 #   Description: Path to ET observation data
 ET_OBS_PATH: null
+
+# OUTPUT_ADAPTER_MODEL
+#   Type:        Optional
+#   Default:     None
+#   Source:      MultiVariableEvalConfig (evaluation.py)
+#   Description: Model whose output adapter the GLACIER_MB / BASIN_* evaluators use; default: the single HYDROLOGICAL_MODEL
+OUTPUT_ADAPTER_MODEL: null
+
+# GLACIER_MB_OBS_PATH
+#   Type:        Optional
+#   Default:     None
+#   Source:      MultiVariableEvalConfig (evaluation.py)
+#   Description: CSV/NetCDF of glacier mass-balance periods (start/end dates, rate, optional uncertainty and area); e.g. Hugonnet et al. (2021) dmdtda/err_dmdtda
+GLACIER_MB_OBS_PATH: null
+
+# GLACIER_MB_OBS_UNITS
+#   Type:        Literal
+#   Default:     m_we_per_yr
+#   Source:      MultiVariableEvalConfig (evaluation.py)
+#   Description: Units of the observed mass-balance rate and its uncertainty
+GLACIER_MB_OBS_UNITS: "m_we_per_yr"
+
+# GLACIER_MB_SCALE
+#   Type:        float
+#   Default:     1000.0
+#   Source:      MultiVariableEvalConfig (evaluation.py)
+#   Description: Error scale (mm w.e./yr) for GMB_SCORE when a period has no uncertainty
+GLACIER_MB_SCALE: 1000.0
+
+# GLACIER_MB_ENDPOINT_TOLERANCE_DAYS
+#   Type:        float
+#   Default:     1.0
+#   Source:      MultiVariableEvalConfig (evaluation.py)
+#   Description: Largest gap (days) between a period boundary and the simulated state used for it
+GLACIER_MB_ENDPOINT_TOLERANCE_DAYS: 1.0
+
+# BASIN_SWE_OBS_PATH
+#   Type:        Optional
+#   Default:     None
+#   Source:      MultiVariableEvalConfig (evaluation.py)
+#   Description: Observed basin (or point) SWE series, mm
+BASIN_SWE_OBS_PATH: null
+
+# BASIN_SCA_OBS_PATH
+#   Type:        Optional
+#   Default:     None
+#   Source:      MultiVariableEvalConfig (evaluation.py)
+#   Description: Observed snow-covered fraction series (0-1, or percent)
+BASIN_SCA_OBS_PATH: null
+
+# BASIN_ET_OBS_PATH
+#   Type:        Optional
+#   Default:     None
+#   Source:      MultiVariableEvalConfig (evaluation.py)
+#   Description: Observed basin ET series, mm/d
+BASIN_ET_OBS_PATH: null
 
 
 # 17. Paths & Data Locations
@@ -3282,28 +3657,28 @@ DATATOOL_PATH: default
 #   Type:        str
 #   Default:     None
 #   Source:      DataConfig (data.py)
-#   Usage:      MAF / datatool job submission account (acquisition.maf_processor)
+#   Usage:      MAF / datatool job submission account (unused; legacy key)
 TOOL_ACCOUNT: default
 
 # UNIFY_SOIL
 #   Type:        bool
 #   Default:     false
 #   Source:      DataConfig (data.py)
-#   Usage:      Collapse soil majority to a single class (acquisition.cleanup_processor)
+#   Usage:      Collapse soil majority to a single class (unused; legacy key)
 UNIFY_SOIL: false
 
 # MINIMUM_LAND_FRACTION
 #   Type:        float
 #   Default:     0.01
 #   Source:      DataConfig (data.py)
-#   Usage:      Drop land-cover fractions below this threshold (acquisition.cleanup_processor)
+#   Usage:      Drop land-cover fractions below this threshold (unused; legacy key)
 MINIMUM_LAND_FRACTION: 0.01
 
 # NUM_LAND_COVER
 #   Type:        int
 #   Default:     20
 #   Source:      DataConfig (data.py)
-#   Usage:      Number of land-cover classes to pad to (acquisition.cleanup_processor)
+#   Usage:      Number of land-cover classes to pad to (unused; legacy key)
 NUM_LAND_COVER: 20
 
 # EASYMORE_CACHE
@@ -3719,6 +4094,16 @@ BOUNDING_BOX_COORDS: null
 #   Usage:      7
 EVALUATION_PERIOD: "2008-01-01, 2009-12-31"
 
+# TEST_PERIOD
+# Optional third, independent hold-out period. Scored and reported in the
+# final evaluation (Test_* metrics, benchmark skill), never used for
+# optimisation or model selection. Must lie inside the experiment window and
+# must not overlap CALIBRATION_PERIOD or EVALUATION_PERIOD (overlap warns).
+#   Type:        str
+#   Default:     None
+#   Source:      DomainConfig (domain.py)
+TEST_PERIOD: null
+
 # EXPERIMENT_ID
 #   Type:        str
 #   Default:     None
@@ -3745,6 +4130,8 @@ EXPERIMENT_TIME_END: "2009-12-31 23:00"
 EXPERIMENT_TIME_START: "2002-01-01 01:00"
 
 # SPINUP_PERIOD
+# Model warm-up at the start of the run. Output before its end is excluded
+# from every score; it should end before CALIBRATION_PERIOD starts.
 #   Type:        str
 #   Default:     None
 #   Source:      DomainConfig (domain.py)
@@ -4143,6 +4530,69 @@ DOWNLOAD_SOIL: true
 #   Usage:      6
 DOWNLOAD_USGS_DATA: false
 
+# DOWNLOAD_HUBEAU_DATA
+#   Type:        bool
+#   Default:     True
+#   Source:      HubeauConfig (evaluation.py)
+#   Usage:      1
+DOWNLOAD_HUBEAU_DATA: true
+
+# HUBEAU_USE_DAILY
+#   Type:        bool
+#   Default:     True
+#   Source:      HubeauConfig (evaluation.py)
+#   Usage:      1
+HUBEAU_USE_DAILY: true
+
+# KIWIS_CHANNEL_URL
+#   Type:        str
+#   Default:     None
+#   Source:      KiWISConfig (evaluation.py)
+#   Description: KiWebPortal share-channel URL (grants access: prefer the KIWIS_CHANNEL_URL environment variable)
+KIWIS_CHANNEL_URL: null
+
+# KIWIS_TS_ID
+#   Type:        str
+#   Default:     None
+#   Source:      KiWISConfig (evaluation.py)
+#   Description: KiWIS time series id of the discharge series (or environment variable KIWIS_TS_ID)
+KIWIS_TS_ID: null
+
+# KIWIS_INTERVAL_LABEL
+#   Type:        str
+#   Default:     start
+#   Source:      KiWISConfig (evaluation.py)
+#   Description: Stamp interval means at the interval 'start' or 'end'
+KIWIS_INTERVAL_LABEL: start
+
+# KIWIS_MIN_COVERAGE
+#   Type:        float
+#   Default:     0.8
+#   Source:      KiWISConfig (evaluation.py)
+#   Description: Share of sub-interval values needed for an interval mean
+KIWIS_MIN_COVERAGE: 0.8
+
+# KIWIS_REVISE_DAYS
+#   Type:        float
+#   Default:     3.0
+#   Source:      KiWISConfig (evaluation.py)
+#   Description: On update, refetch this many days before the newest stored value
+KIWIS_REVISE_DAYS: 3.0
+
+# KIWIS_TIMEOUT
+#   Type:        float
+#   Default:     180.0
+#   Source:      KiWISConfig (evaluation.py)
+#   Description: Request timeout in seconds
+KIWIS_TIMEOUT: 180.0
+
+# KIWIS_RETRIES
+#   Type:        int
+#   Default:     2
+#   Source:      KiWISConfig (evaluation.py)
+#   Description: Retries of a failed request
+KIWIS_RETRIES: 2
+
 # DOWNLOAD_USGS_GW
 #   Type:        bool
 #   Default:     False
@@ -4349,6 +4799,27 @@ EM_EARTH_TMEAN_DIR: null
 #   Source:      ForcingConfig (forcing.py)
 #   Usage:      3
 ERA5_USE_CDS: null
+
+# RDRS_ACQUISITION_METHOD
+#   Type:        Optional
+#   Default:     None
+#   Source:      ForcingConfig (forcing.py)
+#   Description: RDRS/CaSR endpoint: 'opendap'/'pavics' or 'tiled'/'http'/'gpsc' (both subset server-side); 'auto' falls back between them. Pin for reproducible acquisition.
+RDRS_ACQUISITION_METHOD: null
+
+# RDRS_ALLOW_FULL_DOMAIN_DAILY
+#   Type:        bool
+#   Default:     False
+#   Source:      ForcingConfig (forcing.py)
+#   Description: Permit the full-domain daily CaSR fallback past its file-count guard (downloads the whole CaSR domain per day, ~700 MB/file).
+RDRS_ALLOW_FULL_DOMAIN_DAILY: false
+
+# CARRA_SOURCE
+#   Type:        str
+#   Default:     cds
+#   Source:      ForcingConfig (forcing.py)
+#   Description: CARRA forcing provider: 'cds' or public Belgingur archive 'belgingur'
+CARRA_SOURCE: cds
 
 # CARRA_DOMAIN
 #   Type:        Optional
@@ -4848,6 +5319,13 @@ SETTINGS_SUMMA_SOILPROFILE: "FA"
 #   Description: Initial matric head for SUMMA cold state initialization
 SUMMA_INIT_MATRIC_HEAD: -1.0
 
+# SUMMA_REPAIR_INITIAL_STATE
+#   Type:        bool
+#   Default:     False
+#   Source:      SUMMAConfig (model_configs.py)
+#   Description: Before each run, thicken initial-state snow layers above SUMMA's 0.80 water fraction limit (mass kept)
+SUMMA_REPAIR_INITIAL_STATE: false
+
 
 # 8. FUSE Model Configuration
 # ================================================================================
@@ -4946,14 +5424,14 @@ FUSE_TIMEOUT: 3600
 # FUSE_RUN_MODE
 #   Type:        Optional
 #   Default:     None
-#   Source:      FUSEConfig (model_configs_hydrology.py)
+#   Source:      FUSEConfig (models/fuse/config_schema.py)
 #   Description: FUSE execution mode (e.g. 'run_pre', 'run_def')
 FUSE_RUN_MODE: null
 
 # FUSE_TEMPLATE_PATH
 #   Type:        Optional
 #   Default:     None
-#   Source:      FUSEConfig (model_configs_hydrology.py)
+#   Source:      FUSEConfig (models/fuse/config_schema.py)
 #   Description: Path to FUSE settings template directory
 FUSE_TEMPLATE_PATH: null
 
@@ -5009,28 +5487,28 @@ TRANSFER_FUNCTION_COEFF_BOUNDS: null
 # TRANSFER_FUNCTION_ATTRIBUTES
 #   Type:        str | None
 #   Default:     None
-#   Source:      SUMMAConfig (model_configs_hydrology.py)
+#   Source:      SUMMAConfig (models/summa/config_schema.py)
 #   Description: Path to attributes file used by transfer functions for parameter regionalization
 TRANSFER_FUNCTION_ATTRIBUTES: null
 
 # TRANSFER_FUNCTION_PARAM_CONFIG
 #   Type:        dict | None
 #   Default:     None
-#   Source:      SUMMAConfig (model_configs_hydrology.py)
+#   Source:      SUMMAConfig (models/summa/config_schema.py)
 #   Description: Configuration dictionary mapping parameters to transfer function specifications
 TRANSFER_FUNCTION_PARAM_CONFIG: null
 
 # FUSE_SOLUTION_METHOD
 #   Type:        int | None
 #   Default:     None
-#   Source:      FUSEConfig (model_configs_hydrology.py)
+#   Source:      FUSEConfig (models/fuse/config_schema.py)
 #   Description: Numerical solver: 0=explicit Euler (fast), 1=implicit Euler (stable). Default: 0
 FUSE_SOLUTION_METHOD: null
 
 # FUSE_TIMESTEP_TYPE
 #   Type:        int | None
 #   Default:     None
-#   Source:      FUSEConfig (model_configs_hydrology.py)
+#   Source:      FUSEConfig (models/fuse/config_schema.py)
 #   Description: Timestep control: 0=fixed, 1=adaptive. Default: 0
 FUSE_TIMESTEP_TYPE: null
 
@@ -5133,7 +5611,7 @@ GR_INITIAL_PARAMS: "default"
 # GR_MODEL_TYPE
 #   Type:        Optional
 #   Default:     None
-#   Source:      GRConfig (model_configs_hydrology.py)
+#   Source:      GRConfig (models/gr/config_schema.py)
 #   Description: GR model variant (e.g. 'GR4J', 'GR5J'); default GR4J
 GR_MODEL_TYPE: null
 
@@ -5143,514 +5621,6 @@ GR_MODEL_TYPE: null
 #   Source:      GRConfig (model_configs.py)
 #   Description: Default parameter values for GR model as a list of floats
 GR_DEFAULT_PARAMS: null
-
-
-# 9.4. HBV Model Configuration
-# ================================================================================
-
-# HBV_SPATIAL_MODE
-#   Values:      auto, lumped, distributed
-#   Description: Spatial modeling mode. 'auto' infers from domain definition.
-#   Type:        str
-#   Default:     auto
-#   Source:      HBVConfig (hbv/config.py)
-HBV_SPATIAL_MODE: "auto"
-
-# HBV_ROUTING_INTEGRATION
-#   Values:      none, mizuRoute
-#   Description: Routing model integration. 'mizuRoute' for distributed routing.
-#   Type:        str
-#   Default:     none
-#   Source:      HBVConfig (hbv/config.py)
-HBV_ROUTING_INTEGRATION: "none"
-
-# HBV_BACKEND
-#   Values:      jax, numpy
-#   Description: Computation backend. 'jax' for autodiff/JIT, 'numpy' for fallback.
-#   Type:        str
-#   Default:     jax
-#   Source:      HBVConfig (hbv/config.py)
-HBV_BACKEND: "jax"
-
-# HBV_USE_GPU
-#   Description: Use GPU acceleration (requires JAX with CUDA support).
-#   Type:        bool
-#   Default:     False
-#   Source:      HBVConfig (hbv/config.py)
-HBV_USE_GPU: false
-
-# HBV_JIT_COMPILE
-#   Description: JIT compile model for faster execution (JAX backend only).
-#   Type:        bool
-#   Default:     True
-#   Source:      HBVConfig (hbv/config.py)
-HBV_JIT_COMPILE: true
-
-# HBV_WARMUP_DAYS
-#   Description: Number of warmup days for model spinup.
-#   Type:        int
-#   Default:     365
-#   Source:      HBVConfig (hbv/config.py)
-HBV_WARMUP_DAYS: 365
-
-# HBV_PARAMS_TO_CALIBRATE
-#   Description: Comma-separated list of parameters to calibrate.
-#   Type:        str
-#   Default:     tt,cfmax,fc,lp,beta,k0,k1,k2,uzl,perc,maxbas
-#   Source:      HBVConfig (hbv/config.py)
-HBV_PARAMS_TO_CALIBRATE: "tt,cfmax,fc,lp,beta,k0,k1,k2,uzl,perc,maxbas"
-
-# HBV_USE_GRADIENT_CALIBRATION
-#   Description: Use gradient-based optimization (requires JAX). Falls back to evolutionary if False.
-#   Type:        bool
-#   Default:     True
-#   Source:      HBVConfig (hbv/config.py)
-HBV_USE_GRADIENT_CALIBRATION: true
-
-# HBV_CALIBRATION_METRIC
-#   Values:      KGE, NSE
-#   Description: Objective function for calibration.
-#   Type:        str
-#   Default:     KGE
-#   Source:      HBVConfig (hbv/config.py)
-HBV_CALIBRATION_METRIC: "KGE"
-
-# HBV_INITIAL_SNOW
-#   Description: Initial snow storage (mm SWE).
-#   Type:        float
-#   Default:     0.0
-#   Source:      HBVConfig (hbv/config.py)
-HBV_INITIAL_SNOW: 0.0
-
-# HBV_INITIAL_SM
-#   Description: Initial soil moisture (mm).
-#   Type:        float
-#   Default:     150.0
-#   Source:      HBVConfig (hbv/config.py)
-HBV_INITIAL_SM: 150.0
-
-# HBV_INITIAL_SUZ
-#   Description: Initial upper zone storage (mm).
-#   Type:        float
-#   Default:     10.0
-#   Source:      HBVConfig (hbv/config.py)
-HBV_INITIAL_SUZ: 10.0
-
-# HBV_INITIAL_SLZ
-#   Description: Initial lower zone storage (mm).
-#   Type:        float
-#   Default:     10.0
-#   Source:      HBVConfig (hbv/config.py)
-HBV_INITIAL_SLZ: 10.0
-
-# HBV_PET_METHOD
-#   Values:      input, hamon, thornthwaite
-#   Description: PET calculation method. 'input' uses provided PET, others compute from temperature.
-#   Type:        str
-#   Default:     input
-#   Source:      HBVConfig (hbv/config.py)
-HBV_PET_METHOD: "input"
-
-# HBV_LATITUDE
-#   Description: Catchment latitude for PET calculation (required for Hamon/Thornthwaite).
-#   Type:        float
-#   Default:     None
-#   Source:      HBVConfig (hbv/config.py)
-HBV_LATITUDE: null
-
-# HBV_ALLOW_UNIT_HEURISTICS
-#   Description: Allow magnitude-based unit detection for precip/PET when units are missing or ambiguous.
-#   Type:        bool
-#   Default:     False
-#   Source:      HBVConfig (hbv/config.py)
-HBV_ALLOW_UNIT_HEURISTICS: false
-
-# HBV_SAVE_STATES
-#   Description: Save internal state variables (snow, soil moisture, etc.) to output.
-#   Type:        bool
-#   Default:     False
-#   Source:      HBVConfig (hbv/config.py)
-HBV_SAVE_STATES: false
-
-# HBV_OUTPUT_FREQUENCY
-#   Values:      daily, timestep
-#   Description: Output frequency. 'timestep' preserves sub-daily resolution if available.
-#   Type:        str
-#   Default:     daily
-#   Source:      HBVConfig (hbv/config.py)
-HBV_OUTPUT_FREQUENCY: "daily"
-
-# HBV_TIMESTEP_HOURS
-#   Range:       1-24
-#   Description: Simulation timestep in hours. Use 24 for daily, 1 for hourly.
-#   Type:        int
-#   Default:     24
-#   Source:      HBVConfig (model_configs.py)
-HBV_TIMESTEP_HOURS: 24
-
-# HBV_DEFAULT_TT
-#   Description: Default threshold temperature (°C).
-#   Type:        float
-#   Default:     0.0
-#   Source:      HBVConfig (hbv/config.py)
-HBV_DEFAULT_TT: 0.0
-
-# HBV_DEFAULT_CFMAX
-#   Description: Default degree-day factor (mm/°C/day).
-#   Type:        float
-#   Default:     3.5
-#   Source:      HBVConfig (hbv/config.py)
-HBV_DEFAULT_CFMAX: 3.5
-
-# HBV_DEFAULT_SFCF
-#   Description: Default snowfall correction factor.
-#   Type:        float
-#   Default:     0.9
-#   Source:      HBVConfig (hbv/config.py)
-HBV_DEFAULT_SFCF: 0.9
-
-# HBV_DEFAULT_CFR
-#   Description: Default refreezing coefficient.
-#   Type:        float
-#   Default:     0.05
-#   Source:      HBVConfig (hbv/config.py)
-HBV_DEFAULT_CFR: 0.05
-
-# HBV_DEFAULT_CWH
-#   Description: Default snow water holding capacity.
-#   Type:        float
-#   Default:     0.1
-#   Source:      HBVConfig (hbv/config.py)
-HBV_DEFAULT_CWH: 0.1
-
-# HBV_DEFAULT_FC
-#   Description: Default field capacity (mm).
-#   Type:        float
-#   Default:     250.0
-#   Source:      HBVConfig (hbv/config.py)
-HBV_DEFAULT_FC: 250.0
-
-# HBV_DEFAULT_LP
-#   Description: Default LP threshold (fraction of FC).
-#   Type:        float
-#   Default:     0.7
-#   Source:      HBVConfig (hbv/config.py)
-HBV_DEFAULT_LP: 0.7
-
-# HBV_DEFAULT_BETA
-#   Description: Default soil shape coefficient.
-#   Type:        float
-#   Default:     2.5
-#   Source:      HBVConfig (hbv/config.py)
-HBV_DEFAULT_BETA: 2.5
-
-# HBV_DEFAULT_K0
-#   Description: Default surface runoff coefficient (1/day).
-#   Type:        float
-#   Default:     0.3
-#   Source:      HBVConfig (hbv/config.py)
-HBV_DEFAULT_K0: 0.3
-
-# HBV_DEFAULT_K1
-#   Description: Default interflow coefficient (1/day).
-#   Type:        float
-#   Default:     0.1
-#   Source:      HBVConfig (hbv/config.py)
-HBV_DEFAULT_K1: 0.1
-
-# HBV_DEFAULT_K2
-#   Description: Default baseflow coefficient (1/day).
-#   Type:        float
-#   Default:     0.01
-#   Source:      HBVConfig (hbv/config.py)
-HBV_DEFAULT_K2: 0.01
-
-# HBV_DEFAULT_UZL
-#   Description: Default upper zone threshold (mm).
-#   Type:        float
-#   Default:     30.0
-#   Source:      HBVConfig (hbv/config.py)
-HBV_DEFAULT_UZL: 30.0
-
-# HBV_DEFAULT_PERC
-#   Description: Default percolation rate (mm/day).
-#   Type:        float
-#   Default:     2.5
-#   Source:      HBVConfig (hbv/config.py)
-HBV_DEFAULT_PERC: 2.5
-
-# HBV_DEFAULT_MAXBAS
-#   Description: Default routing length (days).
-#   Type:        float
-#   Default:     2.5
-#   Source:      HBVConfig (hbv/config.py)
-HBV_DEFAULT_MAXBAS: 2.5
-
-
-# 9.4a. HEC-HMS Model Configuration (native Python/JAX)
-# ================================================================================
-# HEC-HMS conceptual model reimplemented in Python with JAX backend support.
-# Includes SCS CN runoff, temperature-index snowmelt, and linear reservoir GW.
-
-# HECHMS_BACKEND
-#   Type:        str
-#   Default:     jax
-#   Source:      HECHMSConfig (model_configs.py)
-#   Values:      jax, numpy
-HECHMS_BACKEND: "jax"
-
-# HECHMS_WARMUP_DAYS
-#   Type:        int
-#   Default:     365
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_WARMUP_DAYS: 365
-
-# HECHMS_PARAMS_TO_CALIBRATE
-#   Type:        str
-#   Default:     default
-#   Source:      HECHMSConfig (model_configs.py)
-#   Description: Parameters to calibrate. 'default' for all, or comma-separated list.
-HECHMS_PARAMS_TO_CALIBRATE: "default"
-
-# HECHMS_CALIBRATION_METRIC
-#   Type:        str
-#   Default:     KGE
-#   Source:      HECHMSConfig (model_configs.py)
-#   Values:      KGE, NSE
-HECHMS_CALIBRATION_METRIC: "KGE"
-
-# HECHMS_PET_METHOD
-#   Type:        str
-#   Default:     input
-#   Source:      HECHMSConfig (model_configs.py)
-#   Values:      input, oudin, hamon
-HECHMS_PET_METHOD: "input"
-
-# HECHMS_LATITUDE
-#   Type:        float
-#   Default:     None
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_LATITUDE: null
-
-# HECHMS_INITIAL_SNOW_SWE
-#   Type:        float
-#   Default:     0.0
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_INITIAL_SNOW_SWE: 0.0
-
-# HECHMS_INITIAL_GW_STORAGE
-#   Type:        float
-#   Default:     10.0
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_INITIAL_GW_STORAGE: 10.0
-
-# HECHMS_DEFAULT_PX_TEMP
-#   Type:        float
-#   Default:     1.0
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_DEFAULT_PX_TEMP: 1.0
-
-# HECHMS_DEFAULT_BASE_TEMP
-#   Type:        float
-#   Default:     0.0
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_DEFAULT_BASE_TEMP: 0.0
-
-# HECHMS_DEFAULT_ATI_MELTRATE_COEFF
-#   Type:        float
-#   Default:     0.98
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_DEFAULT_ATI_MELTRATE_COEFF: 0.98
-
-# HECHMS_DEFAULT_MELTRATE_MAX
-#   Type:        float
-#   Default:     5.0
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_DEFAULT_MELTRATE_MAX: 5.0
-
-# HECHMS_DEFAULT_MELTRATE_MIN
-#   Type:        float
-#   Default:     1.0
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_DEFAULT_MELTRATE_MIN: 1.0
-
-# HECHMS_DEFAULT_COLD_LIMIT
-#   Type:        float
-#   Default:     10.0
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_DEFAULT_COLD_LIMIT: 10.0
-
-# HECHMS_DEFAULT_ATI_COLD_RATE_COEFF
-#   Type:        float
-#   Default:     0.1
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_DEFAULT_ATI_COLD_RATE_COEFF: 0.1
-
-# HECHMS_DEFAULT_WATER_CAPACITY
-#   Type:        float
-#   Default:     0.05
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_DEFAULT_WATER_CAPACITY: 0.05
-
-# HECHMS_DEFAULT_CN
-#   Type:        float
-#   Default:     65.0
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_DEFAULT_CN: 65.0
-
-# HECHMS_DEFAULT_INITIAL_ABSTRACTION_RATIO
-#   Type:        float
-#   Default:     0.2
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_DEFAULT_INITIAL_ABSTRACTION_RATIO: 0.2
-
-# HECHMS_DEFAULT_TC
-#   Type:        float
-#   Default:     3.0
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_DEFAULT_TC: 3.0
-
-# HECHMS_DEFAULT_R_COEFF
-#   Type:        float
-#   Default:     5.0
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_DEFAULT_R_COEFF: 5.0
-
-# HECHMS_DEFAULT_GW_STORAGE_COEFF
-#   Type:        float
-#   Default:     30.0
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_DEFAULT_GW_STORAGE_COEFF: 30.0
-
-# HECHMS_DEFAULT_DEEP_PERC_FRACTION
-#   Type:        float
-#   Default:     0.1
-#   Source:      HECHMSConfig (model_configs.py)
-HECHMS_DEFAULT_DEEP_PERC_FRACTION: 0.1
-
-
-# 9.4b. TOPMODEL Configuration (native Python/JAX)
-# ================================================================================
-# TOPMODEL (Beven & Kirkby, 1979) reimplemented in Python with JAX backend support.
-# Topographic index-based variable contributing area model with exponential
-# transmissivity profile.
-
-# TOPMODEL_BACKEND
-#   Type:        str
-#   Default:     jax
-#   Source:      TOPMODELConfig (model_configs.py)
-#   Values:      jax, numpy
-TOPMODEL_BACKEND: "jax"
-
-# TOPMODEL_WARMUP_DAYS
-#   Type:        int
-#   Default:     365
-#   Source:      TOPMODELConfig (model_configs.py)
-TOPMODEL_WARMUP_DAYS: 365
-
-# TOPMODEL_PARAMS_TO_CALIBRATE
-#   Type:        str
-#   Default:     default
-#   Source:      TOPMODELConfig (model_configs.py)
-#   Description: Parameters to calibrate. 'default' for all, or comma-separated list.
-TOPMODEL_PARAMS_TO_CALIBRATE: "default"
-
-# TOPMODEL_CALIBRATION_METRIC
-#   Type:        str
-#   Default:     KGE
-#   Source:      TOPMODELConfig (model_configs.py)
-#   Values:      KGE, NSE
-TOPMODEL_CALIBRATION_METRIC: "KGE"
-
-# TOPMODEL_PET_METHOD
-#   Type:        str
-#   Default:     input
-#   Source:      TOPMODELConfig (model_configs.py)
-#   Values:      input, oudin, hamon
-TOPMODEL_PET_METHOD: "input"
-
-# TOPMODEL_LATITUDE
-#   Type:        float
-#   Default:     None
-#   Source:      TOPMODELConfig (model_configs.py)
-TOPMODEL_LATITUDE: null
-
-# TOPMODEL_DEFAULT_M
-#   Type:        float
-#   Default:     0.05
-#   Source:      TOPMODELConfig (model_configs.py)
-#   Description: Exponential transmissivity decay parameter (m)
-TOPMODEL_DEFAULT_M: 0.05
-
-# TOPMODEL_DEFAULT_LNTE
-#   Type:        float
-#   Default:     1.0
-#   Source:      TOPMODELConfig (model_configs.py)
-#   Description: Log of effective transmissivity at saturation (ln(m²/h))
-TOPMODEL_DEFAULT_LNTE: 1.0
-
-# TOPMODEL_DEFAULT_SRMAX
-#   Type:        float
-#   Default:     0.05
-#   Source:      TOPMODELConfig (model_configs.py)
-#   Description: Maximum root zone storage deficit (m)
-TOPMODEL_DEFAULT_SRMAX: 0.05
-
-# TOPMODEL_DEFAULT_SR0
-#   Type:        float
-#   Default:     0.01
-#   Source:      TOPMODELConfig (model_configs.py)
-#   Description: Initial root zone storage deficit (m)
-TOPMODEL_DEFAULT_SR0: 0.01
-
-# TOPMODEL_DEFAULT_TD
-#   Type:        float
-#   Default:     5.0
-#   Source:      TOPMODELConfig (model_configs.py)
-#   Description: Unsaturated zone time delay (h/m)
-TOPMODEL_DEFAULT_TD: 5.0
-
-# TOPMODEL_DEFAULT_K_ROUTE
-#   Type:        float
-#   Default:     48.0
-#   Source:      TOPMODELConfig (model_configs.py)
-#   Description: Channel routing residence time (h)
-TOPMODEL_DEFAULT_K_ROUTE: 48.0
-
-# TOPMODEL_DEFAULT_DDF
-#   Type:        float
-#   Default:     3.5
-#   Source:      TOPMODELConfig (model_configs.py)
-#   Description: Degree-day factor for snowmelt (mm/°C/day)
-TOPMODEL_DEFAULT_DDF: 3.5
-
-# TOPMODEL_DEFAULT_T_MELT
-#   Type:        float
-#   Default:     0.0
-#   Source:      TOPMODELConfig (model_configs.py)
-#   Description: Threshold temperature for snowmelt (°C)
-TOPMODEL_DEFAULT_T_MELT: 0.0
-
-# TOPMODEL_DEFAULT_T_SNOW
-#   Type:        float
-#   Default:     1.0
-#   Source:      TOPMODELConfig (model_configs.py)
-#   Description: Threshold temperature for snowfall (°C)
-TOPMODEL_DEFAULT_T_SNOW: 1.0
-
-# TOPMODEL_DEFAULT_TI_STD
-#   Type:        float
-#   Default:     4.0
-#   Source:      TOPMODELConfig (model_configs.py)
-#   Description: Standard deviation of topographic index distribution
-TOPMODEL_DEFAULT_TI_STD: 4.0
-
-# TOPMODEL_DEFAULT_S0
-#   Type:        float
-#   Default:     0.5
-#   Source:      TOPMODELConfig (model_configs.py)
-#   Description: Initial saturation deficit (m)
-TOPMODEL_DEFAULT_S0: 0.5
 
 
 # 9.5. VIC Model Configuration
@@ -5771,7 +5741,7 @@ VIC_TIMEOUT: 7200
 # VIC_PARAM_BOUNDS
 #   Type:        Optional
 #   Default:     None
-#   Source:      VICConfig (model_configs_hydrology.py)
+#   Source:      VICConfig (models/vic/config_schema.py)
 #   Description: Vic Param Bounds
 VIC_PARAM_BOUNDS: null
 
@@ -5873,7 +5843,7 @@ CLM_WARMUP_DAYS: 365
 # CLM_PARAM_BOUNDS
 #   Type:        Optional
 #   Default:     None
-#   Source:      CLMConfig (model_configs_hydrology.py)
+#   Source:      CLMConfig (models/clm/config_schema.py)
 #   Description: Clm Param Bounds
 CLM_PARAM_BOUNDS: null
 
@@ -5913,6 +5883,146 @@ SETTINGS_MODFLOW_PATH: default
 #   Source:      MODFLOWConfig (model_configs.py)
 MODFLOW_SPATIAL_MODE: lumped
 
+# MODFLOW_GRID_MODE
+#   Type:        str (lumped/basin)
+#   Default:     lumped
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: 'basin' = real-basin grid with river/seepage drains and land-model recharge zones
+MODFLOW_GRID_MODE: lumped
+
+# MODFLOW_SUBBASIN_SHAPEFILE
+#   Type:        Optional[str]
+#   Default:     None (single *.shp under shapefiles/river_basins)
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: Basin mode subbasins (GRU_ID, gru_to_seg)
+MODFLOW_SUBBASIN_SHAPEFILE: null
+
+# MODFLOW_RIVER_NETWORK_SHAPEFILE
+#   Type:        Optional[str]
+#   Default:     None (single *.shp under shapefiles/river_network)
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: Basin mode river network (LINKNO, DSLINKNO)
+MODFLOW_RIVER_NETWORK_SHAPEFILE: null
+
+# MODFLOW_DEM_PATH
+#   Type:        Optional[str]
+#   Default:     None (single *_elv.tif under data/attributes/elevation/dem)
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: Basin mode DEM for land surface and streambeds
+MODFLOW_DEM_PATH: null
+
+# MODFLOW_GRID_CRS
+#   Type:        Optional[int]
+#   Default:     None (UTM zone of the basin)
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: EPSG code of the metric basin grid CRS
+MODFLOW_GRID_CRS: null
+
+# MODFLOW_CHANNEL_DEPTH
+#   Type:        float (m)
+#   Default:     1.0
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: Streambed depth below the DEM at river reaches (basin mode)
+MODFLOW_CHANNEL_DEPTH: 1.0
+
+# MODFLOW_AQUIFER_THICKNESS
+#   Type:        float (m)
+#   Default:     100.0
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: Aquifer thickness below land surface / streambed (basin mode)
+MODFLOW_AQUIFER_THICKNESS: 100.0
+
+# MODFLOW_RIVER_LEAKANCE
+#   Type:        float (m2/d per m)
+#   Default:     10.0
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: River drain conductance per reach length (basin mode)
+MODFLOW_RIVER_LEAKANCE: 10.0
+
+# MODFLOW_SEEPAGE_LEAKANCE
+#   Type:        float (1/d)
+#   Default:     0.1
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: Land-surface seepage drain conductance per area (basin mode)
+MODFLOW_SEEPAGE_LEAKANCE: 0.1
+
+# MODFLOW_SAVE_HEADS
+#   Type:        str (none/last/all)
+#   Default:     last
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: Head output in basin mode
+MODFLOW_SAVE_HEADS: last
+
+# MODFLOW_LAKE_SHAPEFILE
+#   Type:        Optional[str]
+#   Default:     None
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: Lake polygon(s) held as a head boundary (GHB) in basin mode
+MODFLOW_LAKE_SHAPEFILE: null
+
+# MODFLOW_LAKE_STAGE
+#   Type:        Optional[float] (m)
+#   Default:     None
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: Lake stage in the DEM's datum; required with MODFLOW_LAKE_SHAPEFILE
+MODFLOW_LAKE_STAGE: null
+
+# MODFLOW_LAKE_LEAKANCE
+#   Type:        float (1/d)
+#   Default:     1.0
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: Lake-bed conductance per lake area (basin mode); calibration name LAKE_LEAKANCE
+MODFLOW_LAKE_LEAKANCE: 1.0
+
+# MODFLOW_K_ANISOTROPY
+#   Type:        float (-)
+#   Default:     1.0
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: Horizontal anisotropy K22/K (basin mode); calibration name K_ANISOTROPY
+MODFLOW_K_ANISOTROPY: 1.0
+
+# MODFLOW_K_ANGLE
+#   Type:        float (degrees)
+#   Default:     0.0
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: Direction of K, counter-clockwise from the grid x axis (basin mode); calibration name K_ANGLE
+MODFLOW_K_ANGLE: 0.0
+
+# MODFLOW_REDUCED_RECHARGE_ZONES
+#   Type:        Optional[List[int]]
+#   Default:     None
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: Land-model recharge zones scaled by MODFLOW_ZONE_RECHARGE_FACTOR, e.g. glacier beds (basin mode)
+MODFLOW_REDUCED_RECHARGE_ZONES: null
+
+# MODFLOW_ZONE_RECHARGE_FACTOR
+#   Type:        float (0-1)
+#   Default:     1.0
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: Share of recharge kept in the reduced zones; the rest returns to the river the same day; calibration name ZONE_RECHARGE_FACTOR
+MODFLOW_ZONE_RECHARGE_FACTOR: 1.0
+
+# MODFLOW_LAND_ZONE_SHAPEFILE
+#   Type:        Optional[str]
+#   Default:     None
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: Polygons of the land model recharge units (HYPE subid, SUMMA hruId)
+MODFLOW_LAND_ZONE_SHAPEFILE: null
+
+# MODFLOW_LAND_ZONE_ID_FIELD
+#   Type:        str
+#   Default:     HRU_ID
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: Id field of MODFLOW_LAND_ZONE_SHAPEFILE matching the land model units
+MODFLOW_LAND_ZONE_ID_FIELD: HRU_ID
+
+# MODFLOW_LAND_OUTLET_ID
+#   Type:        Optional[int]
+#   Default:     None (detected)
+#   Source:      MODFLOWConfig (models/modflow/config_schema.py)
+#   Description: Land-model outlet unit whose flow is the fast flow
+MODFLOW_LAND_OUTLET_ID: null
+
 # MODFLOW_GRID_TYPE
 #   Type:        str (dis/disv/disu)
 #   Default:     dis
@@ -5942,7 +6052,7 @@ MODFLOW_NCOL: 1
 #   Type:        float
 #   Default:     1000.0
 #   Source:      MODFLOWConfig (model_configs.py)
-#   Note:        For lumped mode, defaults to sqrt(catchment_area_m2)
+#   Note:        Lumped mode ignores it: cell = sqrt(catchment_area_m2 / (NROW*NCOL))
 MODFLOW_CELL_SIZE: 1000.0
 
 # MODFLOW_K — Hydraulic conductivity (m/d)
@@ -6005,10 +6115,10 @@ MODFLOW_DRAIN_ELEVATION: null
 
 # MODFLOW_DRAIN_CONDUCTANCE — Drain conductance (m2/d)
 #   Type:        float
-#   Default:     50.0
+#   Default:     None (area-scaled: max(50, 0.0005 * catchment_area_m2), ~100-day time constant)
 #   Source:      MODFLOWConfig (model_configs.py)
-#   Range:       1–1000 depending on geology and outlet geometry
-MODFLOW_DRAIN_CONDUCTANCE: 50.0
+#   Range:       calibration bounds 1e4–1e8 (lumped cell total)
+MODFLOW_DRAIN_CONDUCTANCE: null
 
 # MODFLOW_STRESS_PERIOD_LENGTH — Stress period length in days
 #   Type:        float
@@ -6236,7 +6346,7 @@ PARFLOW_TIMEOUT: 3600
 # PARFLOW_PARAM_BOUNDS
 #   Type:        Optional
 #   Default:     None
-#   Source:      ParFlowConfig (model_configs_integrated.py)
+#   Source:      ParFlowConfig (models/parflow/config_schema.py)
 #   Description: Parflow Param Bounds
 PARFLOW_PARAM_BOUNDS: null
 
@@ -6455,6 +6565,12 @@ CLMPARFLOW_PARAMS_TO_CALIBRATE: "K_SAT,POROSITY,VG_ALPHA,VG_N,S_RES,MANNINGS_N,S
 #   Default:     7200
 #   Source:      CLMParFlowConfig (model_configs.py)
 CLMPARFLOW_TIMEOUT: 7200
+
+# CLMPARFLOW_SEGV_RETRIES — Reruns of a ParFlow-CLM run that ended in a segmentation fault (0 = no retry)
+#   Type:        int
+#   Default:     2
+#   Source:      CLMParFlowConfig (model_configs.py)
+CLMPARFLOW_SEGV_RETRIES: 2
 
 
 # 9.8. PIHM Model Configuration
@@ -6700,7 +6816,7 @@ RHESSYS_USE_GROW_MODE: true
 # RHESSYS_PARAM_BOUNDS
 #   Type:        Optional
 #   Default:     None
-#   Source:      RHESSysConfig (model_configs_hydrology.py)
+#   Source:      RHESSysConfig (models/rhessys/config_schema.py)
 #   Description: Rhessys Param Bounds
 RHESSYS_PARAM_BOUNDS: null
 
@@ -6984,175 +7100,175 @@ IGNACIO_COMPARE_WMFIRE: false
 # IGNACIO_RANDOM_SEED
 #   Type:        int
 #   Default:     42
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Random seed for reproducibility
 IGNACIO_RANDOM_SEED: 42
 
 # IGNACIO_WORKING_CRS
 #   Type:        str
 #   Default:     EPSG:4326
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Working coordinate reference system
 IGNACIO_WORKING_CRS: "EPSG:4326"
 
 # IGNACIO_OUTPUT_CRS
 #   Type:        Optional
 #   Default:     None
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Output CRS (defaults to working_crs)
 IGNACIO_OUTPUT_CRS: null
 
 # IGNACIO_SLOPE_PATH
 #   Type:        Optional
 #   Default:     None
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Path to pre-computed slope raster (optional)
 IGNACIO_SLOPE_PATH: null
 
 # IGNACIO_ASPECT_PATH
 #   Type:        Optional
 #   Default:     None
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Path to pre-computed aspect raster (optional)
 IGNACIO_ASPECT_PATH: null
 
 # IGNACIO_FUEL_SOURCE_TYPE
 #   Type:        Literal
 #   Default:     raster
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Type of fuel data source
 IGNACIO_FUEL_SOURCE_TYPE: "raster"
 
 # IGNACIO_NON_FUEL_CODES
 #   Type:        List
-#   Default:     PydanticUndefined
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Default:     [0, 100, 101, 102, -9999]
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Raster codes to treat as non-fuel
-IGNACIO_NON_FUEL_CODES: PydanticUndefined
+IGNACIO_NON_FUEL_CODES: [0, 100, 101, 102, -9999]
 
 # IGNACIO_IGNITION_CAUSE
 #   Type:        str
 #   Default:     Lightning
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Cause of ignition
 IGNACIO_IGNITION_CAUSE: "Lightning"
 
 # IGNACIO_N_ITERATIONS
 #   Type:        int
 #   Default:     1
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Number of simulation iterations
 IGNACIO_N_ITERATIONS: 1
 
 # IGNACIO_FWI_LATITUDE
 #   Type:        Optional
 #   Default:     None
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Latitude for FWI day length adjustment
 IGNACIO_FWI_LATITUDE: null
 
 # IGNACIO_DEFAULT_FFMC
 #   Type:        float
 #   Default:     88.0
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Default Fine Fuel Moisture Code
 IGNACIO_DEFAULT_FFMC: 88.0
 
 # IGNACIO_DEFAULT_DMC
 #   Type:        float
 #   Default:     30.0
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Default Duff Moisture Code
 IGNACIO_DEFAULT_DMC: 30.0
 
 # IGNACIO_DEFAULT_DC
 #   Type:        float
 #   Default:     150.0
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Default Drought Code
 IGNACIO_DEFAULT_DC: 150.0
 
 # IGNACIO_DEFAULT_ISI
 #   Type:        float
 #   Default:     5.0
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Default Initial Spread Index
 IGNACIO_DEFAULT_ISI: 5.0
 
 # IGNACIO_DEFAULT_BUI
 #   Type:        float
 #   Default:     50.0
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Default Buildup Index
 IGNACIO_DEFAULT_BUI: 50.0
 
 # IGNACIO_FMC
 #   Type:        float
 #   Default:     100.0
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Foliar Moisture Content (%)
 IGNACIO_FMC: 100.0
 
 # IGNACIO_CURING
 #   Type:        float
 #   Default:     85.0
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Grass curing percentage
 IGNACIO_CURING: 85.0
 
 # IGNACIO_N_VERTICES
 #   Type:        int
 #   Default:     300
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Number of vertices for fire perimeter
 IGNACIO_N_VERTICES: 300
 
 # IGNACIO_INITIAL_RADIUS
 #   Type:        float
 #   Default:     10.0
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Initial fire radius in meters
 IGNACIO_INITIAL_RADIUS: 10.0
 
 # IGNACIO_MIN_ROS
 #   Type:        float
 #   Default:     0.01
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Minimum rate of spread threshold
 IGNACIO_MIN_ROS: 0.01
 
 # IGNACIO_TIME_VARYING_WEATHER
 #   Type:        bool
 #   Default:     True
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Use time-varying weather during simulation
 IGNACIO_TIME_VARYING_WEATHER: true
 
 # IGNACIO_SAVE_ROS_GRIDS
 #   Type:        bool
 #   Default:     True
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Save rate of spread grids
 IGNACIO_SAVE_ROS_GRIDS: true
 
 # IGNACIO_PERIMETER_FORMAT
 #   Type:        Literal
 #   Default:     shapefile
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Output format for perimeter files
 IGNACIO_PERIMETER_FORMAT: "shapefile"
 
 # IGNACIO_GENERATE_PLOTS
 #   Type:        bool
 #   Default:     True
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Generate visualization plots
 IGNACIO_GENERATE_PLOTS: true
 
 # IGNACIO_OBSERVED_PERIMETER
 #   Type:        Optional
 #   Default:     None
-#   Source:      IGNACIOConfig (model_configs_ml_fire.py)
+#   Source:      IGNACIOConfig (models/ignacio/config_schema.py)
 #   Description: Path to observed fire perimeter for validation
 IGNACIO_OBSERVED_PERIMETER: null
 
@@ -7240,14 +7356,14 @@ GNN_PARAMETER_BOUNDS: null
 # GNN_OUTPUT_SIZE
 #   Type:        int
 #   Default:     32
-#   Source:      GNNConfig (model_configs_ml_fire.py)
+#   Source:      GNNConfig (models/gnn/config_schema.py)
 #   Description: Gnn Output Size
 GNN_OUTPUT_SIZE: 32
 
 # GNN_USE_SNOW
 #   Type:        bool
 #   Default:     False
-#   Source:      GNNConfig (model_configs_ml_fire.py)
+#   Source:      GNNConfig (models/gnn/config_schema.py)
 #   Description: Gnn Use Snow
 GNN_USE_SNOW: false
 
@@ -7693,6 +7809,54 @@ PRMS_TIMEOUT: 3600
 #   Usage:      1
 PRMS_USE_OBS_SOLAR: false
 
+# station: one basin-mean series lapsed to each HRU (precip_1sta/temp_1sta).
+# climate_hru: per-HRU CBH files (precip, tmax, tmin, swrad) written from
+# forcing remapped onto the HRUs; calibrate rain_cbh_adj/snow_cbh_adj.
+# PRMS_FORCING_MODE
+#   Type:        str
+#   Default:     station
+#   Source:      PRMSConfig (models/prms/config_schema.py)
+PRMS_FORCING_MODE: station
+
+# Directory of canonical forcing NetCDF with an hru dimension (climate_hru).
+# PRMS_HRU_FORCING_PATH
+#   Type:        str
+#   Default:     null
+#   Source:      PRMSConfig (models/prms/config_schema.py)
+PRMS_HRU_FORCING_PATH: null
+
+# Discretization of the forcing to read from PRMS_HRU_FORCING_PATH when it
+# holds forcing for more than one HRU set (e.g. elevation).
+# PRMS_HRU_FORCING_DISCRETIZATION
+#   Type:        str | None
+#   Default:     null
+#   Source:      PRMSConfig (models/prms/config_schema.py)
+PRMS_HRU_FORCING_DISCRETIZATION: null
+
+# Source hruId for each PRMS HRU in PRMS order, e.g. [1, 2, 3, 3, 4, 5] when
+# band 3 is split into land and glacier HRUs. Default: 1..nhru.
+# PRMS_HRU_FORCING_MAP
+#   Type:        list[int]
+#   Default:     null
+#   Source:      PRMSConfig (models/prms/config_schema.py)
+PRMS_HRU_FORCING_MAP: null
+
+# Muskingum reaches in series (K_coef <= 24 h per reach natively); calibrate
+# K_coef and x_coef. Values > 1 require PRMS_STREAMFLOW_MODULE muskingum.
+# PRMS_ROUTING_SEGMENTS
+#   Type:        int
+#   Default:     1
+#   Source:      PRMSConfig (models/prms/config_schema.py)
+PRMS_ROUTING_SEGMENTS: 1
+
+# Separate land/glacier snow-cover depletion curves (needs pure 0/1
+# glacier_frac_init HRUs); calibrate land_sca_max, the land curve maximum.
+# PRMS_SEPARATE_GLACIER_DEPLETION_CURVE
+#   Type:        bool
+#   Default:     false
+#   Source:      PRMSConfig (models/prms/config_schema.py)
+PRMS_SEPARATE_GLACIER_DEPLETION_CURVE: false
+
 
 # 9.14. GSFLOW Model Configuration
 # ================================================================================
@@ -7775,6 +7939,198 @@ GSFLOW_PARAMS_TO_CALIBRATE: soil_moist_max,soil_rechr_max,ssr2gw_rate,gwflow_coe
 #   Source:      GSFLOWConfig (model_configs.py)
 #   Usage:      3
 GSFLOW_TIMEOUT: 7200
+
+# Calibration: append one JSON line per run (params, seconds, error).
+# GSFLOW_EVALUATION_LOG
+#   Type:        str | None
+#   Default:     None
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_EVALUATION_LOG: null
+
+# Real-basin GSFLOW (GSFLOW_GW_GRID_MODE: basin): MODFLOW grid clipped to the
+# delineated subbasins with DEM land surface, SFR along the river network,
+# HRUs = subbasin x elevation band x land/glacier mapped to cells by overlap.
+
+# square: schematic grid (distributed_gw / 3x3). basin: MODFLOW grid clipped to
+# the delineated subbasins, SFR along the river network, HRUs = subbasin x
+# elevation band x land/glacier mapped to cells by true overlap.
+# GSFLOW_GW_GRID_MODE
+#   Type:        Literal['square', 'basin']
+#   Default:     square
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_GW_GRID_MODE: square
+
+# GSFLOW_GW_CELL_SIZE_M
+#   Type:        <class 'float'>
+#   Default:     2000.0
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_GW_CELL_SIZE_M: 2000.0
+
+# Projected EPSG code for the grid; default: UTM zone of the basin.
+# GSFLOW_GRID_CRS
+#   Type:        int | None
+#   Default:     null
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_GRID_CRS: null
+
+# GSFLOW_HRU_BAND_SIZE_M
+#   Type:        <class 'float'>
+#   Default:     200.0
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_HRU_BAND_SIZE_M: 200.0
+
+# GSFLOW_MIN_HRU_AREA_KM2
+#   Type:        <class 'float'>
+#   Default:     2.0
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_MIN_HRU_AREA_KM2: 2.0
+
+# GSFLOW_MIN_GLACIER_HRU_AREA_KM2
+#   Type:        <class 'float'>
+#   Default:     0.25
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_MIN_GLACIER_HRU_AREA_KM2: 0.25
+
+# Delineated subbasins (GRU_ID, gru_to_seg).
+# GSFLOW_SUBBASIN_SHAPEFILE
+#   Type:        str | None
+#   Default:     null
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_SUBBASIN_SHAPEFILE: null
+
+# TauDEM river network (LINKNO, DSLINKNO).
+# GSFLOW_RIVER_NETWORK_SHAPEFILE
+#   Type:        str | None
+#   Default:     null
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_RIVER_NETWORK_SHAPEFILE: null
+
+# GSFLOW_DEM_PATH
+#   Type:        str | None
+#   Default:     null
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_DEM_PATH: null
+
+# GSFLOW_GLACIER_OUTLINES
+#   Type:        str | None
+#   Default:     null
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_GLACIER_OUTLINES: null
+
+# pandas query selecting outlines, e.g. "id == 86".
+# GSFLOW_GLACIER_OUTLINE_QUERY
+#   Type:        str | None
+#   Default:     null
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_GLACIER_OUTLINE_QUERY: null
+
+# GSFLOW_CHANNEL_DEPTH_M
+#   Type:        <class 'float'>
+#   Default:     1.0
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_CHANNEL_DEPTH_M: 1.0
+
+# UZF NTRAIL2 (trailing waves); fewer is faster (basin mode).
+# GSFLOW_UZF_NTRAIL
+#   Type:        <class 'int'>
+#   Default:     15
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_UZF_NTRAIL: 15
+
+# UZF NSETS2 (basin mode).
+# GSFLOW_UZF_NSETS
+#   Type:        <class 'int'>
+#   Default:     20
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_UZF_NSETS: 20
+
+# Default: max(100 m, 5-95% relief).
+# GSFLOW_AQUIFER_THICKNESS_M
+#   Type:        float | None
+#   Default:     null
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_AQUIFER_THICKNESS_M: null
+
+# PRMS cover type for land HRUs (0 bare, 1 grass, 2 shrub, 3 trees).
+# GSFLOW_COV_TYPE
+#   Type:        <class 'int'>
+#   Default:     3
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_COV_TYPE: 3
+
+# GSFLOW_GLACIER_FLAG
+#   Type:        <class 'bool'>
+#   Default:     false
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_GLACIER_FLAG: false
+
+# False = fixed glacier geometry; requires a `binary install gsflow --patched`
+# build.
+# GSFLOW_GLACIER_DYNAMICS
+#   Type:        <class 'bool'>
+#   Default:     true
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_GLACIER_DYNAMICS: true
+
+# GSFLOW_FORCING_MODE
+#   Type:        Literal['station', 'climate_hru']
+#   Default:     station
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_FORCING_MODE: station
+
+# Canonical forcing NetCDF with an hru dimension.
+# GSFLOW_HRU_FORCING_PATH
+#   Type:        str | None
+#   Default:     null
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_HRU_FORCING_PATH: null
+
+# Discretization of the forcing to read from GSFLOW_HRU_FORCING_PATH when it
+# holds forcing for more than one HRU set (e.g. elevation).
+# GSFLOW_HRU_FORCING_DISCRETIZATION
+#   Type:        str | None
+#   Default:     null
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_HRU_FORCING_DISCRETIZATION: null
+
+# Elevation-band lower bound (m) -> source hruId; each HRU uses its band
+# (nearest band outside the mapped range).
+# GSFLOW_HRU_FORCING_BAND_IDS
+#   Type:        dict[int, int] | None
+#   Default:     null
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_HRU_FORCING_BAND_IDS: null
+
+# GSFLOW_SEPARATE_GLACIER_DEPLETION_CURVE
+#   Type:        <class 'bool'>
+#   Default:     false
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_SEPARATE_GLACIER_DEPLETION_CURVE: false
+
+# Add snow-cover and glacier mass-balance scores (PRMS scheme).
+# GSFLOW_CRYOSPHERE_CONSTRAINTS
+#   Type:        <class 'bool'>
+#   Default:     false
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_CRYOSPHERE_CONSTRAINTS: false
+
+# GSFLOW_SNOW_COVER_ERROR_SCALE
+#   Type:        <class 'float'>
+#   Default:     0.2
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_SNOW_COVER_ERROR_SCALE: 0.2
+
+# GSFLOW_GLACIER_MB_ERROR_SCALE
+#   Type:        <class 'float'>
+#   Default:     1.0
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_GLACIER_MB_ERROR_SCALE: 1.0
+
+# GSFLOW_PARAMETER_OVERRIDES
+#   Type:        dict[str, dict]
+#   Default:     {}
+#   Source:      GSFLOWConfig (models/gsflow/config_schema.py)
+GSFLOW_PARAMETER_OVERRIDES: {}
 
 # Distributed-groundwater mode: lumped PRMS surface over an NxN MODFLOW grid
 # with per-cell DEM elevations, so hydraulic conductivity / spatial routing matter.
@@ -7878,77 +8234,77 @@ WATFLOOD_TIMEOUT: 3600
 # WFLOW_INSTALL_PATH
 #   Type:        str
 #   Default:     default
-#   Source:      WflowConfig (model_configs_hydrology.py)
+#   Source:      WflowConfig (models/wflow/config_schema.py)
 #   Usage:      4
 WFLOW_INSTALL_PATH: default
 
 # WFLOW_EXE
 #   Type:        str
 #   Default:     wflow_cli
-#   Source:      WflowConfig (model_configs_hydrology.py)
+#   Source:      WflowConfig (models/wflow/config_schema.py)
 #   Usage:      4
 WFLOW_EXE: "wflow_cli"
 
 # SETTINGS_WFLOW_PATH
 #   Type:        str
 #   Default:     default
-#   Source:      WflowConfig (model_configs_hydrology.py)
+#   Source:      WflowConfig (models/wflow/config_schema.py)
 #   Usage:      4
 SETTINGS_WFLOW_PATH: default
 
 # WFLOW_CONFIG_FILE
 #   Type:        str
 #   Default:     wflow_sbm.toml
-#   Source:      WflowConfig (model_configs_hydrology.py)
+#   Source:      WflowConfig (models/wflow/config_schema.py)
 #   Usage:      3
 WFLOW_CONFIG_FILE: "wflow_sbm.toml"
 
 # WFLOW_STATICMAPS_FILE
 #   Type:        str
 #   Default:     wflow_staticmaps.nc
-#   Source:      WflowConfig (model_configs_hydrology.py)
+#   Source:      WflowConfig (models/wflow/config_schema.py)
 #   Usage:      3
 WFLOW_STATICMAPS_FILE: "wflow_staticmaps.nc"
 
 # WFLOW_SPATIAL_MODE
 #   Type:        str
 #   Default:     lumped
-#   Source:      WflowConfig (model_configs_hydrology.py)
+#   Source:      WflowConfig (models/wflow/config_schema.py)
 #   Usage:      3
 WFLOW_SPATIAL_MODE: "lumped"
 
 # EXPERIMENT_OUTPUT_WFLOW
 #   Type:        str
 #   Default:     default
-#   Source:      WflowConfig (model_configs_hydrology.py)
+#   Source:      WflowConfig (models/wflow/config_schema.py)
 #   Usage:      3
 EXPERIMENT_OUTPUT_WFLOW: default
 
 # WFLOW_OUTPUT_FILE
 #   Type:        str
 #   Default:     output.nc
-#   Source:      WflowConfig (model_configs_hydrology.py)
+#   Source:      WflowConfig (models/wflow/config_schema.py)
 #   Usage:      3
 WFLOW_OUTPUT_FILE: "output.nc"
 
 # WFLOW_PET_METHOD
 #   Type:        str
 #   Default:     oudin
-#   Source:      WflowConfig (model_configs_hydrology.py)
+#   Source:      WflowConfig (models/wflow/config_schema.py)
 #   Usage:      3
 WFLOW_PET_METHOD: "oudin"
 
 # WFLOW_PARAMS_TO_CALIBRATE
 #   Type:        str
 #   Default:     KsatVer,f,SoilThickness,InfiltCapPath,RootingDepth,KsatHorFrac,n_river,PathFrac,thetaS,thetaR
-#   Source:      WflowConfig (model_configs_hydrology.py)
+#   Source:      WflowConfig (models/wflow/config_schema.py)
 #   Usage:      4
 WFLOW_PARAMS_TO_CALIBRATE: KsatVer,f,SoilThickness,InfiltCapPath,RootingDepth,KsatHorFrac,n_river,PathFrac,thetaS,thetaR
 
 # WFLOW_TIMEOUT
 #   Type:        int
 #   Default:     7200
-#   Source:      WflowConfig (model_configs_hydrology.py)
+#   Source:      WflowConfig (models/wflow/config_schema.py)
 #   Usage:      3
 WFLOW_TIMEOUT: 7200
 
@@ -7957,91 +8313,91 @@ WFLOW_TIMEOUT: 7200
 # LISFLOOD_INSTALL_PATH
 #   Type:        str
 #   Default:     default
-#   Source:      LisfloodConfig (model_configs_hydrology.py)
+#   Source:      LisfloodConfig (models/lisflood/config_schema.py)
 #   Usage:      1
 LISFLOOD_INSTALL_PATH: default
 
 # LISFLOOD_EXE
 #   Type:        str
 #   Default:     lisflood
-#   Source:      LisfloodConfig (model_configs_hydrology.py)
+#   Source:      LisfloodConfig (models/lisflood/config_schema.py)
 #   Usage:      1
 LISFLOOD_EXE: "lisflood"
 
 # SETTINGS_LISFLOOD_PATH
 #   Type:        str
 #   Default:     default
-#   Source:      LisfloodConfig (model_configs_hydrology.py)
+#   Source:      LisfloodConfig (models/lisflood/config_schema.py)
 #   Usage:      1
 SETTINGS_LISFLOOD_PATH: default
 
 # LISFLOOD_SETTINGS_FILE
 #   Type:        str
 #   Default:     settings.xml
-#   Source:      LisfloodConfig (model_configs_hydrology.py)
+#   Source:      LisfloodConfig (models/lisflood/config_schema.py)
 #   Usage:      3
 LISFLOOD_SETTINGS_FILE: "settings.xml"
 
 # LISFLOOD_SPATIAL_MODE
 #   Type:        SpatialModeType
 #   Default:     lumped
-#   Source:      LisfloodConfig (model_configs_hydrology.py)
+#   Source:      LisfloodConfig (models/lisflood/config_schema.py)
 #   Usage:      2
 LISFLOOD_SPATIAL_MODE: "lumped"
 
 # EXPERIMENT_OUTPUT_LISFLOOD
 #   Type:        str
 #   Default:     default
-#   Source:      LisfloodConfig (model_configs_hydrology.py)
+#   Source:      LisfloodConfig (models/lisflood/config_schema.py)
 #   Usage:      1
 EXPERIMENT_OUTPUT_LISFLOOD: default
 
 # LISFLOOD_PCRASTER_PATH
 #   Type:        str
 #   Default:     default
-#   Source:      LisfloodConfig (model_configs_hydrology.py)
+#   Source:      LisfloodConfig (models/lisflood/config_schema.py)
 #   Usage:      1
 LISFLOOD_PCRASTER_PATH: default
 
 # LISFLOOD_NUM_THREADS
 #   Type:        int
 #   Default:     1
-#   Source:      LisfloodConfig (model_configs_hydrology.py)
+#   Source:      LisfloodConfig (models/lisflood/config_schema.py)
 #   Usage:      1
 LISFLOOD_NUM_THREADS: 1
 
 # LISFLOOD_PET_METHOD
 #   Type:        str
 #   Default:     oudin
-#   Source:      LisfloodConfig (model_configs_hydrology.py)
+#   Source:      LisfloodConfig (models/lisflood/config_schema.py)
 #   Usage:      2
 LISFLOOD_PET_METHOD: "oudin"
 
 # LISFLOOD_FOREST_FRACTION
 #   Type:        float
 #   Default:     0.3
-#   Source:      LisfloodConfig (model_configs_hydrology.py)
+#   Source:      LisfloodConfig (models/lisflood/config_schema.py)
 #   Usage:      1
 LISFLOOD_FOREST_FRACTION: 0.3
 
 # LISFLOOD_FORCING_TIMESTEP
 #   Type:        int
 #   Default:     86400 (daily). Set to 3600 for hourly.
-#   Source:      LisfloodConfig (model_configs_hydrology.py)
+#   Source:      LisfloodConfig (models/lisflood/config_schema.py)
 #   Usage:      2
 LISFLOOD_FORCING_TIMESTEP: 86400
 
 # LISFLOOD_PARAMS_TO_CALIBRATE
 #   Type:        str
 #   Default:     ksat1,ksat2,ksat3,lambda1,lambda2,lambda3,thetas1,thetas2,thetas3,chanman,mannings,cropcoef,snow_melt_coef,temp_melt,temp_snow,GwPercValue
-#   Source:      LisfloodConfig (model_configs_hydrology.py)
+#   Source:      LisfloodConfig (models/lisflood/config_schema.py)
 #   Usage:      1
 LISFLOOD_PARAMS_TO_CALIBRATE: ksat1,ksat2,ksat3,lambda1,lambda2,lambda3,thetas1,thetas2,thetas3,chanman,mannings,cropcoef,snow_melt_coef,temp_melt,temp_snow,GwPercValue
 
 # LISFLOOD_TIMEOUT
 #   Type:        int
 #   Default:     7200
-#   Source:      LisfloodConfig (model_configs_hydrology.py)
+#   Source:      LisfloodConfig (models/lisflood/config_schema.py)
 #   Usage:      3
 LISFLOOD_TIMEOUT: 7200
 
@@ -8050,126 +8406,126 @@ LISFLOOD_TIMEOUT: 7200
 # PCRGLOBWB_INSTALL_PATH
 #   Type:        str
 #   Default:     default
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      Path to the cloned PCR-GLOBWB repository
 PCRGLOBWB_INSTALL_PATH: default
 
 # PCRGLOBWB_EXE
 #   Type:        str
 #   Default:     deterministic_runner.py
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      Name of the PCR-GLOBWB runner script
 PCRGLOBWB_EXE: "deterministic_runner.py"
 
 # PCRGLOBWB_PYTHON_EXE
 #   Type:        str
 #   Default:     python
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      Python executable with PCRaster installed (e.g., conda env)
 PCRGLOBWB_PYTHON_EXE: "python"
 
 # SETTINGS_PCRGLOBWB_PATH
 #   Type:        str
 #   Default:     default
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      Path to PCR-GLOBWB settings directory
 SETTINGS_PCRGLOBWB_PATH: default
 
 # PCRGLOBWB_CONFIG_FILE
 #   Type:        str
 #   Default:     setup.ini
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      Name of the INI configuration file
 PCRGLOBWB_CONFIG_FILE: "setup.ini"
 
 # PCRGLOBWB_CLONE_MAP
 #   Type:        str
 #   Default:     clone.map
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      PCRaster clone map defining the grid domain
 PCRGLOBWB_CLONE_MAP: "clone.map"
 
 # PCRGLOBWB_RESOLUTION
 #   Type:        str
 #   Default:     05min
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      Spatial resolution: '05min' (~10km) or '30min' (~50km)
 PCRGLOBWB_RESOLUTION: "05min"
 
 # PCRGLOBWB_SPATIAL_MODE
 #   Type:        str
 #   Default:     distributed
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      Spatial mode for the model run
 PCRGLOBWB_SPATIAL_MODE: "distributed"
 
 # EXPERIMENT_OUTPUT_PCRGLOBWB
 #   Type:        str
 #   Default:     default
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      Experiment output directory for PCR-GLOBWB
 EXPERIMENT_OUTPUT_PCRGLOBWB: default
 
 # PCRGLOBWB_OUTPUT_DIR
 #   Type:        str
 #   Default:     default
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      Output directory for PCR-GLOBWB results
 PCRGLOBWB_OUTPUT_DIR: default
 
 # PCRGLOBWB_SPINUP_YEARS
 #   Type:        int
 #   Default:     0
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      Number of spin-up years (0 = no spin-up)
 PCRGLOBWB_SPINUP_YEARS: 0
 
 # PCRGLOBWB_SPINUP_CONVERGENCE
 #   Type:        bool
 #   Default:     False
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      Enable convergence checking during spin-up
 PCRGLOBWB_SPINUP_CONVERGENCE: False
 
 # PCRGLOBWB_USE_OPENDAP
 #   Type:        bool
 #   Default:     False
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      Read global inputs from 4TU OPeNDAP server
 PCRGLOBWB_USE_OPENDAP: False
 
 # PCRGLOBWB_INPUT_DIR
 #   Type:        str
 #   Default:     default
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      Path to PCR-GLOBWB input data directory
 PCRGLOBWB_INPUT_DIR: default
 
 # PCRGLOBWB_MET_FORCING_DIR
 #   Type:        str
 #   Default:     default
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      Path to meteorological forcing data
 PCRGLOBWB_MET_FORCING_DIR: default
 
 # PCRGLOBWB_PET_METHOD
 #   Type:        str
 #   Default:     hamon
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      PET estimation method: 'hamon' or 'oudin'
 PCRGLOBWB_PET_METHOD: "hamon"
 
 # PCRGLOBWB_PARAMS_TO_CALIBRATE
 #   Type:        str
 #   Default:     KSat1,KSat2,recessionCoeff,degreeDayFactor,freezingT,manningsN,ROUTE_ALPHA,ROUTE_BETA,ROUTE_SPLIT,ROUTE_BASEFLOW
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      Comma-separated list of parameters for calibration
 PCRGLOBWB_PARAMS_TO_CALIBRATE: KSat1,KSat2,recessionCoeff,degreeDayFactor,freezingT,manningsN,ROUTE_ALPHA,ROUTE_BETA,ROUTE_SPLIT,ROUTE_BASEFLOW
 
 # PCRGLOBWB_TIMEOUT
 #   Type:        int
 #   Default:     14400
-#   Source:      PCRGLOBWBConfig (model_configs_hydrology.py)
+#   Source:      PCRGLOBWBConfig (models/pcrglobwb/config_schema.py)
 #   Usage:      Maximum runtime in seconds (default 4 hours)
 PCRGLOBWB_TIMEOUT: 14400
 
@@ -8178,79 +8534,79 @@ PCRGLOBWB_TIMEOUT: 14400
 # CWATM_INSTALL_PATH
 #   Type:        str
 #   Default:     default
-#   Source:      CWatMConfig (model_configs_hydrology.py)
+#   Source:      CWatMConfig (models/cwatm/config_schema.py)
 CWATM_INSTALL_PATH: default
 
 # CWATM_EXE
 #   Type:        str
 #   Default:     run_cwatm.py
-#   Source:      CWatMConfig (model_configs_hydrology.py)
+#   Source:      CWatMConfig (models/cwatm/config_schema.py)
 CWATM_EXE: "run_cwatm.py"
 
 # SETTINGS_CWATM_PATH
 #   Type:        str
 #   Default:     default
-#   Source:      CWatMConfig (model_configs_hydrology.py)
+#   Source:      CWatMConfig (models/cwatm/config_schema.py)
 SETTINGS_CWATM_PATH: default
 
 # CWATM_CONFIG_FILE
 #   Type:        str
 #   Default:     settings.ini
-#   Source:      CWatMConfig (model_configs_hydrology.py)
+#   Source:      CWatMConfig (models/cwatm/config_schema.py)
 CWATM_CONFIG_FILE: "settings.ini"
 
 # CWATM_RESOLUTION
 #   Type:        str
 #   Default:     30min
-#   Source:      CWatMConfig (model_configs_hydrology.py)
+#   Source:      CWatMConfig (models/cwatm/config_schema.py)
 CWATM_RESOLUTION: "30min"
 
 # CWATM_SPATIAL_MODE
 #   Type:        str
 #   Default:     distributed
-#   Source:      CWatMConfig (model_configs_hydrology.py)
+#   Source:      CWatMConfig (models/cwatm/config_schema.py)
 CWATM_SPATIAL_MODE: "distributed"
 
 # EXPERIMENT_OUTPUT_CWATM
 #   Type:        str
 #   Default:     default
-#   Source:      CWatMConfig (model_configs_hydrology.py)
+#   Source:      CWatMConfig (models/cwatm/config_schema.py)
 EXPERIMENT_OUTPUT_CWATM: default
 
 # CWATM_OUTPUT_DIR
 #   Type:        str
 #   Default:     default
-#   Source:      CWatMConfig (model_configs_hydrology.py)
+#   Source:      CWatMConfig (models/cwatm/config_schema.py)
 CWATM_OUTPUT_DIR: default
 
 # CWATM_SPINUP_YEARS
 #   Type:        int
 #   Default:     0
-#   Source:      CWatMConfig (model_configs_hydrology.py)
+#   Source:      CWatMConfig (models/cwatm/config_schema.py)
 CWATM_SPINUP_YEARS: 0
 
 # CWATM_CALC_EVAPORATION
 #   Type:        bool
 #   Default:     False
-#   Source:      CWatMConfig (model_configs_hydrology.py)
+#   Source:      CWatMConfig (models/cwatm/config_schema.py)
 CWATM_CALC_EVAPORATION: False
 
 # CWATM_PET_METHOD
 #   Type:        str
 #   Default:     hamon
-#   Source:      CWatMConfig (model_configs_hydrology.py)
+#   Source:      CWatMConfig (models/cwatm/config_schema.py)
 CWATM_PET_METHOD: "hamon"
 
 # CWATM_PARAMS_TO_CALIBRATE
 #   Type:        str
 #   Default:     SnowMeltCoef,crop_correct,soildepth_factor,arnoBeta_add,recessionCoeff_factor,manningsN
-#   Source:      CWatMConfig (model_configs_hydrology.py)
+#   Source:      CWatMConfig (models/cwatm/config_schema.py)
 CWATM_PARAMS_TO_CALIBRATE: SnowMeltCoef,crop_correct,soildepth_factor,arnoBeta_add,recessionCoeff_factor,manningsN
 
 # CWATM_TIMEOUT
 #   Type:        int
 #   Default:     14400
-#   Source:      CWatMConfig (model_configs_hydrology.py)
+#   Source:      CWatMConfig (models/cwatm/config_schema.py)
 CWATM_TIMEOUT: 14400
 
 
@@ -8259,151 +8615,151 @@ CWATM_TIMEOUT: 14400
 # NOAHMP_INSTALL_PATH
 #   Type:        str
 #   Default:     default
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_INSTALL_PATH: default
 
 # NOAHMP_EXE
 #   Type:        str
 #   Default:     noah_owp_modular.exe
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_EXE: "noah_owp_modular.exe"
 
 # SETTINGS_NOAHMP_PATH
 #   Type:        str
 #   Default:     default
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 SETTINGS_NOAHMP_PATH: default
 
 # NOAHMP_NAMELIST_FILE
 #   Type:        str
 #   Default:     namelist.input
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_NAMELIST_FILE: "namelist.input"
 
 # NOAHMP_FORCING_FILE
 #   Type:        str
 #   Default:     forcing.txt
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_FORCING_FILE: "forcing.txt"
 
 # NOAHMP_OUTPUT_FILE
 #   Type:        str
 #   Default:     output.nc
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_OUTPUT_FILE: "output.nc"
 
 # NOAHMP_PARAMETER_DIR
 #   Type:        str
 #   Default:     parameters
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_PARAMETER_DIR: "parameters"
 
 # NOAHMP_TIMESTEP
 #   Type:        int
 #   Default:     3600
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_TIMESTEP: 3600
 
 # NOAHMP_NSOIL
 #   Type:        int
 #   Default:     4
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_NSOIL: 4
 
 # NOAHMP_NSNOW
 #   Type:        int
 #   Default:     3
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_NSNOW: 3
 
 # NOAHMP_DYNAMIC_VEG_OPTION
 #   Type:        int
 #   Default:     1
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_DYNAMIC_VEG_OPTION: 1
 
 # NOAHMP_CANOPY_STOMATAL_OPTION
 #   Type:        int
 #   Default:     1
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_CANOPY_STOMATAL_OPTION: 1
 
 # NOAHMP_SOIL_MOISTURE_OPTION
 #   Type:        int
 #   Default:     1
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_SOIL_MOISTURE_OPTION: 1
 
 # NOAHMP_RUNOFF_OPTION
 #   Type:        int
 #   Default:     1
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_RUNOFF_OPTION: 1
 
 # NOAHMP_SFC_DRAG_OPTION
 #   Type:        int
 #   Default:     1
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_SFC_DRAG_OPTION: 1
 
 # NOAHMP_SUPERCOOLED_WATER_OPTION
 #   Type:        int
 #   Default:     1
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_SUPERCOOLED_WATER_OPTION: 1
 
 # NOAHMP_FROZEN_SOIL_OPTION
 #   Type:        int
 #   Default:     1
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_FROZEN_SOIL_OPTION: 1
 
 # NOAHMP_RADIATIVE_TRANSFER_OPTION
 #   Type:        int
 #   Default:     3
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_RADIATIVE_TRANSFER_OPTION: 3
 
 # NOAHMP_SNOW_ALBEDO_OPTION
 #   Type:        int
 #   Default:     2
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_SNOW_ALBEDO_OPTION: 2
 
 # NOAHMP_PRECIP_PHASE_OPTION
 #   Type:        int
 #   Default:     1
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_PRECIP_PHASE_OPTION: 1
 
 # EXPERIMENT_OUTPUT_NOAHMP
 #   Type:        str
 #   Default:     default
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 EXPERIMENT_OUTPUT_NOAHMP: default
 
 # NOAHMP_OUTPUT_DIR
 #   Type:        str
 #   Default:     default
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_OUTPUT_DIR: default
 
 # NOAHMP_SPINUP_LOOPS
 #   Type:        int
 #   Default:     0
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_SPINUP_LOOPS: 0
 
 # NOAHMP_PARAMS_TO_CALIBRATE
 #   Type:        str
 #   Default:     refkdt,dksat,bexp,smcmax,slope,noah_czil
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_PARAMS_TO_CALIBRATE: refkdt,dksat,bexp,smcmax,slope,noah_czil
 
 # NOAHMP_TIMEOUT
 #   Type:        int
 #   Default:     7200
-#   Source:      NoahMPConfig (model_configs_hydrology.py)
+#   Source:      NoahMPConfig (models/noahmp/config_schema.py)
 NOAHMP_TIMEOUT: 7200
 
 
@@ -8516,19 +8872,33 @@ ENKF_PRECIP_PERTURBATION_STD: 0.3
 #   Description: Additive std for temperature perturbation (K)
 ENKF_TEMP_PERTURBATION_STD: 1.0
 
+# ENKF_FORCING_CORRELATION_HOURS
+#   Type:        float
+#   Default:     24.0
+#   Source:      EnKFConfig (state_config.py)
+#   Description: e-folding time (hours) of the AR(1) forcing perturbations; 0 = white noise (independent at every timestep)
+ENKF_FORCING_CORRELATION_HOURS: 24.0
+
 # ENKF_OBS_ERROR_STD
 #   Type:        float
 #   Default:     0.1
 #   Source:      EnKFConfig (state_config.py)
-#   Description: Relative observation error standard deviation
+#   Description: Relative observation error b in sigma = a + b*Q_obs (10 %); the std itself in model units for 'absolute'
 ENKF_OBS_ERROR_STD: 0.1
+
+# ENKF_OBS_ERROR_ABS
+#   Type:        float
+#   Default:     None
+#   Source:      EnKFConfig (state_config.py)
+#   Description: Absolute observation error floor a (m3/s) in sigma = a + b*Q_obs ('heteroscedastic'); None = 1% of the mean observed discharge
+ENKF_OBS_ERROR_ABS: null
 
 # ENKF_OBS_ERROR_TYPE
 #   Type:        str
-#   Default:     relative
+#   Default:     heteroscedastic
 #   Source:      EnKFConfig (state_config.py)
-#   Description: Observation error type ('relative' or 'absolute')
-ENKF_OBS_ERROR_TYPE: relative
+#   Description: Streamflow observation error model: 'heteroscedastic' sigma = a + b*Q_obs, 'relative' sigma = max(b*Q_obs, floor), 'absolute' sigma = ENKF_OBS_ERROR_STD
+ENKF_OBS_ERROR_TYPE: heteroscedastic
 
 # ENKF_FILTER_VARIANT
 #   Type:        str
@@ -8585,6 +8955,48 @@ ENKF_ENFORCE_NONNEG: true
 #   Source:      EnKFConfig (state_config.py)
 #   Description: Enable joint state-parameter estimation
 ENKF_ESTIMATE_PARAMS: false
+
+# ENKF_PRECIP_BIAS_STATE
+#   Type:        bool
+#   Default:     False
+#   Source:      EnKFConfig (state_config.py)
+#   Description: Augment the state with a multiplicative precipitation bias (estimated in log space) that the filter updates
+ENKF_PRECIP_BIAS_STATE: false
+
+# ENKF_PRECIP_BIAS_STD
+#   Type:        float
+#   Default:     0.2
+#   Source:      EnKFConfig (state_config.py)
+#   Description: Initial log-space std of the precipitation bias state
+ENKF_PRECIP_BIAS_STD: 0.2
+
+# ENKF_PRECIP_BIAS_WALK_STD
+#   Type:        float
+#   Default:     0.01
+#   Source:      EnKFConfig (state_config.py)
+#   Description: Per-timestep random-walk std of the log precipitation bias (keeps the bias ensemble from collapsing)
+ENKF_PRECIP_BIAS_WALK_STD: 0.01
+
+# ENKF_OPEN_LOOP
+#   Type:        bool
+#   Default:     True
+#   Source:      EnKFConfig (state_config.py)
+#   Description: Also run the same perturbed ensemble without updates (open-loop baseline) and report skill relative to it
+ENKF_OPEN_LOOP: true
+
+# ENKF_FORECAST_LEAD_DAYS
+#   Type:        float
+#   Default:     0.0
+#   Source:      EnKFConfig (state_config.py)
+#   Description: Issue ensemble forecasts of this many days from the analysis and score them by lead time (0 = off)
+ENKF_FORECAST_LEAD_DAYS: 0.0
+
+# ENKF_FORECAST_ISSUE_INTERVAL
+#   Type:        int
+#   Default:     1
+#   Source:      EnKFConfig (state_config.py)
+#   Description: Issue a forecast every N timesteps after warm-up
+ENKF_FORECAST_ISSUE_INTERVAL: 1
 
 # ================================================================================
 # FEWS GENERAL ADAPTER (optional Delft-FEWS integration)

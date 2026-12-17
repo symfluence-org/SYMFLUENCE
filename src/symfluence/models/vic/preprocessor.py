@@ -15,16 +15,21 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import xarray as xr
 
+from symfluence.core.exceptions import FileOperationError, ValidationError
+from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
+from symfluence.core.modeling.model_ready.forcing_reader import (
+    resample_canonical_forcing,
+    validated_timestep_seconds,
+)
+from symfluence.core.modeling.spatial_modes import SpatialMode
 from symfluence.core.registries import R
-from symfluence.models.base.base_preprocessor import BaseModelPreProcessor
-from symfluence.models.spatial_modes import SpatialMode
 
 logger = logging.getLogger(__name__)
 
@@ -127,16 +132,6 @@ class VICPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             d.mkdir(parents=True, exist_ok=True)
         logger.info(f"Created VIC directories: settings={self.settings_dir}, forcing={self.forcing_dir}")
 
-    def _get_simulation_dates(self) -> Tuple[datetime, datetime]:
-        """Get simulation start and end dates from configuration."""
-        start_str = self._get_config_value(lambda: self.config.domain.time_start)
-        end_str = self._get_config_value(lambda: self.config.domain.time_end)
-
-        start_date = pd.to_datetime(start_str)
-        end_date = pd.to_datetime(end_str)
-
-        return start_date.to_pydatetime(), end_date.to_pydatetime()
-
     def _get_catchment_properties(self) -> Dict:
         """
         Get catchment properties from shapefile.
@@ -144,41 +139,22 @@ class VICPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         Returns:
             Dict with centroid lat/lon, area, and elevation
         """
-        try:
-            catchment_path = self.get_catchment_path()
-            if catchment_path.exists():
-                gdf = gpd.read_file(catchment_path)
-
-                # Get centroid
-                centroid = gdf.geometry.centroid.iloc[0]
-                lon, lat = centroid.x, centroid.y
-
-                # Project to UTM for accurate area
-                utm_zone = int((lon + 180) / 6) + 1
-                hemisphere = 'north' if lat >= 0 else 'south'
-                utm_crs = f"EPSG:{32600 + utm_zone if hemisphere == 'north' else 32700 + utm_zone}"
-                gdf_proj = gdf.to_crs(utm_crs)
-                area_m2 = gdf_proj.geometry.area.sum()
-
-                # Get elevation if available
-                elev = float(gdf.get('elev_mean', [1000])[0]) if 'elev_mean' in gdf.columns else 1000.0
-
-                return {
-                    'lat': lat,
-                    'lon': lon,
-                    'area_m2': area_m2,
-                    'elev': elev
-                }
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"Could not read catchment properties: {e}", exc_info=True)
-
-        # Defaults
-        return {
-            'lat': 51.0,
-            'lon': -115.0,
-            'area_m2': 1e8,
-            'elev': 1000.0
-        }
+        catchment_path = self._find_basin_shapefile(required=True)
+        gdf = gpd.read_file(catchment_path)
+        if gdf.empty or gdf.crs is None:
+            raise ValidationError("VIC requires nonempty catchment geometry with a CRS")
+        geographic = gdf.to_crs(4326)
+        projected = geographic.to_crs(geographic.estimate_utm_crs())
+        center = gpd.GeoSeries([projected.geometry.union_all().centroid], crs=projected.crs).to_crs(4326).iloc[0]
+        areas = projected.geometry.area.to_numpy()
+        if not np.isfinite(areas).all() or (areas <= 0).any():
+            raise ValidationError("VIC catchment area must be finite and positive")
+        if 'elev_mean' not in gdf:
+            raise ValidationError("VIC catchment geometry requires elev_mean")
+        elev = float(np.average(gdf.elev_mean.to_numpy(), weights=areas))
+        if not np.isfinite(elev):
+            raise ValidationError("VIC catchment elevation is nonfinite")
+        return {'lat': center.y, 'lon': center.x, 'area_m2': float(areas.sum()), 'elev': elev}
 
     def _compute_elevation_bands(self, n_bands: int = 5) -> Dict:
         """
@@ -251,7 +227,7 @@ class VICPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
                 elev_diff = elevations[b] - mean_elev
                 pfactor_per_km = self._get_config_value(
                     lambda: self.config.model.vic.pfactor_per_km,
-                    default=0.0005
+                    dict_key='VIC_PFACTOR_PER_KM',
                 )
                 pfactors[b] = 1.0 + pfactor_per_km * elev_diff
 
@@ -290,10 +266,7 @@ class VICPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         """
         logger.info("Generating VIC domain file...")
 
-        domain_file = self._get_config_value(
-            lambda: self.config.model.vic.domain_file,
-            default='vic_domain.nc'
-        )
+        domain_file = self._get_config_value(lambda: self.config.model.vic.domain_file, dict_key='VIC_DOMAIN_FILE')
         domain_path = self.params_dir / domain_file
 
         props = self._get_catchment_properties()
@@ -445,17 +418,11 @@ class VICPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         """
         logger.info("Generating VIC parameter file...")
 
-        params_file = self._get_config_value(
-            lambda: self.config.model.vic.params_file,
-            default='vic_params.nc'
-        )
+        params_file = self._get_config_value(lambda: self.config.model.vic.params_file, dict_key='VIC_PARAMS_FILE')
         params_path = self.params_dir / params_file
 
         # Load domain to get coordinates
-        domain_file = self._get_config_value(
-            lambda: self.config.model.vic.domain_file,
-            default='vic_domain.nc'
-        )
+        domain_file = self._get_config_value(lambda: self.config.model.vic.domain_file, dict_key='VIC_DOMAIN_FILE')
         domain_path = self.params_dir / domain_file
 
         if not domain_path.exists():
@@ -498,14 +465,14 @@ class VICPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         }
 
         # VIC 5 image driver dimensions
-        nveg = 1       # Single vegetation class (simplified)
+        # The image driver reserves the last library class for bare soil.
+        # Keep the existing simplified grass tile plus a zero-area bare class;
+        # Nveg counts active vegetated tiles, not library entries.
+        nveg = 2
         nroot = 2      # Root zones
 
         # Compute elevation bands from DEM
-        n_snow_bands = self._get_config_value(
-            lambda: self.config.model.vic.n_snow_bands,
-            default=10
-        )
+        n_snow_bands = self._get_config_value(lambda: self.config.model.vic.n_snow_bands, dict_key='VIC_N_SNOW_BANDS')
         band_data = self._compute_elevation_bands(n_bands=n_snow_bands)
         nband = len(band_data['elevations'])
 
@@ -551,7 +518,7 @@ class VICPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             params[var] = arr
 
         # Vegetation tiling parameters (veg_class dimension)
-        params['Nveg'] = np.full((nlat, nlon), nveg, dtype=np.int32)
+        params['Nveg'] = np.ones((nlat, nlon), dtype=np.int32)
         params['Cv'] = np.zeros((nveg, nlat, nlon))
         params['Cv'][0, :, :] = 1.0  # Single veg class covers 100%
 
@@ -583,6 +550,13 @@ class VICPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             params['albedo'][0, m, :, :] = monthly_albedo[m]
             params['veg_rough'][0, m, :, :] = monthly_veg_rough[m]
             params['displacement'][0, m, :, :] = monthly_displacement[m]
+
+        # Reserved bare-soil library entry: no canopy or roots. A nonzero
+        # roughness avoids invalid aerodynamic inputs even at zero tile area.
+        params['albedo'][-1, :, :, :] = 0.2
+        params['veg_rough'][-1, :, :, :] = defaults['rough']
+        params['rarc'][-1, :, :] = 0.0
+        params['rmin'][-1, :, :] = 0.0
 
         # Root zone parameters (veg_class × root_zone)
         params['root_depth'] = np.zeros((nveg, nroot, nlat, nlon))
@@ -720,32 +694,23 @@ class VICPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         start_date, end_date = self._get_simulation_dates()
 
         # Load domain to get coordinates
-        domain_file = self._get_config_value(
-            lambda: self.config.model.vic.domain_file,
-            default='vic_domain.nc'
-        )
+        domain_file = self._get_config_value(lambda: self.config.model.vic.domain_file, dict_key='VIC_DOMAIN_FILE')
         domain_path = self.params_dir / domain_file
 
         if not domain_path.exists():
-            logger.warning("Domain file not found, using synthetic forcing")
-            self._generate_synthetic_forcing(start_date, end_date)
-            return
+            raise FileOperationError(
+                f"VIC domain file not found: {domain_path}. Run domain generation first."
+            )
 
-        domain_ds = xr.open_dataset(domain_path)
-
-        # Try to load forcing data
-        try:
+        # No synthetic fallback: missing or unreadable forcing is an error.
+        with xr.open_dataset(domain_path) as domain_ds:
             forcing_ds = self._load_forcing_data()
             self._write_forcing_files(forcing_ds, domain_ds, start_date, end_date)
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"Could not load forcing data: {e}, using synthetic", exc_info=True)
-            self._generate_synthetic_forcing(start_date, end_date)
-
-        domain_ds.close()
 
     def _load_forcing_data(self) -> xr.Dataset:
         """Load basin-averaged forcing data."""
-        forcing_files = list(self.forcing_basin_path.glob("*.nc"))
+        # Only the forcing remapped onto this run's HRUs (issue #339).
+        forcing_files = self._select_run_forcing(sorted(self.forcing_basin_path.glob("*.nc")))
 
         if not forcing_files:
             # Try merged_path
@@ -794,55 +759,134 @@ class VICPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         lon = domain_ds['lon'].values
         mask = domain_ds['mask'].values
 
-        times = forcing_ds['time'].values if 'time' in forcing_ds else pd.date_range(start_date, end_date, freq='D')
+        if 'time' not in forcing_ds.coords:
+            raise ValidationError("VIC forcing: the forcing data has no 'time' coordinate")
+
+        # VIC reads forcing at the snow-model step, which the global file sets
+        # equal to MODEL_STEPS_PER_DAY (hourly by default).
+        target_seconds = self._forcing_step_seconds()
+
+        times = forcing_ds['time'].values
         if len(times) > 1:
-            dt_seconds = float((pd.Timestamp(times[1]) - pd.Timestamp(times[0])).total_seconds())
+            # Validates the whole axis: gaps, duplicates and irregular steps
+            # raise rather than being filled.
+            dt_seconds = validated_timestep_seconds(times, context='VIC forcing')
         else:
-            dt_seconds = 3600.0
+            dt_seconds = target_seconds
 
         out_ds = xr.Dataset(coords={'time': times, 'lat': lat, 'lon': lon})
         shape = (len(times), len(lat), len(lon))
 
+        missing = []
         for vic_var, candidates in self.VIC_VAR_MAP.items():
             data = self._find_and_convert_variable(
                 forcing_ds, vic_var, candidates, times, dt_seconds, mask, lat, lon
             )
             if data is not None:
                 out_ds[vic_var] = (['time', 'lat', 'lon'], data[:len(times)])
+            elif vic_var == 'VP' and self._derive_vapour_pressure(
+                forcing_ds, out_ds, shape, times, mask, lat, lon
+            ):
+                continue
             else:
-                data = self._derive_missing_variable(
-                    vic_var, forcing_ds, out_ds, times, mask, lat, lon
-                )
-                if vic_var == 'VP' and data is None:
-                    continue  # VP was added directly to out_ds by _derive_missing_variable
-                if data is not None:
-                    data = self._broadcast_to_grid(data, shape, times, mask, lat, lon)
-                    out_ds[vic_var] = (['time', 'lat', 'lon'], data[:len(times)])
+                missing.append(vic_var)
+
+        if missing:
+            wanted = '; '.join(f"{v} (any of {self.VIC_VAR_MAP[v]})" for v in missing)
+            raise ValidationError(
+                f"VIC forcing: required variable(s) not found in the forcing data: {wanted}. "
+                f"Variables present: {sorted(str(v) for v in forcing_ds.data_vars)}. "
+                "VP can also be derived from specific humidity and pressure."
+            )
+
+        # Derivation above uses Pa; the VIC image driver reads kPa and multiplies
+        # both pressure fields by 1000 before computing density and humidity.
+        for var in ('PRESSURE', 'VP'):
+            out_ds[var] = out_ds[var] / 1000.0
+            out_ds[var].attrs['units'] = 'kPa'
+
+        # Bring the forcing to the VIC step. PREC is a depth per step, so it is
+        # resampled as a rate (held constant over each source interval, which
+        # conserves the total) and converted back with the *target* step; the
+        # other variables are interpolated (finer) or averaged (coarser).
+        if abs(dt_seconds - target_seconds) >= 1.0:
+            logger.info(
+                f"Resampling VIC forcing from {dt_seconds:.0f} s to {target_seconds:.0f} s"
+            )
+            attrs = {v: out_ds[v].attrs for v in out_ds.data_vars}
+            rate_ds = out_ds.rename({'PREC': 'precipitation_flux'})
+            rate_ds['precipitation_flux'] = rate_ds['precipitation_flux'] / dt_seconds
+            rate_ds = resample_canonical_forcing(rate_ds, target_seconds)
+            out_ds = rate_ds.rename({'precipitation_flux': 'PREC'})
+            out_ds['PREC'] = out_ds['PREC'] * target_seconds
+            out_ds = out_ds[list(self.VIC_VAR_MAP)].transpose('time', 'lat', 'lon')
+            for v, a in attrs.items():
+                out_ds[v].attrs = a
+            times = out_ds['time'].values
 
         # Apply mask
+        run_cell = xr.DataArray(mask == 1, dims=('lat', 'lon'))
         for var in self.VIC_VAR_MAP:
-            if var in out_ds:
-                for t in range(len(times)):
-                    out_ds[var].values[t, mask == 0] = np.nan
+            out_ds[var] = out_ds[var].where(run_cell)
 
         out_ds.attrs['title'] = f'VIC forcing file for {self.domain_name}'
         out_ds.attrs['history'] = f'Created by SYMFLUENCE on {datetime.now().isoformat()}'
 
-        # VIC expects one forcing file per year with complete hourly timesteps
+        # VIC reads one forcing file per calendar year. The first file may start
+        # after 1 January and the last may end before 31 December: the files
+        # hold only real data, and the global parameter file is limited to the
+        # days they cover (see _clip_to_forcing_coverage).
         time_index = pd.DatetimeIndex(times)
         encoding = {'time': {'calendar': 'standard', 'units': 'hours since 1900-01-01'}}
+        self._forcing_coverage = (
+            time_index[0], time_index[-1] + pd.Timedelta(seconds=target_seconds)
+        )
 
         for year in range(time_index[0].year, time_index[-1].year + 1):
-            year_start = pd.Timestamp(f'{year}-01-01 00:00:00')
-            year_end = pd.Timestamp(f'{year}-12-31 23:00:00')
-            full_year_times = pd.date_range(year_start, year_end, freq='h')
-
-            year_ds = out_ds.sel(time=slice(year_start, year_end))
-            year_ds = year_ds.reindex(time=full_year_times, method='nearest')
+            year_ds = out_ds.sel(time=str(year))
+            if year_ds.sizes['time'] == 0:
+                raise ValidationError(f"VIC forcing: no forcing data for {year}")
 
             forcing_path = self.forcing_dir / f'{self.domain_name}_forcing.{year}.nc'
             year_ds.to_netcdf(forcing_path, encoding=encoding)
             logger.info(f"Forcing file written: {forcing_path}")
+
+    def _forcing_step_seconds(self) -> float:
+        """Forcing step VIC expects: one snow-model step (= MODEL_STEPS_PER_DAY)."""
+        steps_per_day = self._get_config_value(
+            lambda: self.config.model.vic.model_steps_per_day,
+            dict_key='VIC_STEPS_PER_DAY',
+        )
+        return 86400.0 / float(steps_per_day)
+
+    def _clip_to_forcing_coverage(self, start_date, end_date):
+        """Limit the simulation dates to whole days covered by the written forcing.
+
+        VIC runs whole days from STARTDAY to ENDDAY, so a day only partly
+        covered by forcing cannot be simulated. Rather than padding the forcing
+        with invented values, the run is shortened to the covered days (with a
+        warning); no overlap at all is an error. Without forcing written by
+        this instance the configured dates are returned unchanged.
+        """
+        coverage = getattr(self, '_forcing_coverage', None)
+        if coverage is None:
+            return start_date, end_date
+        first, end_exclusive = coverage
+        first_full_day = first.ceil('D')
+        last_full_day = end_exclusive.floor('D') - pd.Timedelta(days=1)
+        start = max(pd.Timestamp(start_date).floor('D'), first_full_day)
+        end = min(pd.Timestamp(end_date).floor('D'), last_full_day)
+        if start > end:
+            raise ValidationError(
+                f"VIC forcing ({first} to {end_exclusive}, exclusive) does not cover a "
+                f"single whole day of the simulation period {start_date} to {end_date}."
+            )
+        if start != pd.Timestamp(start_date).floor('D') or end != pd.Timestamp(end_date).floor('D'):
+            logger.warning(
+                f"VIC simulation period limited to the days covered by forcing: "
+                f"{start.date()} to {end.date()} (configured {start_date} to {end_date})"
+            )
+        return start, end
 
     def _find_and_convert_variable(
         self, forcing_ds, vic_var, candidates, times, dt_seconds, mask, lat, lon
@@ -885,79 +929,47 @@ class VICPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
                     data = data / dt_seconds
                     logger.info(f"Converted {candidate} from {src_units} to W/m²")
 
-            elif vic_var == 'PRESSURE':
-                if src_units == 'kPa' or np.nanmean(data) < 200:
+            elif vic_var in ('PRESSURE', 'VP'):
+                units = src_units.strip().lower()
+                if units in ('kpa', 'kilopascal', 'kilopascals'):
                     data = data * 1000.0
                     logger.info(f"Converted {candidate} from kPa to Pa")
+                elif units in ('hpa', 'mbar', 'millibar', 'millibars'):
+                    data = data * 100.0
+                elif units in ('pa', 'pascal', 'pascals'):
+                    pass
+                elif not units:
+                    # Retain the legacy atmospheric-pressure inference. Untagged
+                    # vapour pressure defaults to Pa: its magnitude is ambiguous.
+                    if vic_var == 'PRESSURE' and np.nanmean(data) < 200:
+                        data = data * 1000.0
+                    logger.warning(f"Missing units for {candidate}; inferring pressure units")
+                else:
+                    raise ValidationError(f"Unsupported pressure units for {candidate}: {src_units!r}")
 
             return data
 
         return None
 
-    def _derive_missing_variable(
-        self, vic_var, forcing_ds, out_ds, times, mask, lat, lon
-    ):
-        """Derive or estimate a missing VIC variable.
+    def _derive_vapour_pressure(
+        self, forcing_ds, out_ds, shape, times, mask, lat, lon
+    ) -> bool:
+        """Derive VP [Pa] from specific humidity and pressure into *out_ds*.
 
-        For VP derived from specific humidity, data is added directly to *out_ds*
-        and None is returned.  For all other variables, the synthetic array is
-        returned (may need broadcasting).
+        Returns False when either input is unavailable (no estimate is made).
         """
-        shape = (len(times), len(lat), len(lon))
-
-        if vic_var == 'VP':
-            spechum_var = None
-            for c in ['specific_humidity', 'specific_humidity', 'huss', 'q']:
-                if c in forcing_ds:
-                    spechum_var = c
-                    break
-
-            if spechum_var is not None and 'PRESSURE' in out_ds:
-                logger.info(f"Deriving VP from specific humidity ({spechum_var}) and pressure")
-                q_data = forcing_ds[spechum_var].values
-                q_data = self._broadcast_to_grid(q_data, shape, times, mask, lat, lon)
-                pressure_pa = out_ds['PRESSURE'].values
-                data = q_data[:len(times)] * pressure_pa / (0.622 + 0.378 * q_data[:len(times)])
-                out_ds[vic_var] = (['time', 'lat', 'lon'], data)
-                return None  # sentinel: already added to out_ds
-            elif 'AIR_TEMP' in out_ds:
-                logger.warning(f"Variable {vic_var} not found in forcing, estimating from temperature")
-                temp_c = out_ds['AIR_TEMP'].values
-                es_pa = 610.8 * np.exp(17.27 * temp_c / (temp_c + 237.3))
-                return 0.6 * es_pa
-            else:
-                logger.warning(f"Variable {vic_var} not found, using default 500 Pa")
-                return 500.0 * np.ones(shape)
-
-        elif vic_var == 'AIR_TEMP':
-            logger.warning(f"Variable {vic_var} not found in forcing, estimating")
-            base = 5 + 10 * np.sin(2 * np.pi * np.arange(len(times)) / 365)
-            return base[:, np.newaxis, np.newaxis] * np.ones(shape)
-
-        elif vic_var == 'PREC':
-            logger.warning(f"Variable {vic_var} not found in forcing, using zeros")
-            return np.zeros(shape)
-
-        elif vic_var == 'SWDOWN':
-            logger.warning(f"Variable {vic_var} not found in forcing, estimating")
-            base = 150 + 100 * np.sin(2 * np.pi * (np.arange(len(times)) - 80) / 365)
-            return np.maximum(0, base[:, np.newaxis, np.newaxis] * np.ones(shape))
-
-        elif vic_var == 'LWDOWN':
-            logger.warning(f"Variable {vic_var} not found in forcing, estimating")
-            if 'AIR_TEMP' in out_ds:
-                temp_k = out_ds['AIR_TEMP'].values + 273.15
-                return 0.75 * 5.67e-8 * temp_k ** 4
-            return 300.0 * np.ones(shape)
-
-        elif vic_var == 'PRESSURE':
-            logger.warning(f"Variable {vic_var} not found in forcing, estimating")
-            elev = self._get_catchment_properties().get('elev', 1000.0)
-            return 101325.0 * np.exp(-elev / 8500.0) * np.ones(shape)
-
-        else:  # WIND
-            logger.warning(f"Variable {vic_var} not found in forcing, estimating")
-            return np.abs(np.random.normal(3, 1, shape))
+        spechum_var = next(
+            (c for c in ('specific_humidity', 'huss', 'q') if c in forcing_ds), None
+        )
+        if spechum_var is None or 'PRESSURE' not in out_ds:
+            return False
+        logger.info(f"Deriving VP from specific humidity ({spechum_var}) and pressure")
+        q_data = forcing_ds[spechum_var].values
+        q_data = self._broadcast_to_grid(q_data, shape, times, mask, lat, lon)
+        pressure_pa = out_ds['PRESSURE'].values
+        data = q_data[:len(times)] * pressure_pa / (0.622 + 0.378 * q_data[:len(times)])
+        out_ds['VP'] = (['time', 'lat', 'lon'], data)
+        return True
 
     @staticmethod
     def _broadcast_to_grid(data, shape, times, mask, lat, lon):
@@ -979,50 +991,6 @@ class VICPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             return data_grid
         return data
 
-    def _generate_synthetic_forcing(self, start_date: datetime, end_date: datetime) -> None:
-        """Generate synthetic forcing data for testing."""
-        props = self._get_catchment_properties()
-        dates = pd.date_range(start_date, end_date, freq='h')
-        n = len(dates)
-
-        # Synthetic data for VIC 5 image driver
-        day_frac = np.arange(n) / 24.0
-        precip = np.random.exponential(0.1, n)
-        air_temp = 10 + 10 * np.sin(2 * np.pi * day_frac / 365)
-        swdown = np.maximum(0, 200 + 150 * np.sin(2 * np.pi * (day_frac - 80) / 365))
-        temp_k = air_temp + 273.15
-        lwdown = 0.75 * 5.67e-8 * temp_k ** 4
-        elev = props.get('elev', 1000.0)
-        pressure = 101325.0 * np.exp(-elev / 8500.0) * np.ones(n)  # Pa
-        es = 610.8 * np.exp(17.27 * air_temp / (air_temp + 237.3))  # Pa (Tetens)
-        vp = 0.6 * es  # Pa, assuming 60% relative humidity
-        wind = np.abs(np.random.normal(3, 1, n))
-
-        # Create dataset
-        ds = xr.Dataset(
-            {
-                'PREC': (['time', 'lat', 'lon'], precip[:, np.newaxis, np.newaxis]),
-                'AIR_TEMP': (['time', 'lat', 'lon'], air_temp[:, np.newaxis, np.newaxis]),
-                'SWDOWN': (['time', 'lat', 'lon'], swdown[:, np.newaxis, np.newaxis]),
-                'LWDOWN': (['time', 'lat', 'lon'], lwdown[:, np.newaxis, np.newaxis]),
-                'PRESSURE': (['time', 'lat', 'lon'], pressure[:, np.newaxis, np.newaxis]),
-                'VP': (['time', 'lat', 'lon'], vp[:, np.newaxis, np.newaxis]),
-                'WIND': (['time', 'lat', 'lon'], wind[:, np.newaxis, np.newaxis]),
-            },
-            coords={
-                'time': dates,
-                'lat': [props['lat']],
-                'lon': [props['lon']],
-            }
-        )
-
-        # VIC expects one forcing file per year
-        encoding = {'time': {'calendar': 'standard', 'units': 'hours since 1900-01-01'}}
-        for year, year_ds in ds.groupby('time.year'):
-            forcing_path = self.forcing_dir / f'{self.domain_name}_forcing.{year}.nc'
-            year_ds.to_netcdf(forcing_path, encoding=encoding)
-            logger.info(f"Synthetic forcing file written: {forcing_path}")
-
     def _generate_global_param_file(self) -> None:
         """
         Generate the VIC global parameter file.
@@ -1037,37 +1005,25 @@ class VICPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         global_file = self._get_config_value(
             lambda: self.config.model.vic.global_param_file,
-            default='vic_global.txt'
+            dict_key='VIC_GLOBAL_PARAM_FILE',
         )
         global_path = self.settings_dir / global_file
 
-        start_date, end_date = self._get_simulation_dates()
+        start_date, end_date = self._clip_to_forcing_coverage(*self._get_simulation_dates())
 
         # Get config values
         model_steps_per_day = self._get_config_value(
             lambda: self.config.model.vic.model_steps_per_day,
-            default=24
+            dict_key='VIC_STEPS_PER_DAY',
         )
-        full_energy = self._get_config_value(
-            lambda: self.config.model.vic.full_energy,
-            default=True
-        )
-        frozen_soil = self._get_config_value(
-            lambda: self.config.model.vic.frozen_soil,
-            default=True
-        )
+        full_energy = self._get_config_value(lambda: self.config.model.vic.full_energy, dict_key='VIC_FULL_ENERGY')
+        frozen_soil = self._get_config_value(lambda: self.config.model.vic.frozen_soil, dict_key='VIC_FROZEN_SOIL')
         output_prefix = self._get_config_value(
             lambda: self.config.model.vic.output_prefix,
-            default='vic_output'
+            dict_key='VIC_OUTPUT_PREFIX',
         )
-        domain_file = self._get_config_value(
-            lambda: self.config.model.vic.domain_file,
-            default='vic_domain.nc'
-        )
-        params_file = self._get_config_value(
-            lambda: self.config.model.vic.params_file,
-            default='vic_params.nc'
-        )
+        domain_file = self._get_config_value(lambda: self.config.model.vic.domain_file, dict_key='VIC_DOMAIN_FILE')
+        params_file = self._get_config_value(lambda: self.config.model.vic.params_file, dict_key='VIC_PARAMS_FILE')
 
         # Build global parameter file content
         lines = [
@@ -1130,6 +1086,8 @@ class VICPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             "OUTVAR                 OUT_SWE",
             "OUTVAR                 OUT_SOIL_MOIST",
             "OUTVAR                 OUT_PREC        *.      *       *.      AGG_TYPE_SUM",
+            "OUTVAR                 OUT_WATER_ERROR *.      *       *.      AGG_TYPE_SUM",
+            "OUTVAR                 OUT_ENERGY_ERROR",
             "",
         ]
 

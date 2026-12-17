@@ -69,11 +69,14 @@ class ISMNAcquirer(BaseAcquisitionHandler):
     def download(self, output_dir: Path) -> Path:
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        force_download = bool(self._get_config_value(lambda: self.config.data.force_download, default=False, dict_key='FORCE_DOWNLOAD'))
+        force_download = bool(self._get_config_value(
+            lambda: self.config.data.force_download,
+            dict_key='FORCE_DOWNLOAD',
+        ))
         if any(output_dir.glob("*.csv")) and not force_download:
             return output_dir
 
-        api_base = self._get_config_value(lambda: self.config.evaluation.ismn.api_base, default='https://ismn.earth/dataviewer', dict_key='ISMN_API_BASE').rstrip("/")
+        api_base = self._get_config_value(lambda: self.config.evaluation.ismn.api_base, dict_key='ISMN_API_BASE').rstrip("/")
         metadata_url = self._get_config_value(lambda: self.config.evaluation.ismn.metadata_url, dict_key='ISMN_METADATA_URL') or "https://ismn.earth/static/dataviewer/network_station_details.json"
         variable_list_url = self._get_config_value(lambda: self.config.evaluation.ismn.variable_list_url, dict_key='ISMN_VARIABLE_LIST_URL')
         if not variable_list_url:
@@ -187,28 +190,20 @@ class ISMNAcquirer(BaseAcquisitionHandler):
             Tuple of (username, password) or None if no credentials found
 
         Note:
-            netrc parsing may fail if .netrc doesn't exist or has permission issues.
-            Silently returns None on any exception (non-fatal fallback).
+            An unreadable or malformed .netrc is skipped (debug log), not raised.
         """
         user = self._get_config_value(lambda: None, default=None, dict_key='ISMN_USERNAME') or os.environ.get("ISMN_USERNAME")
         password = self._get_config_value(lambda: None, default=None, dict_key='ISMN_PASSWORD') or os.environ.get("ISMN_PASSWORD")
         if user and password:
             return (user, password)
 
-        try:
-            import netrc
-            from urllib.parse import urlparse
+        from urllib.parse import urlparse
 
-            host = urlparse(url).hostname
-            if not host:
-                return None
-            auth = netrc.netrc().authenticators(host)
-            if auth:
-                user, _, password = auth
-                return (user, password)
-        except (FileNotFoundError, netrc.NetrcParseError, OSError, KeyError):
-            return None
-        return None
+        from ..utils import read_netrc_credentials
+
+        host = urlparse(url).hostname
+        found = read_netrc_credentials([host], logger=self.logger) if host else None
+        return (found[0], found[1]) if found else None
 
     def _load_station_metadata(self, session: requests.Session, metadata_url: str) -> Optional[pd.DataFrame]:
         try:
@@ -365,7 +360,10 @@ class ISMNAcquirer(BaseAcquisitionHandler):
         if radius_km:
             stations = stations[stations["distance_km"] <= float(radius_km)]
 
-        max_stations = int(self._get_config_value(lambda: self.config.evaluation.ismn.max_stations, default=3, dict_key='ISMN_MAX_STATIONS'))
+        max_stations = int(self._get_config_value(
+            lambda: self.config.evaluation.ismn.max_stations,
+            dict_key='ISMN_MAX_STATIONS',
+        ))
         stations = stations.sort_values("distance_km").head(max_stations)
         return stations
 

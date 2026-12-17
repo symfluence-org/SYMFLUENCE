@@ -57,7 +57,10 @@ class GeofabricDelineator(BaseGeofabricDelineator):
         self.reporting_manager = reporting_manager
 
         # Stream delineation method
-        self.delineation_method = self._get_config_value(lambda: self.config.domain.delineation.method, default='stream_threshold', dict_key='DELINEATION_METHOD').lower()
+        self.delineation_method = self._get_config_value(
+            lambda: self.config.domain.delineation.method,
+            dict_key='DELINEATION_METHOD',
+        ).lower()
 
         # Validate method
         valid_methods = ['stream_threshold', 'curvature', 'slope_area', 'multi_scale']
@@ -123,18 +126,17 @@ class GeofabricDelineator(BaseGeofabricDelineator):
             # tentacle basins reaching the domain edge. Defaults to the coastal
             # flag, overridable via MASK_OCEAN_WATERSHEDS.
             mask_ocean = self._get_config_value(
-                lambda: self.config.geofabric.mask_ocean_watersheds,
+                lambda: None,
                 default=None,
                 dict_key='MASK_OCEAN_WATERSHEDS',
             )
             if mask_ocean is None:
                 mask_ocean = self._get_config_value(
                     lambda: self.config.domain.delineation.delineate_coastal_watersheds,
-                    default=False,
                     dict_key='DELINEATE_COASTAL_WATERSHEDS',
                 )
             sea_level = self._get_config_value(
-                lambda: self.config.geofabric.sea_level_threshold,
+                lambda: None,
                 default=0.0,
                 dict_key='SEA_LEVEL_THRESHOLD',
             )
@@ -252,7 +254,10 @@ class GeofabricDelineator(BaseGeofabricDelineator):
             subset_basins_path, subset_rivers_path = self._get_output_paths()
 
             # Subset by pour point if requested
-            if self._get_config_value(lambda: self.config.domain.delineation.delineate_by_pourpoint, default=True, dict_key='DELINEATE_BY_POURPOINT'):
+            if self._get_config_value(
+                lambda: self.config.domain.delineation.delineate_by_pourpoint,
+                dict_key='DELINEATE_BY_POURPOINT',
+            ):
                 # Ensure CRS consistency
                 basins, rivers, pour_point = CRSUtils.ensure_crs_consistency(
                     basins, rivers, pour_point, self.logger
@@ -339,33 +344,39 @@ class GeofabricDelineator(BaseGeofabricDelineator):
             else:
                 raise KeyError("No suitable ID column found in basins shapefile ('DN', 'value', 'ID')")
 
+        # Drop TauDEM's zero-length connector links before anything derives
+        # topology or counts from the network. They are binary-tree placeholders
+        # at 3-way confluences, carry no catchment polygon, and would otherwise
+        # leave more river segments than GRUs (and a zero-length reach for the
+        # routing model). Runs before the ds-pointer graph is built in
+        # _subset_upstream_geofabric, so the rewired topology is what gets traced.
+        rivers = self.graph.drop_degenerate_reaches(rivers, logger=self.logger)
+
         river_id_col = self._get_fabric_config(rivers)['river_id_col']
         rivers['GRU_ID'] = rivers[river_id_col]
-
-        # Calculate areas in UTM
-        utm_crs = basins.estimate_utm_crs()
-        basins_utm = basins.to_crs(utm_crs)
-        basins['GRU_area'] = basins_utm.geometry.area
-        basins['gru_to_seg'] = basins['GRU_ID']
 
         # Drop DN column
         if 'DN' in basins.columns:
             basins = basins.drop(columns=['DN'])
 
-        # Handle duplicate GRU_IDs
-        len(basins)
-        duplicated_ids = basins['GRU_ID'].duplicated(keep=False)
-        duplicate_count = duplicated_ids.sum()
-
+        # One watershed can come out of the (4-connected) polygonization as
+        # several polygons when parts of it touch only diagonally. They are
+        # one GRU: dissolve them (as the lumped path does). Keeping only the
+        # largest piece would leave holes in the domain and lose area.
+        duplicate_count = int(basins['GRU_ID'].duplicated(keep=False).sum())
         if duplicate_count > 0:
-            self.logger.info(f"Found {duplicate_count} rows with duplicate GRU_ID values")
+            n_before = len(basins)
+            basins = basins.dissolve(by='GRU_ID', as_index=False)
+            self.logger.info(
+                f"Dissolved {duplicate_count} polygon fragments sharing a GRU_ID into "
+                f"multipart GRUs ({n_before} polygons -> {len(basins)} GRUs)"
+            )
 
-            # Keep only the largest area for each GRU_ID
-            basins = basins.sort_values(['GRU_ID', 'GRU_area'], ascending=[True, False])
-            basins = basins.drop_duplicates(subset=['GRU_ID'], keep='first')
-
-            self.logger.info("Removed duplicates, keeping largest area for each GRU_ID")
-            self.logger.info(f"Remaining GRUs: {len(basins)}")
+        # Calculate areas in UTM (after dissolving, so fragments are included)
+        utm_crs = basins.estimate_utm_crs()
+        basins_utm = basins.to_crs(utm_crs)
+        basins['GRU_area'] = basins_utm.geometry.area
+        basins['gru_to_seg'] = basins['GRU_ID']
 
         return basins, rivers
 
@@ -421,7 +432,7 @@ class GeofabricDelineator(BaseGeofabricDelineator):
         # Optionally strip thin watershed-delineation "tentacle" artifacts that
         # gdal.Polygonize traces from 1-pixel flow-routing leaks toward the coast.
         despike = self._get_config_value(
-            lambda: self.config.geofabric.despike_basin_geometry,
+            lambda: None,
             default=False,
             dict_key='DESPIKE_BASIN_GEOMETRY',
         )

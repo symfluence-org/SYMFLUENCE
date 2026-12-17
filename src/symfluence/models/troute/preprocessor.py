@@ -18,9 +18,9 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
+from symfluence.core.geometry_utils import GeospatialUtilsMixin
+from symfluence.core.modeling.base import BaseModelPreProcessor
 from symfluence.core.registries import R
-from symfluence.geospatial.geometry_utils import GeospatialUtilsMixin
-from symfluence.models.base import BaseModelPreProcessor
 from symfluence.models.troute.mixins import TRouteConfigMixin
 
 
@@ -53,7 +53,7 @@ class TRoutePreProcessor(BaseModelPreProcessor, GeospatialUtilsMixin, TRouteConf
     def copy_base_settings(self, source_dir: Optional[Path] = None, file_patterns: Optional[List[str]] = None):
         """Copies base settings for t-route from package data."""
         self.logger.info("Copying t-route base settings...")
-        from symfluence.resources import get_base_settings_dir
+        from symfluence.core.modeling.base_settings import get_base_settings_dir
 
         if source_dir:
             return super().copy_base_settings(source_dir, file_patterns)
@@ -92,7 +92,7 @@ class TRoutePreProcessor(BaseModelPreProcessor, GeospatialUtilsMixin, TRouteConf
 
     def create_troute_yaml_config(self):
         """Creates the t-route YAML configuration file from SYMFLUENCE config settings."""
-        from symfluence.models.utilities.runoff_loader import get_model_config
+        from symfluence.core.modeling.utilities.runoff_loader import get_model_config
 
         self.logger.info("Creating t-route YAML configuration file...")
 

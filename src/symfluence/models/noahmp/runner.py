@@ -15,8 +15,10 @@ import os
 from pathlib import Path
 from typing import List, Optional
 
+from symfluence.core.modeling.base import BaseModelRunner
+from symfluence.core.path_resolver import resolve_install_dir
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.models.base import BaseModelRunner
 
 
 @R.runners.add('NOAHMP')
@@ -35,27 +37,21 @@ class NoahMPRunner(BaseModelRunner):
 
         install_path = self._get_config_value(
             lambda: self.config.model.noahmp.install_path,
-            default='default',
+            dict_key='NOAHMP_INSTALL_PATH',
         )
-        if install_path == 'default' or install_path is None:
-            data_dir = self._get_config_value(
-                lambda: self.config.system.data_dir,
-                default='.', dict_key='SYMFLUENCE_DATA_DIR',
-            )
-            self.noahmp_dir = Path(data_dir) / 'installs' / 'noah-owp-modular'
-        else:
-            self.noahmp_dir = Path(install_path)
+        data_dir = self._get_config_value(
+            lambda: self.config.system.data_dir,
+            default='.', dict_key='SYMFLUENCE_DATA_DIR',
+        )
+        self.noahmp_dir = resolve_install_dir(install_path, data_dir, 'installs/noah-owp-modular')
 
-        exe_name = self._get_config_value(
-            lambda: self.config.model.noahmp.exe,
-            default='noah_owp_modular.exe',
-        )
+        exe_name = self._get_config_value(lambda: self.config.model.noahmp.exe, dict_key='NOAHMP_EXE')
         self.executable = self.noahmp_dir / 'run' / exe_name
 
     def run(self, **kwargs) -> Optional[Path]:
         namelist_file = self._get_config_value(
             lambda: self.config.model.noahmp.namelist_file,
-            default='namelist.input',
+            dict_key='NOAHMP_NAMELIST_FILE',
         )
         namelist_path = self.settings_dir / namelist_file
         if not namelist_path.exists():
@@ -77,15 +73,9 @@ class NoahMPRunner(BaseModelRunner):
 
         cmd = [str(exe_path)]
 
-        timeout = self._get_config_value(
-            lambda: self.config.model.noahmp.timeout,
-            default=7200,
-        )
+        timeout = self._get_config_value(lambda: self.config.model.noahmp.timeout, dict_key='NOAHMP_TIMEOUT')
 
-        log_dir = (
-            self.project_dir / "simulations"
-            / self._get_experiment_id() / "NOAHMP" / "logs"
-        )
+        log_dir = self.get_simulation_dir('NOAHMP', self._get_experiment_id()) / 'logs'
         log_dir.mkdir(parents=True, exist_ok=True)
 
         self.logger.info(f"Running Noah-MP for domain: {self.domain_name}")
@@ -99,10 +89,7 @@ class NoahMPRunner(BaseModelRunner):
         if not result.success:
             self.logger.error(f"Noah-MP simulation failed (rc={result.returncode})")
 
-        output_dir = (
-            self.project_dir / "simulations"
-            / self._get_experiment_id() / "NOAHMP"
-        )
+        output_dir = self.get_simulation_dir('NOAHMP', self._get_experiment_id())
         return output_dir if result.success else None
 
     def _get_experiment_id(self) -> str:
@@ -123,7 +110,7 @@ class NoahMPRunner(BaseModelRunner):
         if nf_config:
             import subprocess
             try:
-                result = subprocess.run(
+                result = run_subprocess(
                     [nf_config, '--prefix'],
                     capture_output=True, text=True, timeout=10,
                 )

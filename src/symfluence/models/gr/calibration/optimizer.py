@@ -8,66 +8,37 @@ GR-specific optimizer inheriting from BaseModelOptimizer.
 """
 from __future__ import annotations
 
-import logging
 from pathlib import Path
-from typing import Any, Dict, Optional
 
+from symfluence.core.calibration.optimizers.base_model_optimizer import BaseModelOptimizer
 from symfluence.core.file_utils import copy_file
 from symfluence.core.registries import R
-from symfluence.optimization.optimizers.base_model_optimizer import BaseModelOptimizer
 
 from .worker import GRWorker  # noqa: F401 - Import to trigger worker registration
 
 
 @R.optimizers.add('GR')
 class GRModelOptimizer(BaseModelOptimizer):
-    """
-    GR-specific optimizer using the unified BaseModelOptimizer framework.
-    """
+    """GR-specific optimizer using the unified BaseModelOptimizer framework."""
 
-    def __init__(
-        self,
-        config: Dict[str, Any],
-        logger: logging.Logger,
-        optimization_settings_dir: Optional[Path] = None,
-        reporting_manager: Optional[Any] = None
-    ):
-        self.experiment_id = config.get('EXPERIMENT_ID')
-        self.data_dir = Path(config.get('SYMFLUENCE_DATA_DIR'))
-        self.domain_name = config.get('DOMAIN_NAME')
-        self.project_dir = self.data_dir / f"domain_{self.domain_name}"
-
-        self.gr_setup_dir = self.project_dir / 'settings' / 'GR'
-
-        super().__init__(config, logger, optimization_settings_dir, reporting_manager=reporting_manager)
-
-        self.logger.debug("GRModelOptimizer initialized")
-
-    def _get_model_name(self) -> str:
-        """Return model name."""
-        return 'GR'
-
-    def _get_final_file_manager_path(self) -> Path:
-        """Get path to GR configuration (dummy for GR)."""
-        # GR doesn't use a file manager in the same way as SUMMA/FUSE.
-        # We return a placeholder path in the setup directory.
-        return self.gr_setup_dir / 'gr_config.txt'
+    MODEL_NAME = 'GR'
+    SETUP_DIR_ATTR = 'gr_setup_dir'
+    DEFAULT_FILE_MANAGER_NAME = 'gr_config.txt'
 
     def _create_parameter_manager(self):
         """Create GR parameter manager."""
         from symfluence.models.gr.calibration.parameter_manager import GRParameterManager
-        return GRParameterManager(
-            self.config,
-            self.logger,
-            self.gr_setup_dir
-        )
+        return GRParameterManager(self.config, self.logger, self.gr_setup_dir)
 
     def _check_routing_needed(self) -> bool:
         """Determine if routing is needed based on configuration."""
         # Use SpatialOrchestrator logic (checking if distributed mode and routing is enabled)
-        routing_integration = self._get_config_value(lambda: self.config.model.gr.routing_integration, default='none', dict_key='GR_ROUTING_INTEGRATION')
+        routing_integration = self._get_config_value(
+            lambda: self.config.model.gr.routing_integration,
+            dict_key='GR_ROUTING_INTEGRATION',
+        )
         global_routing = self._get_config_value(lambda: self.config.model.routing_model, default='none', dict_key='ROUTING_MODEL')
-        spatial_mode = self._get_config_value(lambda: self.config.model.gr.spatial_mode, default='auto', dict_key='GR_SPATIAL_MODE')
+        spatial_mode = self._get_config_value(lambda: self.config.model.gr.spatial_mode, dict_key='GR_SPATIAL_MODE')
 
         # Handle 'auto' mode - resolve from DOMAIN_DEFINITION_METHOD
         if spatial_mode in (None, 'auto', 'default'):
@@ -85,7 +56,10 @@ class GRModelOptimizer(BaseModelOptimizer):
 
     def _setup_parallel_dirs(self) -> None:
         """Setup GR-specific parallel directories."""
-        algorithm = self._get_config_value(lambda: self.config.optimization.algorithm, default='optimization', dict_key='ITERATIVE_OPTIMIZATION_ALGORITHM').lower()
+        algorithm = self._get_config_value(
+            lambda: self.config.optimization.algorithm,
+            dict_key='ITERATIVE_OPTIMIZATION_ALGORITHM',
+        ).lower()
         base_dir = self._resolve_sim_base_dir(algorithm)
         self.parallel_dirs = self.setup_parallel_processing(
             base_dir,

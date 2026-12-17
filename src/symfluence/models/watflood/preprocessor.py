@@ -20,12 +20,12 @@ import calendar
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional
 
 import numpy as np
 import pandas as pd
 
-from symfluence.models.base.base_preprocessor import BaseModelPreProcessor
+from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -97,16 +97,8 @@ class WATFLOODPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
     # ------------------------------------------------------------------
     # Dates
     # ------------------------------------------------------------------
-    def _get_simulation_dates(self) -> Tuple[datetime, datetime]:
-        start = self._get_config_value(
-            lambda: self.config.domain.time_start, default='2002-01-01')
-        end = self._get_config_value(
-            lambda: self.config.domain.time_end, default='2009-12-31')
-        if isinstance(start, str):
-            start = pd.Timestamp(start).to_pydatetime()
-        if isinstance(end, str):
-            end = pd.Timestamp(end).to_pydatetime()
-        return start, end
+    # Historical fallback when EXPERIMENT_TIME_START/END are unset.
+    SIMULATION_DATE_DEFAULTS = ('2002-01-01', '2009-12-31')
 
     # ------------------------------------------------------------------
     # Catchment geometry (from the model-ready datastore)
@@ -173,7 +165,8 @@ class WATFLOODPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         if not forcing_path.exists():
             raise FileNotFoundError(f"Forcing not found: {forcing_path}")
 
-        forcing_files = sorted(forcing_path.glob("*.nc"))
+        # Only the forcing remapped onto this run's HRUs (issue #339).
+        forcing_files = self._select_run_forcing(sorted(forcing_path.glob("*.nc")))
         if not forcing_files:
             raise FileNotFoundError(f"No NetCDF files in {forcing_path}")
 
@@ -183,7 +176,7 @@ class WATFLOODPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         # renaming aliases like pptrate/airtemp — and records the real timestep
         # on ds.attrs so precip integrates over the ACTUAL step (e.g. 3-hourly
         # CARRA) rather than a hardcoded hour.
-        from symfluence.data.model_ready.forcing_reader import (
+        from symfluence.core.modeling.model_ready.forcing_reader import (
             forcing_timestep_seconds,
             open_canonical_forcing,
         )
@@ -409,7 +402,10 @@ class WATFLOODPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             f.write(f":a8,          {0.000:10.3f},# min temperature time offset\n")
             f.write(f":a9,          {0.500:10.3f},# max heat deficit /swe ratio\n")
             f.write(f":a10,         {1.500:10.3f},# exponent on uz discharge function\n")
-            f.write(f":a11,         {-999.999:10.3f},# bare ground equiv. veg height for ev\n")
+            # The native reader normalizes monthly vegetation factors by the
+            # maximum of IntCap and a11. A missing-value sentinel permits 0/0
+            # for bare classes with zero interception, corrupting soil ET.
+            f.write(f":a11,         {0.100:10.3f},# bare ground equiv. veg height for ev\n")
             f.write(f":a12,         {0.000:10.3f},# min precip rate for smearing\n")
             f.write(f":a13,         {0.000:10.3f},# \n")
             f.write(f":fmadjust,    {0.000:10.3f},# snowmelt ripening rate\n")

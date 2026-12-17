@@ -10,10 +10,11 @@ repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.5.0
     hooks:
+      # Upstream-source patches and vendored model inputs must stay byte-exact
       - id: trailing-whitespace
-        exclude: ^(docs/|examples/.*\.ipynb$)
+        exclude: ^(docs/|examples/.*\.ipynb$|src/symfluence/models/[^/]+/patches/.*\.patch$|src/symfluence/models/clmparflow/basin/templates/)
       - id: end-of-file-fixer
-        exclude: ^(docs/|examples/.*\.ipynb$)
+        exclude: ^(docs/|examples/.*\.ipynb$|src/symfluence/models/[^/]+/patches/.*\.patch$|src/symfluence/models/clmparflow/basin/templates/)
       - id: check-yaml
         args: [--unsafe]  # Allow custom YAML tags
       - id: check-toml
@@ -25,7 +26,7 @@ repos:
 
   # Ruff - fast Python linter and formatter (matches pyproject.toml config)
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.4.4
+    rev: v0.17.3
     hooks:
       # Linter
       - id: ruff
@@ -51,19 +52,40 @@ repos:
     hooks:
       - id: nbstripout
         files: ^examples/
+        # The Intelligent Rivers workshop notebooks are taught as walkthroughs
+        # and ship with their executed outputs on purpose.
+        exclude: ^examples/04_workshop_notebooks/04[de]_intelligent_rivers_
 
-  # Mypy type checking
+  # Mypy type checking — rev and pandas-stubs pin must match the CI mypy
+  # step in .github/workflows/ci.yml (same toolchain in both gates, or casts
+  # valid under one stub version fail the other). Bump both together.
   - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.10.0
+    rev: v2.3.0
     hooks:
       - id: mypy
         args: [--config-file=pyproject.toml]
-        additional_dependencies: [types-PyYAML, types-requests, types-psutil, pandas-stubs]
-        exclude: ^(tests/|examples/|paper/|src/symfluence/cli\.py$)
+        # numpy<2.4: newer numpy stubs use py3.12 `type` statements, which
+        # mypy rejects under the project's python_version = 3.11 config
+        # (CI's py3.11 lint job resolves numpy 2.3.x for the same reason).
+        additional_dependencies: [types-PyYAML, types-requests, types-psutil, pandas-stubs==3.0.3.260530, numpy<2.4]
+        exclude: ^(tests/|examples/|paper/)
 
   # Project-specific CI guards (match .github/workflows/ci.yml)
   - repo: local
     hooks:
+      - id: actionlint
+        name: Validate GitHub Actions workflows
+        entry: python scripts/run_actionlint.py
+        language: python
+        additional_dependencies: [actionlint-py==1.7.12.24]
+        pass_filenames: false
+        files: ^(\.github/workflows/.*\.ya?ml|scripts/run_actionlint\.py)$
+      - id: check-npm-bin-shebangs
+        name: Guard npm bin wrapper shebangs
+        entry: python scripts/check_npm_bin_shebangs.py
+        language: python
+        pass_filenames: false
+        files: ^npm/bin/
       - id: check-broad-exceptions
         name: Guard broad Exception catches
         entry: python scripts/check_broad_exceptions.py

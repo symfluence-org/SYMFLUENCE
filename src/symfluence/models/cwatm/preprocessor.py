@@ -15,21 +15,20 @@ The preprocessor generates:
 """
 from __future__ import annotations
 
-import math
-from datetime import datetime
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict
 
 import numpy as np
 import pandas as pd
 import xarray as xr
 
-from symfluence.core.registries import R
-from symfluence.data.model_ready.forcing_reader import (
+from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
+from symfluence.core.modeling.model_ready.forcing_reader import (
     forcing_timestep_seconds,
     open_canonical_forcing,
 )
-from symfluence.models.base.base_preprocessor import BaseModelPreProcessor
+from symfluence.core.path_resolver import resolve_install_dir
+from symfluence.core.registries import R
 
 
 @R.preprocessors.add("CWATM")
@@ -52,7 +51,7 @@ class CWatMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         self.resolution = self._get_config_value(
             lambda: self.config.model.cwatm.resolution,
-            default='30min', dict_key='CWATM_RESOLUTION',
+            dict_key='CWATM_RESOLUTION',
         )
 
     def run_preprocessing(self) -> bool:
@@ -73,31 +72,10 @@ class CWatMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         for d in [self.settings_dir, self.forcing_out_dir, self.output_dir]:
             d.mkdir(parents=True, exist_ok=True)
 
-    def _get_simulation_dates(self) -> Tuple[datetime, datetime]:
-        start_str = self._get_config_value(lambda: self.config.domain.time_start)
-        end_str = self._get_config_value(lambda: self.config.domain.time_end)
-        return (
-            pd.to_datetime(start_str).to_pydatetime(),
-            pd.to_datetime(end_str).to_pydatetime(),
-        )
-
     def _get_catchment_properties(self) -> Dict:
-        props = {'lat': 51.17, 'lon': -115.57, 'area_m2': 2.21e9}
-        try:
-            import geopandas as gpd
-            catchment_path = self.get_catchment_path()
-            if catchment_path.exists():
-                gdf = gpd.read_file(catchment_path)
-                centroid = gdf.geometry.centroid.iloc[0]
-                props['lat'] = centroid.y
-                props['lon'] = centroid.x
-                utm_zone = int((centroid.x + 180) / 6) + 1
-                hemisphere = 'north' if centroid.y >= 0 else 'south'
-                epsg = 32600 + utm_zone if hemisphere == 'north' else 32700 + utm_zone
-                props['area_m2'] = gdf.to_crs(f"EPSG:{epsg}").geometry.area.sum()
-        except (OSError, ValueError, IndexError, KeyError, ImportError) as e:
-            self.logger.warning(f"Could not read catchment properties: {e}")
-        return props
+        # Raises if the catchment shapefile is missing; never fall back to a
+        # default location (that silently builds the model somewhere else).
+        return self.get_catchment_location()
 
     def _generate_forcing(self) -> None:
         """Convert SYMFLUENCE forcing to CWatM format.
@@ -115,6 +93,8 @@ class CWatMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         forcing_files = sorted(forcing_path.glob('*.nc'))
         if not forcing_files:
             forcing_files = sorted(forcing_path.glob('**/*.nc'))
+        # Only the forcing remapped onto this run's HRUs (issue #339).
+        forcing_files = self._select_run_forcing(forcing_files)
         if not forcing_files:
             raise FileNotFoundError(f"No forcing files found in {forcing_path}")
 
@@ -211,33 +191,24 @@ class CWatMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         )
 
     def _estimate_pet(self, temp_c, times, lat_deg):
-        """Estimate PET in m/day using Hamon method."""
-        from symfluence.models.mixins.pet_calculator import PETCalculatorMixin
+        """Estimate PET in m/day (Hamon by default, or Oudin)."""
+        from symfluence.core.modeling.mixins.pet_calculator import PETCalculatorMixin
 
-        pet_method = self._get_config_value(
-            lambda: self.config.model.cwatm.pet_method,
-            default='hamon', dict_key='CWATM_PET_METHOD',
-        )
+        pet_method = self._get_config_value(lambda: self.config.model.cwatm.pet_method, dict_key='CWATM_PET_METHOD')
         doy = np.array([t.timetuple().tm_yday for t in times])
 
         if pet_method == 'oudin':
             pet_mm_day = PETCalculatorMixin.oudin_pet_numpy(temp_c, doy, lat_deg)
             return pet_mm_day / 1000.0
 
-        # Hamon
-        lat_rad = math.radians(lat_deg)
-        decl = 0.4093 * np.sin(2 * np.pi / 365 * doy - 1.405)
-        cos_omega = np.clip(-np.tan(lat_rad) * np.tan(decl), -1, 1)
-        day_length = 24 / np.pi * np.arccos(cos_omega)
-        es = 0.6108 * np.exp(17.27 * temp_c / (temp_c + 237.3))
-        pet_mm_day = np.maximum(
-            0.1651 * (day_length / 12.0) * es * 216.7 / (temp_c + 273.3), 0.0
-        )
+        # Shared Hamon (Lu et al. 2005 form). The private copy that lived here
+        # put kPa into the hPa formula and was about 10x too low.
+        pet_mm_day = PETCalculatorMixin.hamon_pet_numpy(temp_c, doy, lat_deg)
         return pet_mm_day / 1000.0
 
     def _get_forcing_path(self) -> Path:
         forcing_path = self._get_config_value(
-            lambda: self.config.data.forcing_path,
+            lambda: self.config.paths.forcing_path,
             default=None, dict_key='FORCING_PATH',
         )
         if forcing_path and forcing_path != 'default':
@@ -259,7 +230,7 @@ class CWatMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         config_file = self._get_config_value(
             lambda: self.config.model.cwatm.config_file,
-            default='settings.ini',
+            dict_key='CWATM_CONFIG_FILE',
         )
         domain_name = self._get_config_value(
             lambda: self.config.domain.name,
@@ -283,17 +254,14 @@ class CWatMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         # CWatM install dir (contains cwatm_input/ with global parameter data)
         install_path = self._get_config_value(
             lambda: self.config.model.cwatm.install_path,
-            default='default',
+            dict_key='CWATM_INSTALL_PATH',
         )
-        if install_path == 'default' or install_path is None:
-            cwatm_dir = Path(data_dir) / 'installs' / 'cwatm'
-        else:
-            cwatm_dir = Path(install_path)
+        cwatm_dir = resolve_install_dir(install_path, data_dir, 'installs/cwatm')
 
         # Spinup
         spinup_years = self._get_config_value(
             lambda: self.config.model.cwatm.spinup_years,
-            default=0, dict_key='CWATM_SPINUP_YEARS',
+            dict_key='CWATM_SPINUP_YEARS',
         )
 
         # Determine paths for CWatM's global parameter dataset
@@ -327,7 +295,13 @@ class CWatMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         def _sub(key: str, val: str) -> None:
             nonlocal content
-            content = re.sub(rf'(?m)^{re.escape(key)}\s*=.*$', f'{key} = {val}', content)
+            line = f'{key} = {val}'
+
+            def _replacement(_match: re.Match[str]) -> str:
+                # Callable, so backslashes in a Windows path are not read as escapes.
+                return line
+
+            content = re.sub(rf'(?m)^{re.escape(key)}\s*=.*$', _replacement, content)
 
         _sub('PathRoot', str(cwatm_input))
         _sub('PathOut', str(sim_output_dir))
@@ -341,6 +315,11 @@ class CWatMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         _sub('TavgMaps', f'{self.forcing_out_dir}/tavg*')
         _sub('E0Maps', f'{self.forcing_out_dir}/EWRef*')
         _sub('ETMaps', f'{self.forcing_out_dir}/ETRef*')
+        # The forcing written above is already in m/day. The CWatM-Earth
+        # template ships precipitation_coversion = 86.4 (kg m-2 s-1 -> m/day),
+        # which would multiply the m/day precipitation by 86.4.
+        _sub('precipitation_coversion', '1.0')
+        _sub('evaporation_coversion', '1.0')
         _sub('load_initial', 'False')
         _sub('save_initial', 'False')
         _sub('calc_evaporation', 'False')

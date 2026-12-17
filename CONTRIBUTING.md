@@ -17,17 +17,18 @@ We welcome all contributions — from bug fixes and documentation improvements t
    ```bash
    ./scripts/symfluence-bootstrap --install
    ```
-   This will create and manage a `venv/` directory automatically.
+   This will create and manage a `venv/` directory automatically, then build
+   the external model binaries (the first run can take a long time).
    If you prefer manual setup:
    ```bash
-   python -m venv venv
-   source venv/bin/activate
-   pip install -e ".[dev]"
+   uv sync --locked --extra dev-all
    ```
 
 3. **Verify installation**
    ```bash
-   ./scripts/symfluence-bootstrap --help
+   source venv/bin/activate
+   symfluence --version
+   symfluence binary doctor
    ```
 
 ---
@@ -139,6 +140,23 @@ git tag -a v0.7.0 -m "Release v0.7.0"
 git push origin main --tags
 ```
 
+### Maintenance Scripts
+
+Manual helper scripts in `scripts/` used at release time or during
+config-model work (none are wired into CI — run them by hand):
+
+- `scripts/bump_version.sh <X.Y.Z>` — bumps the version in
+  `src/symfluence/symfluence_version.py` (single source of truth) and
+  `npm/package.json`, then runs `scripts/check_version_sync.sh` to verify.
+  Run before tagging a release.
+- `scripts/sync_requirements_from_pyproject.py` — compatibility helper that
+  regenerates a local (gitignored) base `requirements.txt` for tools that
+  cannot consume `pyproject.toml` or `uv.lock`. Pass `--extras ...` explicitly
+  when such a tool also needs optional feature groups.
+- `scripts/insert_template_keys.py` — inserts documented config-template
+  entries for Pydantic-aliased fields when promoting flat keys into typed
+  config models (see its docstring for usage).
+
 ### Hotfixes
 
 ```bash
@@ -166,12 +184,36 @@ git push origin develop
 - Keep functions focused and testable.
 - Prefer explicit over implicit; avoid magic numbers.
 
-### Logging Levels
-A failed operation that the framework recovers from (a model run crashes, a data
-step fails) is logged at `ERROR`, not `CRITICAL`. `CRITICAL` is reserved for the
-single orchestrator-boundary case where the *whole run* is aborting. See
-[ADR-0005](docs/adr/0005-logging-level-policy.md) for the full level policy. Use
-`--debug` to surface `DEBUG`-level detail when diagnosing a run.
+### Logging
+Pick the level by what the reader needs, not by how important the code feels:
+
+- `DEBUG` — diagnostic detail (per-item loop lines, object shapes/dtypes,
+  command lines). Surfaced with `--debug`.
+- `INFO` — milestones: a step started/finished, a summary of a loop. Not
+  per-iteration progress.
+- `WARNING` — recoverable anomaly; degraded but functioning.
+- `ERROR` — an operation failed and the framework recovers/skips and continues.
+  A failed model run or data step is `ERROR`, not `CRITICAL`.
+- `CRITICAL` — reserved for the single orchestrator-boundary case where the
+  *whole run* is aborting.
+
+Two idioms keep logs readable (full conventions in
+[ADR-0005](docs/adr/0005-logging-level-policy.md)):
+
+- **`log_once` for recurring conditions.** If a warning/error can fire every
+  iteration of a hot loop, emit it through
+  `symfluence.core.logging_utils.log_once(logger, level, key, message)` — first
+  occurrence at `level`, repeats at `DEBUG`.
+- **Loop summaries.** Per-item lines go to `DEBUG`; emit one `INFO` summary per
+  loop (e.g. `"89/96 cached, downloading 7"`). Never dump whole lists/shapes
+  above `DEBUG`, and send external-program stdout to a sidecar file with one
+  log line referencing its path.
+
+The shared API (`FILE_FORMAT`, `log_once`, `silence_third_party`,
+`get_worker_logger`) lives in `src/symfluence/core/logging_utils.py`; worker
+subprocesses must use `get_worker_logger` rather than `logging.basicConfig()`.
+Console verbosity is three-state — `--quiet`/`-q` (WARNING+), normal (INFO+),
+`--debug` (DEBUG+) — and the file log always captures everything.
 
 ### Type Checking Notes
 
@@ -233,6 +275,10 @@ pytest tests/unit/          # Unit tests only
 pytest tests/integration/   # Integration tests
 pytest tests/e2e/ --run-full-examples  # End-to-end tests (slow)
 ```
+
+Preview known generated workspace artifacts with `pixi run clean`. Remove only
+those listed artifacts with `pixi run clean-apply`; the cleanup task targets
+only named caches/probe artifacts and never arbitrary model-output directories.
 
 CI enforces a coverage floor that only ratchets upward — a change may not lower
 total coverage. See [ADR-0008](docs/adr/0008-coverage-gate-raise-and-ratchet.md)

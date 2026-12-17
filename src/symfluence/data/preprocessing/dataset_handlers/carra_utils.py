@@ -111,7 +111,7 @@ class CARRAHandler(BaseDatasetHandler):
             lons = ds.longitude.values
             lats = ds.latitude.values
             needs_lon_fix = lons.max() > 180
-            needs_lat_sort = len(lats) > 1 and lats[0] > lats[-1]
+            needs_lat_sort = lats.ndim == 1 and len(lats) > 1 and lats[0] > lats[-1]
 
         if not needs_lon_fix and not needs_lat_sort:
             self.logger.info("CARRA coordinates already normalized (lon -180/180, lat ascending)")
@@ -134,8 +134,9 @@ class CARRAHandler(BaseDatasetHandler):
             if needs_lon_fix:
                 new_lons = ds_loaded.longitude.values.copy()
                 new_lons[new_lons > 180] -= 360
-                ds_loaded = ds_loaded.assign_coords(longitude=new_lons)
-                ds_loaded = ds_loaded.sortby('longitude')
+                ds_loaded = ds_loaded.assign_coords(longitude=(ds_loaded.longitude.dims, new_lons))
+                if new_lons.ndim == 1:
+                    ds_loaded = ds_loaded.sortby('longitude')
                 modified = True
 
             if needs_lat_sort:
@@ -190,8 +191,11 @@ class CARRAHandler(BaseDatasetHandler):
             with self.open_dataset(carra_file) as ds:
                 lats = ds.latitude.values
                 lons = ds.longitude.values
+                grid_projection = ds.attrs.get('MAP_PROJ4_STR')
+                grid_dx = float(ds.attrs.get('DX', 2500))
+                grid_dy = float(ds.attrs.get('DY', 2500))
 
-            self.logger.info(f"CARRA dimensions: lat={lats.shape}, lon={lons.shape}")
+            self.logger.debug(f"CARRA dimensions: lat={lats.shape}, lon={lons.shape}")
             self.logger.info(f"CARRA lat range: {lats.min():.4f} to {lats.max():.4f}")
             self.logger.info(f"CARRA lon range: {lons.min():.4f} to {lons.max():.4f}")
 
@@ -202,13 +206,13 @@ class CARRAHandler(BaseDatasetHandler):
 
             # Get HRU bounding box for spatial filtering
             # Read the HRU shapefile to get its extent
-            # shapefile_path is .../shapefiles/forcing, so parent is .../shapefiles
-            hru_shapefile_dir = shapefile_path.parent / 'catchment'
-            domain_name = self._get_config_value(lambda: self.config.domain.name, default='domain')
-            hru_shapefile = hru_shapefile_dir / f"{domain_name}_HRUs_GRUs.shp"
+            # Resolved from project_dir: shapefile_path may be nested
+            # (shapefiles/forcing/<signature>) and the catchment lives under
+            # shapefiles/catchment/<method>/<experiment_id>/.
+            hru_shapefile = self._find_catchment_shapefile()
 
             bbox_filter = None
-            if hru_shapefile.exists():
+            if hru_shapefile is not None and hru_shapefile.exists():
                 try:
                     hru_gdf = gpd.read_file(hru_shapefile)
                     # Reproject to WGS84 if needed before extracting bounds
@@ -298,11 +302,22 @@ class CARRAHandler(BaseDatasetHandler):
             else:
                 # Curvilinear grid - use stereographic projection
                 # Define CARRA projection (polar stereographic)
-                carra_proj = CRS('+proj=stere +lat_0=90 +lat_ts=90 +lon_0=-45 +k=1 +x_0=0 +y_0=0 +a=6378137 +b=6356752.3142 +units=m +no_defs')
+                carra_proj = CRS(grid_projection or '+proj=stere +lat_0=90 +lat_ts=90 +lon_0=-45 +k=1 +x_0=0 +y_0=0 +a=6378137 +b=6356752.3142 +units=m +no_defs')
                 wgs84 = CRS('EPSG:4326')
 
                 transformer = Transformer.from_crs(carra_proj, wgs84, always_xy=True)
                 transformer_to_carra = Transformer.from_crs(wgs84, carra_proj, always_xy=True)
+
+                projected_cells = None
+                if grid_projection and min(lats.shape) >= 2:
+                    import shapely
+
+                    from ..resampling.grid_geometry import projected_cell_polygons
+                    gx, gy = transformer_to_carra.transform(lons, lats)
+                    projected_cells = gpd.GeoSeries(
+                        shapely.segmentize(projected_cell_polygons(gx, gy), 250),
+                        crs=carra_proj,
+                    ).to_crs(wgs84)
 
                 # Flatten 2D lat/lon arrays to 1D for iteration
                 lats_flat = lats.flatten()
@@ -344,8 +359,8 @@ class CARRAHandler(BaseDatasetHandler):
                         x, y = transformer_to_carra.transform(center_lon_normalized, center_lat_raw)
 
                         # Define grid cell (assuming 2.5 km resolution)
-                        half_dx = 1250  # meters
-                        half_dy = 1250  # meters
+                        half_dx = grid_dx / 2
+                        half_dy = grid_dy / 2
 
                         vertices = [
                             (x - half_dx, y - half_dy),
@@ -367,7 +382,8 @@ class CARRAHandler(BaseDatasetHandler):
                                 lat = lat.item()
                             lat_lon_vertices.append((float(lon), float(lat)))
 
-                        geometries.append(Polygon(lat_lon_vertices))
+                        geometries.append(projected_cells.iloc[i] if projected_cells is not None
+                                          else Polygon(lat_lon_vertices))
                         ids.append(i)
 
                         center_lon, center_lat = transformer.transform(x, y)
@@ -388,8 +404,8 @@ class CARRAHandler(BaseDatasetHandler):
             gdf = gpd.GeoDataFrame({
                 'geometry': geometries,
                 'ID': ids,
-                self._get_config_value(lambda: self.config.forcing.shape_lat_name, default='lat'): center_lats,
-                self._get_config_value(lambda: self.config.forcing.shape_lon_name, default='lon'): center_lons,
+                self._get_config_value(lambda: self.config.forcing.shape_lat_name, dict_key='FORCING_SHAPE_LAT_NAME'): center_lats,
+                self._get_config_value(lambda: self.config.forcing.shape_lon_name, dict_key='FORCING_SHAPE_LON_NAME'): center_lons,
             }, crs='EPSG:4326')
 
             # Calculate elevation using the safe method

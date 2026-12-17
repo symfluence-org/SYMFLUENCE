@@ -14,7 +14,7 @@ import logging
 import sys
 from pathlib import Path
 from shutil import copyfile
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import geopandas as gpd
 import numpy as np
@@ -23,10 +23,12 @@ import xarray as xr
 import yaml
 
 from symfluence.core.exceptions import ModelExecutionError
+from symfluence.core.modeling.base import BaseModelPreProcessor
+from symfluence.core.modeling.utilities import ForcingDataProcessor
+from symfluence.core.modeling.utilities.time_window_manager import TimeWindowManager
+from symfluence.core.path_resolver import resolve_install_dir
 from symfluence.core.registries import R
-from symfluence.models.base import BaseModelPreProcessor
 from symfluence.models.ngen.config_generator import NgenConfigGenerator
-from symfluence.models.utilities import ForcingDataProcessor, TimeWindowManager
 
 
 @R.preprocessors.add('NGEN')
@@ -70,7 +72,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         # NGen-specific configuration (typed config)
         self.hru_id_col = self._get_config_value(
             lambda: self.config.paths.catchment_hruid,
-            default='HRU_ID'
+            dict_key='CATCHMENT_SHP_HRUID',
         )
 
         self._ngen_lib_paths = self._resolve_ngen_lib_paths()
@@ -79,7 +81,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         for name, path in self._ngen_lib_paths.items():
             exists = path.exists()
             self._available_modules[name] = exists
-            self.logger.info(f"Module {name} path: {path} (exists={exists})")
+            self.logger.debug(f"Module {name} path: {path} (exists={exists})")
             if not exists:
                 self.logger.warning(f"NGEN module library missing for {name}: {path}")
 
@@ -88,7 +90,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         # in the selection AND the .so/.dylib exists on disk.
         modules_selected_str = self._get_config_value(
             lambda: self.config.model.ngen.modules_selected,
-            default='SLOTH,PET,CFE',
+            dict_key='NGEN_MODULES_SELECTED',
         )
         _alias_map = {'SAC-SMA': 'SACSMA', 'SNOW-17': 'SNOW17', 'NOAH-OWP': 'NOAH'}
         _selected = set()
@@ -138,7 +140,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             # Get the ET fallback configuration
             self._noah_et_fallback = self._get_config_value(
                 lambda: self.config.model.ngen.noah_et_fallback,
-                default='EVAPOTRANS'
+                dict_key='NGEN_NOAH_ET_FALLBACK',
             )
             valid_fallbacks = ['EVAPOTRANS', 'ETRAN', 'ECAN', 'QSEVA']
             if self._noah_et_fallback not in valid_fallbacks:
@@ -155,15 +157,20 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         else:
             self._noah_et_fallback = None
 
-        # Log module configuration
-        self.logger.info("NGEN module configuration:")
-        self.logger.info(f"  SLOTH: {'ENABLED' if self._include_sloth else 'DISABLED'}")
-        self.logger.info(f"  PET: {'ENABLED' if self._include_pet else 'DISABLED'}")
-        self.logger.info(f"  NOAH-OWP: {'ENABLED' if self._include_noah else 'DISABLED'}")
-        self.logger.info(f"  CFE: {'ENABLED' if self._include_cfe else 'DISABLED'}")
-        self.logger.info(f"  TOPMODEL: {'ENABLED' if self._include_topmodel else 'DISABLED'}")
-        self.logger.info(f"  SAC-SMA: {'ENABLED' if self._include_sacsma else 'DISABLED'}")
-        self.logger.info(f"  Snow-17: {'ENABLED' if self._include_snow17 else 'DISABLED'}")
+        # Log module configuration (one INFO summary; full table at DEBUG)
+        module_states = {
+            'SLOTH': self._include_sloth,
+            'PET': self._include_pet,
+            'NOAH-OWP': self._include_noah,
+            'CFE': self._include_cfe,
+            'TOPMODEL': self._include_topmodel,
+            'SAC-SMA': self._include_sacsma,
+            'Snow-17': self._include_snow17,
+        }
+        enabled = [name for name, on in module_states.items() if on]
+        self.logger.info(f"NGEN modules enabled: {', '.join(enabled) if enabled else 'none'}")
+        for name, on in module_states.items():
+            self.logger.debug(f"  {name}: {'ENABLED' if on else 'DISABLED'}")
 
     def _validate_module_exclusivity(self):
         """Validate that mutually exclusive modules are not both enabled.
@@ -206,7 +213,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         lib_ext = ".dylib" if sys.platform == "darwin" else ".so"
         install_path = self._get_config_value(
             lambda: self.config.model.ngen.install_path,
-            default='default'
+            dict_key='NGEN_INSTALL_PATH',
         )
 
         # Module library names (shared across all resolution strategies)
@@ -236,22 +243,17 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
                     else:
                         all_found = False
                 if all_found:
-                    self.logger.info(f"Resolved NGEN libraries from npm bundle: {npm_lib_dir}")
+                    self.logger.debug(f"Resolved NGEN libraries from npm bundle: {npm_lib_dir}")
                     return npm_paths
                 else:
-                    self.logger.info("npm bundle found but missing some NGEN libraries, falling back")
+                    self.logger.debug("npm bundle found but missing some NGEN libraries, falling back")
 
         # --- 2. Resolve from install path (explicit or default fallback) ---
-        if install_path == 'default':
-            ngen_base = self.data_dir / 'installs' / 'ngen'
-        else:
-            p = Path(install_path)
-            if p.name == 'cmake_build':
-                ngen_base = p.parent
-            else:
-                ngen_base = p
+        ngen_base = resolve_install_dir(install_path, self.data_dir, 'installs/ngen')
+        if ngen_base.name == 'cmake_build':
+            ngen_base = ngen_base.parent
 
-        self.logger.info(f"Resolved NGEN_BASE to: {ngen_base}")
+        self.logger.debug(f"Resolved NGEN_BASE to: {ngen_base}")
 
         # Check both ngen_base/extern and ngen_base/cmake_build/extern
         paths = {}
@@ -294,8 +296,8 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         if not self._include_noah:
             return
 
-        self.logger.info("Copying Noah-OWP parameter tables")
-        from symfluence.resources import get_base_settings_dir
+        self.logger.debug("Copying Noah-OWP parameter tables")
+        from symfluence.core.modeling.base_settings import get_base_settings_dir
 
         try:
             noah_base_dir = get_base_settings_dir('NOAH')
@@ -438,7 +440,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             - Terminal nexuses (outlets) have empty 'toid' and type='poi'
             - Internal nexuses have toid pointing to downstream waterbody
         """
-        self.logger.info("Creating nexus GeoJSON")
+        self.logger.debug("Creating nexus GeoJSON")
         river_network_file = self.get_river_network_path()
         if not river_network_file.exists():
             return self._create_simple_nexus()
@@ -446,11 +448,11 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         river_gdf = gpd.read_file(river_network_file)
         seg_id_col = self._get_config_value(
             lambda: self.config.paths.river_network_segid,
-            default='LINKNO'
+            dict_key='RIVER_NETWORK_SHP_SEGID',
         )
         downstream_col = self._get_config_value(
             lambda: self.config.paths.river_network_downsegid,
-            default='DSLINKNO'
+            dict_key='RIVER_NETWORK_SHP_DOWNSEGID',
         )
 
         nexus_features = []
@@ -596,7 +598,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         if 'air_temperature' in forcing_data:
             temp_mean = float(forcing_data['air_temperature'].mean())
             if temp_mean < UnitDetectionThresholds.TEMP_KELVIN_VS_CELSIUS:
-                self.logger.info("Converting temperature from °C to K (+273.15)")
+                self.logger.debug("Converting temperature from °C to K (+273.15)")
                 forcing_data['air_temperature'] = forcing_data['air_temperature'] + 273.15
             else:
                 self.logger.debug(f"Temperature appears to be in K (mean={temp_mean:.1f})")
@@ -608,10 +610,10 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             precip_max = float(forcing_data['precipitation_flux'].max())
 
             if 'mm/day' in precip_units or 'mm day' in precip_units or 'mm d-1' in precip_units:
-                self.logger.info("Converting precipitation from mm/day to kg m⁻² s⁻¹ (÷86400)")
+                self.logger.debug("Converting precipitation from mm/day to kg m⁻² s⁻¹ (÷86400)")
                 forcing_data['precipitation_flux'] = forcing_data['precipitation_flux'] / 86400.0
             elif 'mm/h' in precip_units or 'mm h-1' in precip_units or ('mm' in precip_units and 'hour' in precip_units):
-                self.logger.info("Converting precipitation from mm/hour to kg m⁻² s⁻¹ (÷3600)")
+                self.logger.debug("Converting precipitation from mm/hour to kg m⁻² s⁻¹ (÷3600)")
                 forcing_data['precipitation_flux'] = forcing_data['precipitation_flux'] / 3600.0
             elif precip_mean > 0.1 or precip_max > 1.0:
                 # Heuristic: if values are large, likely mm/day not mm/s
@@ -634,11 +636,11 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
             if 'hpa' in pres_units or (pres_mean > 100 and pres_mean < 2000):
                 # Likely hPa (typical range 950-1050 hPa)
-                self.logger.info("Converting pressure from hPa to Pa (×100)")
+                self.logger.debug("Converting pressure from hPa to Pa (×100)")
                 forcing_data['surface_air_pressure'] = forcing_data['surface_air_pressure'] * 100.0
             elif 'kpa' in pres_units or (pres_mean > 10 and pres_mean < 200):
                 # Likely kPa (typical range 95-105 kPa)
-                self.logger.info("Converting pressure from kPa to Pa (×1000)")
+                self.logger.debug("Converting pressure from kPa to Pa (×1000)")
                 forcing_data['surface_air_pressure'] = forcing_data['surface_air_pressure'] * 1000.0
             elif pres_mean > 50000 and pres_mean < 110000:
                 self.logger.debug(f"Pressure appears to be in Pa (mean={pres_mean:.0f})")
@@ -662,7 +664,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             )
 
             if is_g_per_kg or hum_max > 1.0:
-                self.logger.info("Converting specific humidity from g/kg to kg/kg (÷1000)")
+                self.logger.debug("Converting specific humidity from g/kg to kg/kg (÷1000)")
                 forcing_data['specific_humidity'] = forcing_data['specific_humidity'] / 1000.0
             else:
                 self.logger.debug(f"Specific humidity appears to be in kg/kg (units='{hum_units}', max={hum_max:.6f})")
@@ -700,18 +702,16 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         catchment_gdf = gpd.read_file(self.get_catchment_path())
         catchment_ids = [f"cat-{x}" for x in catchment_gdf[self.hru_id_col].astype(str).tolist()]
         fdp = ForcingDataProcessor(self.config, self.logger)
-        forcing_data = fdp.load_forcing_data(self.forcing_basin_path)
+        forcing_data = fdp.load_forcing_data(
+            self.forcing_basin_path, catchment_path=self._get_catchment_file_path())
         forcing_data = forcing_data.sortby('time')
 
         # Validate temporal completeness before any transformation
         strategy = self._get_config_value(
             lambda: self.config.forcing.missing_data_strategy,
-            default='error'
+            dict_key='FORCING_MISSING_DATA_STRATEGY',
         )
-        max_gap = self._get_config_value(
-            lambda: self.config.forcing.max_gap_hours,
-            default=24
-        )
+        max_gap = self._get_config_value(lambda: self.config.forcing.max_gap_hours, dict_key='FORCING_MAX_GAP_HOURS')
         forcing_data, gap_report = fdp.validate_temporal_completeness(
             forcing_data,
             strategy=strategy,
@@ -724,7 +724,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             )
 
         # Normalize legacy SUMMA-style names to CFIF standard at the boundary
-        from symfluence.data.preprocessing.cfif.variables import normalize_to_cfif
+        from symfluence.core.modeling.cfif.variables import normalize_to_cfif
         forcing_data = normalize_to_cfif(forcing_data)
 
         # Convert units to NGEN/AORC standards (K, Pa, kg/m²/s, W/m²)
@@ -732,56 +732,19 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         twm = TimeWindowManager(self.config, self.logger)
         try:
-            start_time, end_time = twm.get_simulation_times(forcing_path=self.forcing_basin_path)
+            start_time, end_time = twm.get_simulation_times(
+                forcing_path=self.forcing_basin_path, catchment_path=self._get_catchment_file_path())
         except (ValueError, KeyError, TypeError) as e:
             self.logger.debug(f"Could not get simulation times from TimeWindowManager, using config: {e}")
             start_time = pd.to_datetime(self.time_start)
             end_time = pd.to_datetime(self.time_end)
 
-        time_values = pd.to_datetime(forcing_data.time.values)
-        inferred_step_seconds = None
-        if len(time_values) > 1:
-            time_deltas = np.diff(time_values).astype('timedelta64[s]').astype(int)
-            inferred_step_seconds = int(np.median(time_deltas))
+        forcing_data, inferred_step_seconds = self._resample_forcing_to_hourly(forcing_data)
 
-        if inferred_step_seconds and inferred_step_seconds != 3600:
-            self.logger.info(
-                f"Resampling forcing data from {inferred_step_seconds} seconds to hourly for NGEN"
-            )
-            # Use mass-conserving resampling: sum for fluxes, mean for state variables
-            # Convert precipitation rate to depth for resampling, then back to rate
-            if 'precipitation_flux' in forcing_data:
-                # Convert mm/s to mm for the source timestep
-                forcing_data['pptrate_depth'] = forcing_data['precipitation_flux'] * inferred_step_seconds
-
-            # Define resampling strategy for each variable
-            resample_dict = {}
-            for var in forcing_data.data_vars:
-                if var in ['precipitation_flux', 'pptrate_depth']:
-                    continue  # Handle precipitation separately
-                elif var in ['surface_downwelling_shortwave_flux', 'surface_downwelling_longwave_flux']:
-                    # Radiation: use mean (could also use interpolation, but mean is safer)
-                    resample_dict[var] = 'mean'
-                else:
-                    # State variables (temp, pressure, humidity): use mean
-                    resample_dict[var] = 'mean'
-
-            # Resample
-            forcing_data_resampled = forcing_data.resample(time='1h').mean()
-
-            # Handle precipitation separately with mass conservation
-            if 'pptrate_depth' in forcing_data:
-                # Sum the precipitation depth over the resampled period
-                precip_depth_hourly = forcing_data['pptrate_depth'].resample(time='1h').sum()
-                # Convert back to rate (mm/h → mm/s)
-                forcing_data_resampled['precipitation_flux'] = precip_depth_hourly / 3600.0
-                # Remove temporary depth variable
-                if 'pptrate_depth' in forcing_data_resampled:
-                    forcing_data_resampled = forcing_data_resampled.drop_vars('pptrate_depth')
-
-            forcing_data = forcing_data_resampled
-            self._forcing_time_step_size_override = 3600
-            self.logger.info("Used mass-conserving resampling: sum for precipitation, mean for other variables")
+        # Match forcing HRUs to catchments by id (before the padding below, which
+        # would give the id variable a time dimension); the writers then index
+        # the spatial axis in catchment order.
+        forcing_data = self._align_forcing_to_catchments(forcing_data, catchment_ids)
 
         # NGEN requires forcing data beyond the configured end_time to complete the simulation
         # Extend end_time by 4 forcing timesteps to provide necessary lookahead data
@@ -829,7 +792,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             if padding_data:
                 padding_ds = xr.concat(padding_data, dim='time')
                 forcing_data = xr.concat([forcing_data, padding_ds], dim='time')
-                self.logger.info(f"Added {len(padding_times)} padding timesteps in lookahead buffer")
+                self.logger.debug(f"Added {len(padding_times)} padding timesteps in lookahead buffer")
 
         ngen_ds = self._create_ngen_forcing_dataset(forcing_data, catchment_ids)
         output_file = self.forcing_dir / "forcing.nc"
@@ -838,6 +801,104 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         ngen_ds.to_netcdf(output_file, format='NETCDF4')
         self._write_csv_forcing_files(forcing_data, catchment_ids)
         return output_file
+
+    def _resample_forcing_to_hourly(self, forcing_data: xr.Dataset) -> Tuple[xr.Dataset, Optional[int]]:
+        """Bring CF-named forcing to the hourly step NGEN is configured for.
+
+        Returns the (possibly resampled) dataset and the source step in seconds
+        (None when it cannot be inferred from fewer than two timesteps).
+
+        Uses the shared ``resample_canonical_forcing`` (as RHESSys/ParFlow do).
+        Coarser sources are upsampled by holding the precipitation rate constant
+        over each source interval (which conserves the total) and interpolating
+        the other variables; sub-hourly sources are interval-averaged, which
+        conserves a mean rate. A plain ``resample('1h').mean()/.sum()`` is only
+        valid for sub-hourly input: on a 3-hourly source it leaves two NaN hours
+        in three and puts the whole 3 h depth into the first. An irregular time
+        axis raises rather than being resampled.
+        """
+        time_values = pd.to_datetime(forcing_data.time.values)
+        if len(time_values) < 2:
+            return forcing_data, None
+        time_deltas = np.diff(time_values).astype('timedelta64[s]').astype(int)
+        inferred_step_seconds = int(np.median(time_deltas))
+        if inferred_step_seconds == 3600:
+            return forcing_data, inferred_step_seconds
+
+        self.logger.info(
+            f"Resampling forcing data from {inferred_step_seconds} seconds to hourly for NGEN"
+        )
+        from symfluence.core.modeling.model_ready.forcing_reader import (
+            resample_canonical_forcing,
+        )
+        forcing_data = resample_canonical_forcing(forcing_data, 3600.0)
+        self._forcing_time_step_size_override = 3600
+        return forcing_data, inferred_step_seconds
+
+    @staticmethod
+    def _normalise_hru_id(value: Any) -> str:
+        """Comparable form of an HRU id: '7', 7, 7.0 and 'cat-7' all give '7'."""
+        text = str(value).strip()
+        if text.startswith('cat-'):
+            text = text[4:]
+        try:
+            number = float(text)
+        except ValueError:
+            return text
+        return str(int(number)) if number.is_integer() else text
+
+    def _align_forcing_to_catchments(self, forcing_data: xr.Dataset, catchment_ids: List[str]) -> xr.Dataset:
+        """Order the forcing's spatial axis to match *catchment_ids*, by HRU id.
+
+        The forcing store and the catchment shapefile need not list HRUs in the
+        same order, so each catchment's series is selected by id (``hruId`` /
+        ``hru_id``, or the ``hru`` coordinate), not by position. A single-HRU
+        forcing applies to every catchment. Raises when a catchment has no
+        matching forcing HRU, or when the forcing carries no ids and its HRU
+        count differs from the catchment count.
+        """
+        spatial_dims = [str(d) for d in forcing_data.dims if d != 'time']
+        if not spatial_dims:
+            return forcing_data
+        if len(spatial_dims) > 1:
+            raise ModelExecutionError(
+                f"NGEN forcing must have one spatial dimension besides 'time'; found {spatial_dims}"
+            )
+        dim = spatial_dims[0]
+        n_forcing = forcing_data.sizes[dim]
+        if n_forcing == 1:
+            return forcing_data
+
+        ids = None
+        for name in ('hruId', 'hru_id', dim):
+            if name in forcing_data.variables and forcing_data[name].dims == (dim,):
+                ids = [self._normalise_hru_id(v) for v in forcing_data[name].values]
+                break
+        if ids is None:
+            if n_forcing != len(catchment_ids):
+                raise ModelExecutionError(
+                    f"NGEN forcing has {n_forcing} HRUs but there are {len(catchment_ids)} "
+                    "catchments, and the forcing carries no HRU ids ('hruId') to match them by."
+                )
+            self.logger.warning(
+                "NGEN forcing carries no HRU ids ('hruId'); assigning forcing to catchments "
+                "by position, which is only correct if both are in the same order."
+            )
+            return forcing_data
+
+        position = {hru_id: i for i, hru_id in enumerate(ids)}
+        if len(position) != len(ids):
+            raise ModelExecutionError("NGEN forcing has duplicate HRU ids; cannot match catchments by id")
+        wanted = [self._normalise_hru_id(c) for c in catchment_ids]
+        unmatched = [c for c, w in zip(catchment_ids, wanted) if w not in position]
+        if unmatched:
+            raise ModelExecutionError(
+                f"No forcing HRU matches catchment(s) {unmatched[:10]}"
+                f"{' ...' if len(unmatched) > 10 else ''} "
+                f"({len(unmatched)} of {len(catchment_ids)}); forcing HRU ids: {ids[:10]}"
+                f"{' ...' if len(ids) > 10 else ''}"
+            )
+        return forcing_data.isel({dim: [position[w] for w in wanted]})
 
     def _decompose_wind_speed(self, forcing_data: xr.Dataset) -> xr.Dataset:
         """
@@ -916,7 +977,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         if not csv_dir.exists():
             raise ModelExecutionError(f"Failed to create directory: {csv_dir}")
 
-        self.logger.info(f"CSV directory created: {csv_dir}, exists={csv_dir.exists()}, is_dir={csv_dir.is_dir()}")
+        self.logger.debug(f"CSV directory created: {csv_dir}, exists={csv_dir.exists()}, is_dir={csv_dir.is_dir()}")
         time_values = pd.to_datetime(forcing_data.time.values)
 
         # Variable mapping from ERA5/internal names to BMI standard names for NGEN
@@ -936,8 +997,12 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             cols = {'time': time_values}
             for e_v, n_v in var_mapping.items():
                 if e_v in forcing_data:
-                    arr = forcing_data[e_v].values
-                    cols[n_v] = arr[:, idx] if arr.ndim > 1 else arr
+                    # (time, hru), already ordered like catchment_ids by
+                    # _align_forcing_to_catchments; one HRU serves all catchments.
+                    arr = forcing_data[e_v].transpose('time', ...).values
+                    if arr.ndim > 1:
+                        arr = arr[:, idx if arr.shape[1] > 1 else 0]
+                    cols[n_v] = arr
 
             df = pd.DataFrame(cols)
 
@@ -990,7 +1055,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         var_mapping = {'precipitation_flux': 'precip_rate', 'air_temperature': 'TMP_2maboveground', 'specific_humidity': 'SPFH_2maboveground', 'surface_air_pressure': 'PRES_surface', 'surface_downwelling_shortwave_flux': 'DSWRF_surface', 'surface_downwelling_longwave_flux': 'DLWRF_surface'}
         for e_v, n_v in var_mapping.items():
             if e_v in forcing_data:
-                data = forcing_data[e_v].values.T
+                data = forcing_data[e_v].transpose('time', ...).values.T
                 if data.shape[0] == 1 and n_cats > 1: data = np.tile(data, (n_cats, 1))
                 ngen_ds[n_v] = xr.DataArray(data.astype(np.float32), dims=['catchment-id', 'time'])
         return ngen_ds
@@ -1038,10 +1103,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         config_gen.generate_realization_config(forcing_file, self.project_dir, lib_paths=self._ngen_lib_paths)
 
         # Generate t-route config if routing is enabled
-        run_troute = self._get_config_value(
-            lambda: self.config.model.ngen.run_troute,
-            default=True
-        )
+        run_troute = self._get_config_value(lambda: self.config.model.ngen.run_troute, dict_key='NGEN_RUN_TROUTE')
         if run_troute:
             self._generate_troute_config(nexus_file)
 
@@ -1065,7 +1127,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         # For lumped domains (single nexus), t-route is optional but we still create config
         if num_nexuses == 1:
-            self.logger.info("Lumped domain detected (single nexus). T-route will pass through single outlet.")
+            self.logger.debug("Lumped domain detected (single nexus). T-route will pass through single outlet.")
 
         # Get time parameters
         start_time = self.time_start or '2000-01-01 00:00'
@@ -1079,7 +1141,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         nts = int(total_seconds / time_step_seconds)
 
         # Determine output directory for NGEN (where nex-*.csv files will be)
-        ngen_output_dir = self.project_dir / 'simulations' / self.experiment_id / 'NGEN'
+        ngen_output_dir = self.get_simulation_dir('NGEN')
         troute_output_dir = ngen_output_dir / 'troute_output'
 
         # Check if we have a river network for distributed routing
@@ -1170,7 +1232,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             self.logger.warning("numpy not available, skipping topology file creation")
             return None
 
-        self.logger.info("Creating t-route network topology file with channel geometry")
+        self.logger.debug("Creating t-route network topology file with channel geometry")
         river_network_file = self.get_river_network_path()
 
         if not river_network_file.exists():
@@ -1184,16 +1246,20 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             return None
 
         seg_id_col = self._get_config_value(
-            lambda: self.config.paths.river_network_segid, default='LINKNO'
+            lambda: self.config.paths.river_network_segid,
+            dict_key='RIVER_NETWORK_SHP_SEGID',
         )
         downstream_col = self._get_config_value(
-            lambda: self.config.paths.river_network_downsegid, default='DSLINKNO'
+            lambda: self.config.paths.river_network_downsegid,
+            dict_key='RIVER_NETWORK_SHP_DOWNSEGID',
         )
         length_col = self._get_config_value(
-            lambda: self.config.paths.river_network_length, default='Length'
+            lambda: self.config.paths.river_network_length,
+            dict_key='RIVER_NETWORK_SHP_LENGTH',
         )
         slope_col = self._get_config_value(
-            lambda: self.config.paths.river_network_slope, default='Slope'
+            lambda: self.config.paths.river_network_slope,
+            dict_key='RIVER_NETWORK_SHP_SLOPE',
         )
 
         # Get drainage area column (try common names)
@@ -1292,7 +1358,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         # Save as GeoJSON for standalone use
         geojson_file = self.setup_dir / 'troute_flowlines.geojson'
         flowlines_gdf.to_file(geojson_file, driver='GeoJSON')
-        self.logger.info("Created " + str(len(flowlines_gdf)) + " records")
+        self.logger.debug("Created " + str(len(flowlines_gdf)) + " records")
 
         # Create hydrofabric GeoPackage with separate flowpaths and flowpath_attributes layers
         # T-Route HYFeaturesNetwork expects these as separate layers that get merged
@@ -1331,7 +1397,7 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
                     nexus_gdf = gpd.read_file(nexus_file)
                     nexus_gdf.to_file(gpkg_file, layer='nexus', driver='GPKG', mode='a')
 
-                self.logger.info(f"T-route hydrofabric GeoPackage created: {gpkg_file}")
+                self.logger.debug(f"T-route hydrofabric GeoPackage created: {gpkg_file}")
                 self.logger.debug("  Layers: flowpaths, flowpath_attributes, divides" +
                                   (", nexus" if nexus_file.exists() else ""))
             else:
@@ -1356,7 +1422,8 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
     def get_river_network_path(self) -> Path:
         """Get path to river network shapefile."""
         river_path = self._get_config_value(
-            lambda: self.config.paths.river_network_path, default='default'
+            lambda: self.config.paths.river_network_path,
+            dict_key='RIVER_NETWORK_SHP_PATH',
         )
         if river_path == 'default':
             river_path = self.project_dir / 'shapefiles' / 'river_network'
@@ -1364,7 +1431,8 @@ class NgenPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             river_path = Path(river_path)
 
         river_name = self._get_config_value(
-            lambda: self.config.paths.river_network_name, default='default'
+            lambda: self.config.paths.river_network_name,
+            dict_key='RIVER_NETWORK_SHP_NAME',
         )
         if river_name == 'default':
             domain_method = self.domain_definition_method

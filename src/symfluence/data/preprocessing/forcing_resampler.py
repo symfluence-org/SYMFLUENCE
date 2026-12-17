@@ -184,9 +184,10 @@ import logging
 import multiprocessing as mp
 import warnings
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import geopandas as gpd
+import xarray as xr
 
 from symfluence.core.path_resolver import PathResolverMixin
 from symfluence.data.preprocessing.dataset_handlers.base_dataset import BaseDatasetHandler
@@ -218,7 +219,10 @@ class _ParallelWorker:
         cached_target_shp_wgs84: str,
         cached_hru_field: str,
         domain_name: str,
+        target_geometry=None,
+        elevation_corrections: Optional[dict] = None,
     ):
+        self.elevation_corrections = elevation_corrections
         self.config_dict = config_dict
         self.project_dir = Path(project_dir)
         self.output_dir = Path(output_dir)
@@ -227,6 +231,7 @@ class _ParallelWorker:
         self.cached_target_shp_wgs84 = Path(cached_target_shp_wgs84)
         self.cached_hru_field = cached_hru_field
         self.domain_name = domain_name
+        self.target_geometry = target_geometry
 
         # These will be initialized per-worker
         self._weight_applier = None
@@ -243,6 +248,11 @@ class _ParallelWorker:
         # environment setup from the main process configure_hdf5_safety() call.
         from symfluence.core.hdf5_safety import apply_worker_environment
         apply_worker_environment()
+
+        # Cap noisy third-party loggers (spawned workers do not inherit the
+        # parent's logging configuration)
+        from symfluence.core.logging_utils import silence_third_party
+        silence_third_party()
 
         # Create a minimal logger for the worker
         self._logger = logging.getLogger(f"forcing_worker_{mp.current_process().pid}")
@@ -273,6 +283,9 @@ class _ParallelWorker:
             self.cached_target_shp_wgs84,
             self.cached_hru_field
         )
+        from .resampling.elevation_correction import ElevationCorrectionSettings
+        self._weight_applier.elevation_corrections = ElevationCorrectionSettings.from_dict(
+            self.elevation_corrections)
 
         # Initialize file processor
         self._file_processor = FileProcessor(
@@ -280,6 +293,7 @@ class _ParallelWorker:
             self.output_dir,
             self._logger
         )
+        self._file_processor.target_geometry = self.target_geometry
 
     def __call__(self, args: Tuple[str, int]) -> bool:
         """Process a single file. Called by pool.map()."""
@@ -289,12 +303,15 @@ class _ParallelWorker:
         self._init_worker_components()
 
         output_file = self._file_processor.determine_output_filename(file)
-        return self._weight_applier.apply_weights(file, self.remap_file, output_file, worker_id)
+        # Every file reaching the applier was already judged to need (re)processing
+        # by FileProcessor.filter_processed_files; republish it atomically over
+        # any existing shared output.
+        return self._weight_applier.apply_weights(
+            file, self.remap_file, output_file, worker_id, overwrite=True
+        )
 
-# Suppress verbose easmore logging
-logging.getLogger('easymore').setLevel(logging.WARNING)
-logging.getLogger('easymorepy').setLevel(logging.WARNING)
-
+# easymore/easymorepy logger suppression lives in the shared table in
+# symfluence.core.logging_utils (applied by setup_logging and worker inits).
 warnings.filterwarnings('ignore', category=DeprecationWarning, module='easymore')
 warnings.filterwarnings('ignore', category=RuntimeWarning, module='easymore')
 
@@ -324,7 +341,7 @@ class ForcingResampler(PathResolverMixin):
         self.dem_path = self._get_default_path('DEM_PATH', f"attributes/elevation/dem/{dem_name}")
         self.forcing_basin_path = self.project_forcing_dir / 'basin_averaged_data'
         # Use backward-compatible catchment path resolution
-        self.catchment_name = self._get_config_value(lambda: self.config.paths.catchment_shp_name)
+        self.catchment_name = self._get_config_value(lambda: self.config.paths.catchment_name, dict_key='CATCHMENT_SHP_NAME')
         if self.catchment_name == 'default' or self.catchment_name is None:
             self.catchment_name = f"{self._get_config_value(lambda: self.config.domain.name)}_HRUs_{str(self._get_config_value(lambda: self.config.domain.discretization)).replace(',','_')}.shp"
         # Note: catchment_path will be resolved dynamically using _get_catchment_file_path()
@@ -543,6 +560,66 @@ class ForcingResampler(PathResolverMixin):
 
         self.logger.debug("Forcing remapping process completed")
 
+    def _set_target_geometry(self, target: Path):
+        """Hash the target catchment so output names carry its HRU set (#339)."""
+        from symfluence.core.modeling.forcing_naming import hru_geometry
+
+        if not Path(target).exists():
+            self.logger.warning(
+                f"Catchment shapefile {target} not found; remapped forcing names carry the "
+                "discretization only, not the HRU geometry")
+            return None
+        hru_field = self._get_config_value(lambda: self.config.paths.catchment_hruid, dict_key='CATCHMENT_SHP_HRUID')
+        geometry = hru_geometry(target, hru_field)
+        self.file_processor.target_geometry = geometry
+        return geometry
+
+    def _adopt_legacy_outputs(self, files, is_current) -> int:
+        """Rename outputs written under pre-geometry names to the current names.
+
+        Forcing remapped before the geometry token was named
+        ``_remapped_{method}_`` (or carried no token before #379). Where such a
+        file is still current for THIS HRU set (*is_current*, e.g. its
+        remapping signature matches), rename it in place instead of remapping
+        again. Files that are not current are left alone: they may belong to
+        another configuration of the domain, and readers never select them once
+        geometry-named files exist.
+        """
+        import os
+
+        from symfluence.core.modeling.forcing_naming import discretization_token
+
+        if self.file_processor.target_geometry is None:
+            return 0
+        disc = self._get_config_value(
+            lambda: self.config.domain.discretization, dict_key='SUB_GRID_DISCRETIZATION')
+        legacy_tokens = (discretization_token(disc), '')
+        adopted = 0
+        for file in files:
+            new = self.file_processor.determine_output_filename(file)
+            if new.exists():
+                continue
+            for token in legacy_tokens:
+                old = self.file_processor.determine_output_filename(file, token=token)
+                if old != new and old.exists() and is_current(old):
+                    os.replace(old, new)
+                    adopted += 1
+                    break
+        if adopted:
+            self.logger.info(
+                f"Renamed {adopted} existing remapped forcing file(s) to HRU-geometry names (issue #339)")
+        return adopted
+
+    @staticmethod
+    def _point_output_is_current(path: Path, hru_count: int) -> bool:
+        """Whether a legacy point-scale output was extracted for *hru_count* HRUs."""
+        try:
+            with xr.open_dataset(path) as ds:
+                return (ds.attrs.get('point_extraction_method') == 'nearest_coordinate_v1'
+                        and int(ds.sizes.get('hru', 1)) == hru_count)
+        except (OSError, ValueError):
+            return False
+
     def _process_point_scale_forcing(self):
         """Process forcing files using point-scale extraction."""
         forcing_files = self.file_processor.get_forcing_files(self.merged_forcing_path)
@@ -550,9 +627,22 @@ class ForcingResampler(PathResolverMixin):
         if not forcing_files:
             self.logger.warning("No forcing files found to process")
             return
+        self.file_processor.assert_unique_outputs(forcing_files)
 
         # Use backward-compatible catchment path resolution
         catchment_file_path = self._get_catchment_file_path(self.catchment_name)
+        geometry = self._set_target_geometry(catchment_file_path)
+        if geometry is not None:
+            self._adopt_legacy_outputs(
+                forcing_files, lambda old: self._point_output_is_current(old, geometry.count))
+
+        from .resampling.elevation_correction import ElevationCorrectionSettings
+        requested = ElevationCorrectionSettings.from_config(self.config).requested
+        if requested:
+            self.logger.warning(
+                f"The 'lapse' section requests elevation corrections for {', '.join(requested)}, "
+                "but point-scale extraction (point domains and single-cell forcing grids) "
+                "does not apply them: the forcing is left uncorrected.")
 
         self.point_scale_extractor.process(
             forcing_files=forcing_files,
@@ -574,61 +664,122 @@ class ForcingResampler(PathResolverMixin):
         if not forcing_files:
             self.logger.warning("No forcing files found to process")
             return
+        self.file_processor.assert_unique_outputs(forcing_files)
 
         self.logger.debug(f"Found {len(forcing_files)} forcing files to process")
 
-        # STEP 1: Create remapping weights once
-        source_shp_path = self.project_dir / 'shapefiles' / 'forcing' / f"forcing_{self._get_config_value(lambda: self.config.forcing.dataset)}.shp"
-        # Use backward-compatible catchment path resolution
-        target_shp_path = self._get_catchment_file_path(self.catchment_name)
+        # Each coordinate layout owns its geometry and weight cache. In particular,
+        # monthly archives can change coordinates without changing array shape.
+        import hashlib
+        import json
+        import shutil
+        import tempfile
+        import uuid
 
-        remap_file = self.weight_generator.create_weights(
-            sample_forcing_file=forcing_files[0],
-            intersect_path=intersect_path,
-            source_shp_path=source_shp_path,
-            target_shp_path=target_shp_path
+        from .resampling.grid_identity import (
+            grid_signature,
+            manifest_path,
+            output_matches,
+            remap_config_signature,
+            target_signature,
         )
 
-        # Transfer cached shapefile info to weight applier
-        self.weight_applier.set_shapefile_cache(
-            self.weight_generator.cached_target_shp_wgs84,
-            self.weight_generator.cached_hru_field
-        )
-
-        # STEP 2: Filter already processed files
-        remaining_files = self.file_processor.filter_processed_files(forcing_files)
-        if not remaining_files:
-            self.logger.debug("All files have already been processed")
-            return
-
-        # STEP 3: Apply remapping weights
+        coordinates = self.dataset_handler.get_coordinate_names()
+        groups: dict[str, list[Path]] = {}
+        for file in forcing_files:
+            groups.setdefault(grid_signature(file, coordinates), []).append(file)
+        target = self._get_catchment_file_path(self.catchment_name)
+        self._set_target_geometry(target)
+        # Only remap-relevant configuration enters the cache signature (field
+        # names, source-geometry construction, target identity); see
+        # remap_config_signature. Hashing the whole config made an unrelated
+        # change (EXPERIMENT_ID, model, NUM_PROCESSES, ...) re-remap everything.
+        config_dict = self.config.to_dict(flatten=True) if hasattr(self.config, 'to_dict') else dict(self.config)
+        config_hash = remap_config_signature(
+            config_dict, self._get_config_value(lambda: self.config.forcing.dataset))
+        target_hash = target_signature(target)
+        # Active elevation corrections (``lapse`` section) are part of the
+        # output identity: files remapped under other settings are regenerated.
+        # Inactive settings hash to '' so existing caches keep their signature.
+        from .resampling.elevation_correction import ElevationCorrectionSettings
+        corrections = ElevationCorrectionSettings.from_config(self.config)
+        self._elevation_corrections = corrections
+        self.weight_applier.elevation_corrections = corrections
+        if corrections.active:
+            self.logger.info(
+                f"Elevation corrections applied to remapped forcing: {', '.join(corrections.requested)}")
+        config_hash += corrections.signature()
+        self.logger.info(f"Remapping {len(forcing_files)} files on {len(groups)} distinct coordinate grids")
         requested_cpus = int(self._get_config_value(lambda: self.config.system.num_processes, default=1))
-        max_available_cpus = mp.cpu_count()
-        use_parallel = requested_cpus > 1 and max_available_cpus > 1
-
-        if use_parallel:
-            num_cpus = min(requested_cpus, max_available_cpus, 20, len(remaining_files))
-            self.logger.debug(f"Using parallel processing with {num_cpus} CPUs")
-            success_count = self._process_files_parallel(remaining_files, num_cpus, remap_file)
-        else:
-            self.logger.debug("Using serial processing")
-            success_count = self._process_files_serial(remaining_files, remap_file)
-
-        already_processed = len(forcing_files) - len(remaining_files)
-        self.logger.debug(
-            f"Processing complete: {success_count} files processed successfully "
-            f"out of {len(remaining_files)}"
-        )
-        self.logger.debug(
-            f"Total files processed or skipped: {success_count + already_processed} "
-            f"out of {len(forcing_files)}"
-        )
+        for grid, files in groups.items():
+            signature = hashlib.sha256((grid + target_hash + config_hash).encode()).hexdigest()
+            cache = intersect_path / signature
+            cache.mkdir(parents=True, exist_ok=True)
+            source_dir = self.shapefile_path / signature
+            source_dir.mkdir(parents=True, exist_ok=True)
+            source = source_dir / f"forcing_{self._get_config_value(lambda: self.config.forcing.dataset)}.shp"
+            ready = source_dir / 'grid_signature.txt'
+            if not source.exists() or not ready.exists() or ready.read_text() != grid:
+                # Handlers accept a directory. Give them only this grid's sample,
+                # copied rather than linked: coordinate normalization must never
+                # mutate a shared forcing archive as a side effect of this step.
+                with tempfile.TemporaryDirectory(dir=cache) as scratch:
+                    sample = Path(scratch) / files[0].name
+                    with xr.open_dataset(files[0]) as ds:
+                        ds.isel(time=slice(0, 1)).to_netcdf(sample)
+                    source = self.dataset_handler.create_shapefile(
+                        shapefile_path=source_dir, merged_forcing_path=Path(scratch),
+                        dem_path=self.dem_path,
+                        elevation_calculator=self.elevation_calculator.calculate,
+                    )
+                    if grid_signature(sample, coordinates) != grid:
+                        raise ValueError('Forcing coordinates require normalization before remapping; rerun forcing standardization')
+                    ready.write_text(grid)
+            # Snapshot target components within this identity's cache, so an old
+            # sibling WGS84 reprojection cannot hide changed target geometry.
+            target_dir = cache / 'target'
+            target_dir.mkdir(exist_ok=True)
+            cached_target = target_dir / target.name
+            for component in target.parent.glob(target.stem + '.*'):
+                if component.suffix in ('.shp', '.shx', '.dbf', '.prj', '.cpg', '.gpkg'):
+                    destination = target_dir / component.name
+                    if not destination.exists():
+                        shutil.copy2(component, destination)
+            remap_file = self.weight_generator.create_weights(
+                sample_forcing_file=files[0], intersect_path=cache,
+                source_shp_path=source, target_shp_path=cached_target,
+            )
+            manifest = dict(grid_signature=grid, signature=signature,
+                            coordinate_names=list(coordinates), target_signature=target_hash)
+            destination = manifest_path(remap_file)
+            staged = destination.with_suffix(f'.{uuid.uuid4().hex}.tmp')
+            staged.write_text(json.dumps(manifest, indent=2))
+            staged.replace(destination)
+            self.weight_applier.set_shapefile_cache(
+                self.weight_generator.cached_target_shp_wgs84,
+                self.weight_generator.cached_hru_field,
+            )
+            self._adopt_legacy_outputs(files, lambda old, sig=signature: output_matches(old, sig))
+            remaining = set(self.file_processor.filter_processed_files(files))
+            remaining.update(file for file in files if not output_matches(
+                self.file_processor.determine_output_filename(file), signature))
+            remaining = [file for file in files if file in remaining]
+            if not remaining:
+                continue
+            num_cpus = min(requested_cpus, mp.cpu_count(), 20, len(remaining))
+            success = (self._process_files_parallel(remaining, num_cpus, remap_file)
+                       if num_cpus > 1 else self._process_files_serial(remaining, remap_file))
+            if success != len(remaining):
+                raise RuntimeError(f'Remapping incomplete for grid {grid[:12]}: {success}/{len(remaining)} files')
 
     def _process_files_serial(self, files, remap_file):
         """Process files in serial mode."""
         def process_func(file):
             output_file = self.file_processor.determine_output_filename(file)
-            return self.weight_applier.apply_weights(file, remap_file, output_file)
+            # Already filtered as needing (re)processing — republish atomically.
+            return self.weight_applier.apply_weights(
+                file, remap_file, output_file, overwrite=True
+            )
 
         return self.file_processor.process_serial(files, process_func)
 
@@ -644,6 +795,9 @@ class ForcingResampler(PathResolverMixin):
             cached_target_shp_wgs84=str(self.weight_generator.cached_target_shp_wgs84),
             cached_hru_field=self.weight_generator.cached_hru_field,
             domain_name=self._get_config_value(lambda: self.config.domain.name),
+            target_geometry=self.file_processor.target_geometry,
+            elevation_corrections=getattr(self, '_elevation_corrections', None)
+            and self._elevation_corrections.to_dict(),
         )
 
         return self._run_parallel_with_worker(files, num_cpus, worker)

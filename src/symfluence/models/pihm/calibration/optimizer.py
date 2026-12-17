@@ -9,13 +9,11 @@ manages parameter perturbation, and delegates execution to PIHMWorker.
 """
 from __future__ import annotations
 
-import logging
 from pathlib import Path
-from typing import Any, Dict, Optional
 
+from symfluence.core.calibration.optimizers.base_model_optimizer import BaseModelOptimizer
 from symfluence.core.file_utils import copy_file
 from symfluence.core.registries import R
-from symfluence.optimization.optimizers.base_model_optimizer import BaseModelOptimizer
 
 from .targets import PIHMStreamflowTarget  # noqa: F401 - triggers target registration
 from .worker import PIHMWorker  # noqa: F401 - triggers worker registration
@@ -29,21 +27,7 @@ class PIHMModelOptimizer(BaseModelOptimizer):
     DDS-based parameter optimization.
     """
 
-    def __init__(
-        self,
-        config: Dict[str, Any],
-        logger: logging.Logger,
-        optimization_settings_dir: Optional[Path] = None,
-        reporting_manager: Optional[Any] = None,
-    ):
-        self.config = config
-        super().__init__(
-            config, logger, optimization_settings_dir,
-            reporting_manager=reporting_manager,
-        )
-
-    def _get_model_name(self) -> str:
-        return 'PIHM'
+    MODEL_NAME = 'PIHM'
 
     def _get_final_file_manager_path(self) -> Path:
         """Get path to PIHM settings for final evaluation."""
@@ -52,14 +36,7 @@ class PIHMModelOptimizer(BaseModelOptimizer):
     def _create_parameter_manager(self):
         """Create PIHM parameter manager."""
         from .parameter_manager import PIHMParameterManager
-        settings_dir = self.project_dir / 'settings' / 'PIHM'
-        return PIHMParameterManager(
-            self.config, self.logger, settings_dir,
-        )
-
-    def _check_routing_needed(self) -> bool:
-        """No external routing needed; PIHM provides river flux directly."""
-        return False
+        return PIHMParameterManager(self.config, self.logger, self.project_dir / 'settings' / 'PIHM')
 
     def _setup_parallel_dirs(self) -> None:
         """Setup parallel directories with PIHM settings."""
@@ -76,7 +53,6 @@ class PIHMModelOptimizer(BaseModelOptimizer):
 
         algorithm = self._get_config_value(
             lambda: self.config.optimization.algorithm,
-            default='optimization',
             dict_key='ITERATIVE_OPTIMIZATION_ALGORITHM',
         ).lower()
 

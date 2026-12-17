@@ -15,13 +15,16 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
 from symfluence.core.exceptions import ModelExecutionError, symfluence_error_handler
 from symfluence.core.mixins.project import resolve_data_subdir
+from symfluence.core.modeling.base.base_runner import BaseModelRunner
 from symfluence.core.mpi_utils import find_mpirun
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.models.base.base_runner import BaseModelRunner
+
+from .segfault_retry import run_with_segfault_retry
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +46,17 @@ class CLMParFlowRunner(BaseModelRunner):
         super().__init__(config, logger, reporting_manager=reporting_manager)
 
         self.settings_dir = self.project_dir / "settings" / "CLMPARFLOW"
+        #: Shared FORCING_CORRECTION values (precip/temp); calibration workers set them,
+        #: otherwise they are resolved from the config on first use.
+        self.forcing_correction_values: Optional[Dict[str, float]] = None
+
+    def _forcing_correction(self) -> Dict[str, float]:
+        if self.forcing_correction_values is None:
+            from .forcing_correction import forward_values
+            values = forward_values(self.config, self.project_dir, self.domain_name,
+                                    self.experiment_id, logger)
+            self.forcing_correction_values = values or {}
+        return self.forcing_correction_values
 
     def _get_parflow_executable(self) -> Path:
         """Get the CLMParFlow executable path."""
@@ -60,16 +74,10 @@ class CLMParFlowRunner(BaseModelRunner):
         )
 
     def _get_timeout(self) -> int:
-        return self._get_config_value(
-            lambda: self.config.model.clmparflow.timeout,
-            default=7200,
-        )
+        return self._get_config_value(lambda: self.config.model.clmparflow.timeout, dict_key='CLMPARFLOW_TIMEOUT')
 
     def _get_num_procs(self) -> int:
-        return self._get_config_value(
-            lambda: self.config.model.clmparflow.num_procs,
-            default=1,
-        )
+        return self._get_config_value(lambda: self.config.model.clmparflow.num_procs, dict_key='CLMPARFLOW_NUM_PROCS')
 
     def _get_parflow_dir(self) -> Optional[str]:
         """Get PARFLOW_DIR for environment variable."""
@@ -120,14 +128,17 @@ class CLMParFlowRunner(BaseModelRunner):
             error_type=ModelExecutionError,
         ):
             if sim_dir is None:
-                self.output_dir = (
-                    self.project_dir / "simulations"
-                    / self.config.domain.experiment_id / "CLMPARFLOW"
-                )
+                self.output_dir = self.get_simulation_dir('CLMPARFLOW', self.config.domain.experiment_id)
             else:
                 self.output_dir = sim_dir
 
             self.output_dir.mkdir(parents=True, exist_ok=True)
+
+            if self._get_config_value(
+                lambda: self.config.model.clmparflow.basin_mode,
+                dict_key='CLMPARFLOW_BASIN_MODE',
+            ):
+                return self._run_basin(self.output_dir)
 
             pf_exe = self._get_parflow_executable()
             runname = self._get_runname()
@@ -161,37 +172,33 @@ class CLMParFlowRunner(BaseModelRunner):
                 env['PARFLOW_DIR'] = pf_dir
 
             timeout = self._get_timeout()
-
-            result = subprocess.run(
-                cmd,
-                cwd=str(self.output_dir),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
+            retries = self._get_config_value(
+                lambda: self.config.model.clmparflow.segv_retries, dict_key='CLMPARFLOW_SEGV_RETRIES',
             )
 
-            if result.stdout:
-                logger.debug(f"CLMParFlow stdout: {result.stdout[-2000:]}")
-            if result.stderr:
-                logger.debug(f"CLMParFlow stderr: {result.stderr[-2000:]}")
+            # stdin=DEVNULL: mpirun otherwise reads the parent's stdin
+            result = run_with_segfault_retry(
+                lambda: run_subprocess(
+                    cmd,
+                    cwd=str(self.output_dir),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                ),
+                self.output_dir, runname, retries=retries, log=logger.warning,
+            )
+
+            stdout_log = self.write_stdout_sidecar(
+                'clmparflow', result.stdout, result.stderr
+            )
 
             if result.returncode != 0:
-                logger.error(f"CLMParFlow execution returned code {result.returncode}")
                 logger.error(
-                    f"stderr: {result.stderr[-2000:] if result.stderr else 'none'}"
+                    f"CLMParFlow failed (exit {result.returncode}); "
+                    f"full output: {stdout_log or '(sidecar unavailable)'}"
                 )
-                log_file = self.output_dir / f"{runname}.out.log"
-                if log_file.exists():
-                    log_content = log_file.read_text()
-                    error_lines = [
-                        ln for ln in log_content.splitlines()
-                        if 'error' in ln.lower() or 'failed' in ln.lower()
-                    ]
-                    if error_lines:
-                        logger.error(f"CLMParFlow log errors: {error_lines[-5:]}")
-
                 raise ModelExecutionError(
                     f"CLMParFlow execution failed with return code {result.returncode}"
                 )
@@ -200,6 +207,48 @@ class CLMParFlowRunner(BaseModelRunner):
             self._verify_output(runname)
 
             return self.output_dir
+
+    def _run_basin(self, output_dir: Path) -> Path:
+        """Basin mode: run (or resume) the spin-up and production chain; writes the daily outlet discharge."""
+        from .basin import BasinGrid, run_chain
+        from .basin.settings import basin_forcing_files, basin_inputs, basin_parameters, chain_settings
+        from .basin.settings import grid_dir as basin_grid_dir
+
+        cfg = self.config.model.clmparflow
+        grid_dir = basin_grid_dir(cfg, self.project_dir)
+        if not (grid_dir / 'grid.npz').exists():
+            raise ModelExecutionError(f"CLMParFlow basin grid not found in {grid_dir}. Run preprocessing first.")
+        grid = BasinGrid.load(grid_dir)
+        inputs = basin_inputs(cfg, self.project_dir, self.config.domain.name)
+        params = basin_parameters(cfg)
+        correction = self._forcing_correction()
+        if correction:
+            if 'precip' in correction and float(cfg.basin_precip_scale) != 1.0:
+                logger.warning(f"FORCING_CORRECTION supersedes CLMPARFLOW_BASIN_PRECIP_SCALE="
+                               f"{cfg.basin_precip_scale}: precipitation x{correction['precip']:g}")
+            params.precip_scale = float(correction.get('precip', params.precip_scale))
+            params.temp_offset = float(correction.get('temp', 0.0))
+        settings = chain_settings(cfg, str(self.config.domain.time_start), str(self.config.domain.time_end),
+                                  self._get_num_procs())
+        pf_dir = self._get_parflow_dir()
+        if not pf_dir:
+            raise ModelExecutionError("CLMParFlow install not found (set CLMPARFLOW_INSTALL_PATH or CLMPARFLOW_DIR)")
+        if settings.P > 1:
+            mpirun = find_mpirun(self._get_parflow_executable())
+            if mpirun is None:
+                raise ModelExecutionError("MPI launcher (mpirun/mpiexec) not found for CLMPARFLOW_NUM_PROCS > 1")
+            settings.mpirun = str(mpirun)
+        # CLMPARFLOW_TIMEOUT (default 2 h) is for the lumped run; a basin water year takes hours, so a segment is
+        # only limited when the timeout is set above its default
+        timeout = self._get_timeout()
+        settings.timeout = timeout if timeout > 7200 else None
+        logger.info(f"CLMParFlow basin mode: spin-up WY{settings.spinup_years}, production "
+                    f"WY{settings.production_years[0]}-{settings.production_years[-1]} on {settings.P} rank(s)")
+        forcing = basin_forcing_files(inputs, self.config.domain.discretization)
+        q = run_chain(output_dir / 'basin_runs', grid, params, Path(pf_dir), forcing, settings,
+                      log=logger.info)
+        q.rename_axis('date').to_csv(output_dir / 'clmparflow_basin_outlet.csv')
+        return output_dir
 
     def _setup_sim_directory(self, sim_dir: Path) -> None:
         """Copy CLMParFlow settings and forcing files to simulation directory."""
@@ -227,6 +276,14 @@ class CLMParFlowRunner(BaseModelRunner):
                 if src.is_file() and src.suffix != '.npy':
                     shutil.copy2(src, sim_dir / src.name)
                     logger.debug(f"Copied forcing {src.name} to simulation directory")
+
+        # Shared FORCING_CORRECTION on this run's copy of the CLM met file
+        correction = self._forcing_correction()
+        met = sim_dir / 'forcing.1d'
+        staged = (self.settings_dir / 'forcing.1d').is_file() or (forcing_input_dir / 'forcing.1d').is_file()
+        if correction and staged and met.exists():
+            from .forcing_correction import correct_forcing_1d
+            correct_forcing_1d(met, correction)
 
     def _verify_output(self, runname: str) -> None:
         """Verify CLMParFlow produced valid output files."""

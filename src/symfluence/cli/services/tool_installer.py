@@ -21,6 +21,13 @@ from ..console import Console
 from .base import BaseService
 
 
+def _move_to_front(path: str, entry: str, sep: str) -> str:
+    """Return *path* with *entry* first and any other copies of it removed."""
+    key = os.path.normcase(os.path.normpath(entry))
+    rest = [p for p in path.split(sep) if p and os.path.normcase(os.path.normpath(p)) != key]
+    return sep.join([entry, *rest])
+
+
 class ToolInstaller(BaseService):
     """
     Service for installing external tools from source.
@@ -90,14 +97,22 @@ class ToolInstaller(BaseService):
             r"C:\Program Files (x86)\Git\usr\bin\bash.exe",
         ]
 
-        # 0. When the MSYS2 mingw-w64 toolchain is in use, prefer Git Bash.
-        #    A native mingw-w64 gcc compiles cleanly under Git Bash but dies with
-        #    no diagnostic when spawned from MSYS2's own usr/bin/bash (its msys
-        #    subsystem mangles the native compiler's arguments — confirmed by a
-        #    CI smoke test where the same compile gives rc=0 under Git Bash and
-        #    rc=1 under MSYS2 bash regardless of MSYSTEM). Git Bash carries a
-        #    full Unix toolchain, so the build scripts still run.
+        # 0. When the MSYS2 mingw-w64 toolchain is in use, prefer MSYS2's own
+        #    bash so the whole chain (bash -> make -> gcc/gfortran) runs on ONE
+        #    msys runtime. Git Bash ships a *different* msys-2.0.dll; when it
+        #    spawns MSYS2's usr/bin/make (a foreign-runtime msys binary), the
+        #    TMPDIR/TMP/TEMP variables are silently dropped from the
+        #    environment make passes to native children, so every compiler
+        #    invocation dies with "Cannot create temporary file in C:\Windows\:
+        #    Permission denied" (exit code 3). The historical reason to avoid
+        #    MSYS2 bash — the msys subsystem mangling native compiler
+        #    arguments — is neutralised by MSYSTEM=MINGW64 +
+        #    MSYS2_PATH_TYPE=inherit, which _get_clean_build_env sets whenever
+        #    C:\msys64\mingw64 exists.
         if os.path.isdir(r"C:\msys64\mingw64"):
+            msys2_bash = r"C:\msys64\usr\bin\bash.exe"
+            if os.path.isfile(msys2_bash):
+                return msys2_bash
             for candidate in git_bash_candidates:
                 if os.path.isfile(candidate):
                     return candidate
@@ -370,10 +385,13 @@ class ToolInstaller(BaseService):
                  if os.path.isdir(os.path.join(r, "bin"))),
                 None,
             )
+            # Move, don't skip, when already present: CI puts the mingw64 bin on
+            # PATH behind conda's Library\mingw-w64\bin, and gcc's helpers
+            # (cc1.exe) then load conda's older runtime DLLs and die silently.
             if mingw_root:
                 for d in (r"C:\msys64\usr\bin", os.path.join(mingw_root, "bin")):
-                    if os.path.isdir(d) and d not in env.get("PATH", ""):
-                        env["PATH"] = d + sep + env.get("PATH", "")
+                    if os.path.isdir(d):
+                        env["PATH"] = _move_to_front(env.get("PATH", ""), d, sep)
 
             # Conda's m2-bash only ships bash + make.  Standard Unix utils
             # (awk, mkdir, rm, ls, uname, tar, ...) must come from Git Bash,
@@ -608,6 +626,28 @@ class ToolInstaller(BaseService):
             "dry_run": dry_run,
         }
 
+        # Determine which tools to install. Validate the request before
+        # touching the filesystem: a typo in one name must not leave the other
+        # tools half-installed behind an exit code of 0.
+        if specific_tools is None:
+            # Install all non-optional tools by default
+            tools_to_install = [
+                name for name, info in self.external_tools.items()
+                if not info.get('optional', False)
+            ]
+        else:
+            unknown = [t for t in specific_tools if t not in self.external_tools]
+            if unknown:
+                known = ", ".join(sorted(self.external_tools))
+                for tool in unknown:
+                    self._console.error(f"Unknown tool: {tool}")
+                    installation_results["errors"].append(f"Unknown tool: {tool}")
+                self._console.indent(f"Known tools: {known}")
+                self._console.indent("Nothing was installed.")
+                installation_results["failed"].extend(unknown)
+                return installation_results
+            tools_to_install = list(specific_tools)
+
         config = self._load_config(symfluence_instance)
         data_dir, data_dir_reason = self._resolve_data_dir(config)
         install_base_dir = data_dir / "installs"
@@ -618,21 +658,11 @@ class ToolInstaller(BaseService):
         if not dry_run:
             install_base_dir.mkdir(parents=True, exist_ok=True)
 
-        # Determine which tools to install
-        if specific_tools is None:
-            # Install all non-optional tools by default
-            tools_to_install = [
-                name for name, info in self.external_tools.items()
-                if not info.get('optional', False)
-            ]
-        else:
-            tools_to_install = []
-            for tool in specific_tools:
-                if tool in self.external_tools:
-                    tools_to_install.append(tool)
-                else:
-                    self._console.warning(f"Unknown tool: {tool}")
-                    installation_results["errors"].append(f"Unknown tool: {tool}")
+        # --force / --branch / --git-hash apply to the tools the caller asked
+        # for, not to dependencies pulled in automatically: a SUMMA commit
+        # hash does not exist in the SUNDIALS repository, and forcing SUMMA
+        # must not wipe a working SUNDIALS on the way.
+        requested = set(tools_to_install)
 
         # Resolve dependencies and sort by install order
         tools_to_install = self._resolve_dependencies(tools_to_install)
@@ -643,27 +673,67 @@ class ToolInstaller(BaseService):
         for tool_name in tools_to_install:
             tool_info = self.external_tools[tool_name]
             self._console.newline()
-            self._console.info(f"[bold]{action} {tool_name.upper()}:[/bold]")
+            self._console.print(f"[bold]{action} {tool_name.upper()}:[/bold]")
             self._console.indent(tool_info.get("description", ""))
 
             tool_install_dir = install_base_dir / tool_info.get("install_dir", tool_name)
             repository_url = tool_info.get("repository")
-            branch = branch_override if branch_override else tool_info.get("branch")
+            is_requested = tool_name in requested
+            if not is_requested:
+                self._console.indent("(dependency of a requested tool)")
+            tool_force = force and is_requested
+            tool_branch_override = branch_override if is_requested else None
+            tool_git_hash = git_hash if is_requested else None
+            branch = tool_branch_override if tool_branch_override else tool_info.get("branch")
+            # Explicit CLI revisions take precedence over a tool's reproducible pin.
+            revision = tool_git_hash or (
+                None if tool_branch_override else tool_info.get("git_hash")
+            )
 
             try:
-                # Check if already exists
-                if tool_install_dir.exists() and not force:
-                    self._console.indent(f"Skipping - already exists at: {tool_install_dir}")
-                    self._console.indent("Use --force to reinstall")
-                    installation_results["skipped"].append(tool_name)
+                # Required tools must be usable before this one is touched: a
+                # dependency that failed (or whose directory merely exists)
+                # would otherwise be built against, and the existing install
+                # of this tool wiped for a build that cannot succeed.
+                unmet = self._unmet_requirement(
+                    tool_info, install_base_dir, installation_results, dry_run
+                )
+                if unmet:
+                    error_msg = f"{tool_name} requires {unmet}"
+                    self._console.error(error_msg)
+                    installation_results["errors"].append(error_msg)
+                    installation_results["failed"].append(tool_name)
                     continue
+
+                # Check if already installed. The directory alone proves
+                # nothing: it is created by the clone step, before the build
+                # runs, so a failed build (missing nf-config/gdal-config, ...)
+                # or a partial clone leaves behind a directory with no usable
+                # artifacts. Skipping on mere existence made a re-run after
+                # installing the missing prerequisites a silent no-op. Only
+                # skip when the tool verifies against its `verify_install`
+                # metadata; anything else is reinstalled from scratch.
+                reinstall_incomplete = False
+                if tool_install_dir.exists() and not tool_force:
+                    if self._verify_installation(tool_name, tool_info, tool_install_dir):
+                        self._console.indent(
+                            f"Skipping - already installed at: {tool_install_dir}"
+                        )
+                        self._console.indent("Use --force to reinstall")
+                        installation_results["skipped"].append(tool_name)
+                        continue
+                    self._console.warning(
+                        f"Existing installation at {tool_install_dir} is incomplete "
+                        "(verification failed) - reinstalling"
+                    )
+                    reinstall_incomplete = True
 
                 if dry_run:
                     self._console.indent(f"Would clone: {repository_url}")
                     if branch:
                         self._console.indent(f"Would checkout branch: {branch}")
-                    if git_hash:
-                        self._console.indent(f"Would checkout commit: {git_hash}")
+                    if revision:
+                        self._console.indent(f"Would checkout commit: {revision}")
                     self._console.indent(f"Target directory: {tool_install_dir}")
                     self._console.indent("Would run build commands:")
                     for cmd in tool_info.get("build_commands", []):
@@ -671,8 +741,10 @@ class ToolInstaller(BaseService):
                     installation_results["successful"].append(f"{tool_name} (dry run)")
                     continue
 
-                # Remove existing if force reinstall
-                if tool_install_dir.exists() and force:
+                # Remove existing if reinstalling (forced, or incomplete): git
+                # refuses to clone into a non-empty directory, so a rebuild
+                # has to start from a clean target either way.
+                if tool_install_dir.exists() and (tool_force or reinstall_incomplete):
                     self._console.indent(f"Removing existing installation: {tool_install_dir}")
                     # On Windows, git repos contain read-only pack files and
                     # may have broken symlinks/junctions (e.g. SUNDIALS docs).
@@ -697,7 +769,7 @@ class ToolInstaller(BaseService):
 
                 # Clone repository or create directory
                 if not self._clone_repository(
-                    repository_url, branch, tool_install_dir, git_hash=git_hash,
+                    repository_url, branch, tool_install_dir, git_hash=revision,
                     sparse_exclude=tool_info.get("sparse_exclude"),
                 ):
                     installation_results["failed"].append(tool_name)
@@ -717,27 +789,6 @@ class ToolInstaller(BaseService):
                     installation_results["errors"].append(
                         f"{tool_name}: missing system dependencies {missing_deps}"
                     )
-
-                # Check required tools
-                if tool_info.get("requires"):
-                    required_tools = tool_info.get("requires", [])
-                    missing_required_tool = False
-                    for req_tool in required_tools:
-                        req_tool_info = self.external_tools.get(req_tool, {})
-                        req_tool_dir = install_base_dir / req_tool_info.get(
-                            "install_dir", req_tool
-                        )
-                        if not req_tool_dir.exists():
-                            error_msg = (
-                                f"{tool_name} requires {req_tool} but it's not installed"
-                            )
-                            self._console.error(error_msg)
-                            installation_results["errors"].append(error_msg)
-                            installation_results["failed"].append(tool_name)
-                            missing_required_tool = True
-                            break
-                    if missing_required_tool:
-                        continue
 
                 # Run build commands
                 if tool_info.get("build_commands"):
@@ -765,6 +816,17 @@ class ToolInstaller(BaseService):
                         ]
                     if tool_name not in installation_results["failed"]:
                         installation_results["failed"].append(tool_name)
+                elif repository_url:
+                    if tool_git_hash:
+                        pinned_by: Optional[str] = "cli"
+                    elif revision:
+                        pinned_by = (tool_info.get("source_pin") or {}).get("pinned_by")
+                    else:
+                        pinned_by = None
+                    self._write_source_record(
+                        tool_name, tool_install_dir, repository_url, branch, revision,
+                        pinned_by=pinned_by,
+                    )
 
             except subprocess.CalledProcessError as e:
                 if repository_url:
@@ -829,6 +891,110 @@ class ToolInstaller(BaseService):
         assert last_exc is not None  # loop runs at least once
         raise last_exc
 
+    @staticmethod
+    def _git(
+        args: List[str], cwd: Path, env: Dict[str, str], **kw: Any,
+    ) -> subprocess.CompletedProcess:
+        """Run ``git <args>`` in *cwd*, raising on failure."""
+        return subprocess.run(
+            ["git", *args], capture_output=True, text=True, timeout=600,
+            cwd=str(cwd), env=env, check=True, **kw,
+        )
+
+    def _fetch_commit(
+        self,
+        repository_url: str,
+        git_hash: str,
+        branch: Optional[str],
+        target_dir: Path,
+        build_env: Dict[str, str],
+        attempts: int = 2,
+    ) -> None:
+        """Fetch *git_hash* into a new repository at *target_dir*, unchecked-out.
+
+        Tries a shallow fetch of the single commit first (GitHub, GitLab and
+        SourceForge all serve this); when the host refuses to fetch a commit
+        by SHA, falls back to a full clone and selects the commit from it.
+        Either way HEAD ends detached at *git_hash* with an ``origin`` remote,
+        so build steps that ``git fetch origin ...`` keep working.
+        """
+        last_exc: Optional[Exception] = None
+        # Hosts serve a commit by its full SHA only; an abbreviated
+        # --git-hash goes straight to the full clone.
+        if len(git_hash) != 40:
+            attempts = 0
+        for attempt in range(1, attempts + 1):
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                self._git(["init", "-q"], target_dir, build_env)
+                self._git(["remote", "add", "origin", repository_url], target_dir, build_env)
+                self._git(["fetch", "-q", "--depth", "1", "origin", git_hash],
+                          target_dir, build_env)
+                self._git(["update-ref", "--no-deref", "HEAD", git_hash], target_dir, build_env)
+                return
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+                last_exc = e
+                shutil.rmtree(target_dir, ignore_errors=True)
+                if attempt < attempts:
+                    time.sleep(attempt * 5)
+        if last_exc is not None:
+            self._console.indent(
+                f"Shallow fetch of {git_hash[:12]} failed ({last_exc}); "
+                "falling back to a full clone"
+            )
+        self._clone_with_retry(
+            ["git", "clone", "--no-checkout", *(["-b", branch] if branch else []),
+             repository_url, str(target_dir)],
+            build_env, target_dir,
+        )
+        # rev-parse also expands an abbreviated --git-hash given on the CLI.
+        commit = self._git(["rev-parse", "--verify", f"{git_hash}^{{commit}}"],
+                           target_dir, build_env).stdout.strip()
+        self._git(["update-ref", "--no-deref", "HEAD", commit], target_dir, build_env)
+
+    def _checkout_excluding(
+        self, target_dir: Path, sparse_exclude: List[str], build_env: Dict[str, str],
+    ) -> None:
+        """Materialise HEAD's tree into *target_dir* minus *sparse_exclude* paths.
+
+        Builds the index directly from HEAD's tree, dropping the excluded /
+        NTFS-illegal paths (t-route's ':' test fixtures) BEFORE they ever enter
+        the index. We cannot use read-tree/checkout: on Windows git they
+        validate path legality and abort. `git ls-tree` only reads git objects
+        (no filesystem validation), so it lists the illegal paths fine; we
+        filter them out, feed the survivors to `update-index --index-info`
+        (same line format) and materialise with checkout-index — git never
+        sees an illegal path.
+        """
+        lst = self._git(["ls-tree", "-r", "-z", "HEAD"], target_dir, build_env)
+        exclude_dirs = ["/" + raw.strip().strip("/") + "/" for raw in sparse_exclude]
+        _ntfs_illegal = set(':*?"<>|')
+        entries = [e for e in lst.stdout.split("\0") if e]
+        kept, dropped = [], 0
+        for e in entries:
+            # "<mode> <type> <sha>\t<path>"
+            path = e.split("\t", 1)[1] if "\t" in e else ""
+            if path and (any(d in ("/" + path + "/") for d in exclude_dirs)
+                         or (_ntfs_illegal & set(path))):
+                dropped += 1
+                continue
+            kept.append(e)
+        # NUL-separated index-info MUST be bytes; text-mode stdin can
+        # recode the separators / the ':' names on Windows.
+        ui = subprocess.run(
+            ["git", "update-index", "-z", "--index-info"],
+            input=("\0".join(kept) + "\0").encode("utf-8"),
+            capture_output=True, timeout=600,
+            cwd=str(target_dir), env=build_env,
+        )
+        if ui.returncode != 0:
+            raise subprocess.CalledProcessError(ui.returncode, ui.args, stderr=ui.stderr)
+        self._git(["checkout-index", "-a", "-f"], target_dir, build_env)
+        self._console.indent(
+            f"Excluded {dropped} path(s) with host-incompatible filenames "
+            "before checkout"
+        )
+
     def _clone_repository(
         self,
         repository_url: Optional[str],
@@ -844,7 +1010,9 @@ class ToolInstaller(BaseService):
             repository_url: URL of the repository to clone.
             branch: Branch to checkout. If None, uses default branch.
             target_dir: Target directory for the clone.
-            git_hash: If set, checkout this specific commit after cloning.
+            git_hash: If set, fetch and check out exactly this commit (a
+                tool's source pin, or ``--git-hash``); the branch is then
+                metadata only, used for a full-clone fallback.
             sparse_exclude: Repo-relative paths to exclude from checkout. Used to
                 skip files whose names are illegal on the host filesystem (e.g.
                 t-route's reservoir test fixtures use ``:`` timestamps that NTFS
@@ -857,95 +1025,38 @@ class ToolInstaller(BaseService):
         """
         if repository_url:
             self._console.indent(f"Cloning from: {repository_url}")
-            # Use shallow clone unless a specific commit hash is needed
-            shallow = git_hash is None
-            # Defer checkout when excluding paths so we can configure
-            # sparse-checkout before any working-tree files are written.
-            defer_checkout = bool(sparse_exclude)
-            clone_cmd = [
-                "git",
-                "clone",
-                *(["--depth", "1"] if shallow else []),
-                *(["--no-checkout"] if defer_checkout else []),
-                *(["-b", branch] if branch else []),
-                repository_url,
-                str(target_dir),
-            ]
-            if branch:
-                self._console.indent(f"Checking out branch: {branch}")
-
             build_env = self._get_clean_build_env()
 
-            def _git(args_, **kw):
-                return subprocess.run(
-                    ["git", *args_], capture_output=True, text=True, timeout=600,
-                    cwd=str(target_dir), env=build_env, check=True, **kw,
-                )
-
-            if defer_checkout:
-                # Clone WITHOUT the working tree (clone_cmd already carries
-                # --no-checkout when deferring), then drop the excluded /
-                # NTFS-illegal paths (t-route's ':' test fixtures) from the index
-                # and materialise the trimmed index — never letting git try to
-                # create the illegal names. update-index/checkout-index touch the
-                # index only, so the ':' names are harmless to them, but git
-                # READ-TREE and CHECKOUT both validate path legality on Windows
-                # and abort, so we avoid them on the excluded entries.
-                # Clone fetches the objects and sets HEAD but leaves the working
-                # tree (and, on every platform we've seen, the index) empty.
-                self._clone_with_retry(clone_cmd, build_env, target_dir)
-                # Build the index directly from HEAD's tree, dropping the excluded
-                # / NTFS-illegal paths BEFORE they ever enter the index. We cannot
-                # use read-tree/checkout: on Windows git they validate path
-                # legality and abort on t-route's ':' fixtures. `git ls-tree`
-                # only reads git objects (no filesystem validation), so it lists
-                # the illegal paths fine; we filter them out, then feed the
-                # survivors to `update-index --index-info` (same line format) and
-                # materialise with checkout-index — git never sees an illegal path.
-                lst = _git(["ls-tree", "-r", "-z", "HEAD"])
-                exclude_dirs = ["/" + raw.strip().strip("/") + "/" for raw in sparse_exclude]
-                _ntfs_illegal = set(':*?"<>|')
-                entries = [e for e in lst.stdout.split("\0") if e]
-                kept, dropped = [], 0
-                for e in entries:
-                    # "<mode> <type> <sha>\t<path>"
-                    path = e.split("\t", 1)[1] if "\t" in e else ""
-                    if path and (any(d in ("/" + path + "/") for d in exclude_dirs)
-                                 or (_ntfs_illegal & set(path))):
-                        dropped += 1
-                        continue
-                    kept.append(e)
-                # NUL-separated index-info MUST be bytes; text-mode stdin can
-                # recode the separators / the ':' names on Windows.
-                ui = subprocess.run(
-                    ["git", "update-index", "-z", "--index-info"],
-                    input=("\0".join(kept) + "\0").encode("utf-8"),
-                    capture_output=True, timeout=600,
-                    cwd=str(target_dir), env=build_env,
-                )
-                if ui.returncode != 0:
-                    raise subprocess.CalledProcessError(
-                        ui.returncode, ui.args, stderr=ui.stderr)
-                _git(["checkout-index", "-a", "-f"])
-                self._console.indent(
-                    f"Excluded {dropped} path(s) with host-incompatible filenames "
-                    "before checkout"
-                )
-            else:
-                self._clone_with_retry(clone_cmd, build_env, target_dir)
-            self._console.success("Clone successful")
-
-            # Checkout specific commit hash if requested
             if git_hash:
+                # Pinned build: fetch exactly that commit. HEAD is left
+                # detached at it with nothing checked out yet.
+                if branch:
+                    self._console.indent(f"Branch (metadata): {branch}")
                 self._console.indent(f"Checking out commit: {git_hash}")
-                subprocess.run(
-                    ["git", "checkout", git_hash],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                    cwd=str(target_dir),
-                    env=self._get_clean_build_env(),
-                )
+                self._fetch_commit(repository_url, git_hash, branch, target_dir, build_env)
+            else:
+                # Unpinned (an explicit --branch, or a recipe with no pin):
+                # shallow clone of the branch tip. Defer checkout when
+                # excluding paths so sparse filtering happens first.
+                clone_cmd = [
+                    "git",
+                    "clone",
+                    "--depth", "1",
+                    *(["--no-checkout"] if sparse_exclude else []),
+                    *(["-b", branch] if branch else []),
+                    repository_url,
+                    str(target_dir),
+                ]
+                if branch:
+                    self._console.indent(f"Checking out branch: {branch}")
+                self._clone_with_retry(clone_cmd, build_env, target_dir)
+
+            if sparse_exclude:
+                self._checkout_excluding(target_dir, sparse_exclude, build_env)
+            elif git_hash:
+                self._git(["reset", "-q", "--hard", "HEAD"], target_dir, build_env)
+            self._console.success("Clone successful")
+            if git_hash:
                 self._console.success(f"Checked out {git_hash}")
         else:
             self._console.indent("Creating installation directory")
@@ -1134,6 +1245,39 @@ class ToolInstaller(BaseService):
             self._console.warning(f"Verification error: {str(e)}")
             return False
 
+    def _unmet_requirement(
+        self,
+        tool_info: Dict[str, Any],
+        install_base_dir: Path,
+        results: Dict[str, Any],
+        dry_run: bool,
+    ) -> Optional[str]:
+        """Describe the first ``requires`` entry that is not usable, or None.
+
+        A requirement is met only when it *verifies* (``verify_install``
+        metadata), not when its directory exists: the clone step creates the
+        directory before the build runs, so a failed build leaves one behind.
+        A requirement that failed earlier in this run is unmet by definition.
+        During a dry run a requirement planned earlier in the same run counts
+        as met.
+        """
+        for req_tool in tool_info.get("requires") or []:
+            if req_tool in results["failed"]:
+                return f"{req_tool}, which failed to install"
+            if req_tool in results["successful"] or req_tool in results["skipped"]:
+                continue  # installed or verified earlier in this run
+            if dry_run and f"{req_tool} (dry run)" in results["successful"]:
+                continue
+            req_info = self.external_tools.get(req_tool)
+            if req_info is None:
+                return f"{req_tool}, which is not a known tool"
+            req_dir = install_base_dir / req_info.get("install_dir", req_tool)
+            if not req_dir.exists():
+                return f"{req_tool} but it's not installed"
+            if not self._verify_installation(req_tool, req_info, req_dir):
+                return f"{req_tool}, whose installation at {req_dir} does not verify"
+        return None
+
     def _resolve_dependencies(self, tools: List[str]) -> List[str]:
         """
         Resolve dependencies between tools and return sorted list.
@@ -1167,9 +1311,17 @@ class ToolInstaller(BaseService):
         Returns:
             List of missing dependencies.
         """
+        from .system_deps import which_with_scripts
+
+        # Probe against the augmented build environment PATH (which includes
+        # the MSYS2/conda toolchain dirs the build itself will see), and use
+        # a PATHEXT-tolerant lookup: on Windows plain shutil.which misses
+        # extensionless shell-script wrappers such as MSYS2's gdal-config,
+        # geos-config, and nf-config.
+        build_path = self._get_clean_build_env().get("PATH", "")
         missing_deps = []
         for dep in dependencies:
-            if not shutil.which(dep):
+            if not which_with_scripts(dep, path=build_path):
                 missing_deps.append(dep)
         return missing_deps
 
@@ -1202,6 +1354,60 @@ class ToolInstaller(BaseService):
             self._console.error("Errors encountered:")
             for error in results["errors"]:
                 self._console.indent(f"- {error}")
+
+    SOURCE_RECORD = ".symfluence_source.json"
+
+    def _write_source_record(
+        self,
+        tool_name: str,
+        tool_dir: Path,
+        repository_url: str,
+        branch: Optional[str],
+        pinned_commit: Optional[str],
+        pinned_by: Optional[str] = None,
+    ) -> None:
+        """Write ``.symfluence_source.json`` describing what *tool_dir* was built from.
+
+        Read back by the install manifest (``toolchain.json``) and by run
+        provenance, which finds it by walking up from an executable's path.
+        ``commit`` is the checkout HEAD *after* the build, so a ``--patched``
+        build that moves to its patch base reports that base, and
+        ``tracked_changes`` says whether tracked files differ from it (patches
+        applied, or a build that edits sources in place).
+        """
+        import json
+        from datetime import datetime, timezone
+
+        record: Dict[str, Any] = {
+            "tool": tool_name,
+            "repository": repository_url,
+            "ref": branch,
+            "pinned_commit": pinned_commit,
+            "pinned_by": pinned_by,
+            "commit": None,
+            "tracked_changes": None,
+            "patched": bool(getattr(self, "_patched", False)),
+            "installed_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        if (tool_dir / ".git").exists():
+            env = self._get_clean_build_env()
+            try:
+                record["commit"] = self._git(
+                    ["rev-parse", "HEAD"], tool_dir, env).stdout.strip() or None
+                diff = subprocess.run(
+                    ["git", "diff", "--quiet", "HEAD", "--"], cwd=str(tool_dir),
+                    env=env, capture_output=True, timeout=60,
+                )
+                record["tracked_changes"] = diff.returncode == 1
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+                pass
+        if record["commit"] is None:
+            record["commit"] = pinned_commit
+        try:
+            (tool_dir / self.SOURCE_RECORD).write_text(
+                json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        except OSError as e:
+            self._console.warning(f"Could not write source record for {tool_name}: {e}")
 
     def _generate_toolchain_metadata(self, install_base_dir: Path) -> None:
         """
@@ -1291,6 +1497,17 @@ class ToolInstaller(BaseService):
             if not tool_dir.exists():
                 continue
             entry: Dict[str, Any] = {"installed": True}
+            pin = info.get("source_pin") or {}
+            if info.get("repository"):
+                entry["repository"] = info["repository"]
+                entry["ref"] = pin.get("ref", info.get("branch"))
+                entry["pinned_commit"] = info.get("git_hash")
+            record_path = tool_dir / self.SOURCE_RECORD
+            if record_path.is_file():
+                try:
+                    entry["source"] = json.loads(record_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
             git_dir = tool_dir / ".git"
             if git_dir.exists():
                 try:

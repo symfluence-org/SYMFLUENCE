@@ -21,13 +21,16 @@ import numpy as np
 import xarray as xr
 
 from symfluence.core.exceptions import FileOperationError, ModelExecutionError, symfluence_error_handler
+from symfluence.core.logging_utils import log_once
+from symfluence.core.modeling.base import BaseModelRunner
+from symfluence.core.modeling.execution import SpatialOrchestrator
+from symfluence.core.modeling.mixins import OutputConverterMixin, SpatialModeDetectionMixin
+from symfluence.core.modeling.spatial_modes import SpatialMode
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
 
-from ..base import BaseModelRunner
-from ..execution import SpatialOrchestrator
-from ..mixins import OutputConverterMixin, SpatialModeDetectionMixin
 from ..mizuroute.mixins import MizuRouteConfigMixin
-from ..spatial_modes import SpatialMode
+from .elevation_band_manager import read_band_parameters
 from .subcatchment_processor import SubcatchmentProcessor
 
 
@@ -120,6 +123,11 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
         """Set up FUSE-specific paths."""
         self.setup_dir = self.project_dir / "settings" / "FUSE"
         self.forcing_fuse_path = self.project_forcing_dir / 'FUSE_input'
+        # Shared FORCING_CORRECTION: corrected copies written before the run
+        from .forcing_correction import corrected_forcing_dir
+        corrected = corrected_forcing_dir(self.config, self.project_forcing_dir)
+        if corrected is not None:
+            self.forcing_fuse_path = corrected
 
         # FUSE executable path (installation dir + exe name)
         self.fuse_exe = self.get_model_executable(
@@ -186,7 +194,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
         """FUSE-specific override: default to q_routed instead of SUMMA's averageRoutedRunoff."""
         var = self._get_config_value(
             lambda: self.config.model.mizuroute.routing_var,
-            default='q_routed'
+            dict_key='SETTINGS_MIZU_ROUTING_VAR',
         )
         if var in ('default', None, '', 'averageRoutedRunoff'):
             return 'q_routed'
@@ -210,7 +218,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
 
         ds_renamed = ds_loaded.rename({actual_var: target_var})
         ds_renamed.to_netcdf(file_path)
-        self.logger.info(f"Renamed FUSE variable {actual_var} → {target_var} for mizuRoute")
+        self.logger.debug(f"Renamed FUSE variable {actual_var} → {target_var} for mizuRoute")
 
     def _convert_routing_units_for_mizuroute(self, dataset: xr.Dataset) -> bool:
         """Convert routed runoff units from mm/day to m/s when required."""
@@ -220,7 +228,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
 
         fuse_timestep = int(self._get_config_value(
             lambda: self.config.model.fuse.output_timestep_seconds,
-            default=86400
+            dict_key='FUSE_OUTPUT_TIMESTEP_SECONDS',
         ))
         conversion_factor = 1.0 / (1000.0 * fuse_timestep)
         dataset[routing_var] = dataset[routing_var] * conversion_factor
@@ -244,7 +252,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
         fuse_id = self._get_fuse_file_id()
         domain = self.domain_name
 
-        fuse_out_dir = self.project_dir / "simulations" / experiment_id / "FUSE"
+        fuse_out_dir = self.get_simulation_dir('FUSE', experiment_id)
 
         # Find FUSE output file
         target = next((path for path in self._fuse_output_candidates(fuse_out_dir, fuse_id) if path.exists()), None)
@@ -311,7 +319,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
         def_file = fuse_out_dir / f"{domain}_{fuse_id}_runs_def.nc"
         if target != def_file and not def_file.exists():
             shutil.copy2(target, def_file)
-            self.logger.info(f"Created runs_def file: {def_file}")
+            self.logger.debug(f"Created runs_def file: {def_file}")
 
     def run_fuse(self) -> Optional[Path]:
         """
@@ -368,7 +376,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
         """
         routing_integration = self._get_config_value(
             lambda: self.config.model.fuse.routing_integration,
-            default='default'
+            dict_key='FUSE_ROUTING_INTEGRATION',
         )
 
         # When FUSE_ROUTING_INTEGRATION is 'default', infer from ROUTING_MODEL
@@ -508,17 +516,21 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
 
             env = self._build_fuse_env()
 
+            timeout = self._get_config_value(lambda: self.config.model.fuse.timeout, dict_key='FUSE_TIMEOUT')
+
             with open(log_file, 'w', encoding='utf-8', errors='replace') as f:
-                result = subprocess.run(
+                result = run_subprocess(
                     command,
                     check=True,
+                    stdin=subprocess.DEVNULL,
                     stdout=f,
                     stderr=subprocess.STDOUT,
                     text=True,
                     encoding='utf-8',
                     errors='replace',
                     cwd=str(self.setup_dir),
-                    env=env
+                    env=env,
+                    timeout=timeout,
                 )
 
             if result.returncode == 0:
@@ -527,9 +539,14 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
                     try:
                         log_content = log_file.read_text(encoding='utf-8', errors='replace')
                         if 'NetCDF:' in log_content:
-                            nc_lines = [l.strip() for l in log_content.splitlines() if 'NetCDF:' in l]
-                            self.logger.error(
-                                f"FUSE NetCDF error (exit code 0): {'; '.join(nc_lines[:3])}"
+                            nc_first = next(
+                                (l.strip() for l in log_content.splitlines() if 'NetCDF:' in l), ''
+                            )
+                            log_once(
+                                self.logger, logging.ERROR,
+                                f"fuse-distributed-netcdf:{nc_first}",
+                                f"FUSE NetCDF error (exit code 0): {nc_first}; "
+                                f"full output: {log_file}",
                             )
                             # If run_def failed with NC error, retry with run_pre
                             if mode == 'run_def' and para_def_path.exists():
@@ -537,13 +554,14 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
                                 return self._execute_fuse_distributed()
                             return False
                         if 'STOP' in log_content:
-                            stop_lines = [
-                                line.strip() for line in log_content.splitlines()
-                                if 'STOP' in line
-                            ]
-                            self.logger.error(
-                                f"FUSE log contains STOP statement(s) indicating Fortran-level failure: "
-                                f"{'; '.join(stop_lines[:5])}"
+                            stop_first = next(
+                                (line.strip() for line in log_content.splitlines() if 'STOP' in line), ''
+                            )
+                            log_once(
+                                self.logger, logging.ERROR,
+                                f"fuse-distributed-stop:{stop_first}",
+                                f"FUSE Fortran STOP (exit code 0): {stop_first}; "
+                                f"full output: {log_file}",
                             )
                             return False
                     except OSError:
@@ -554,6 +572,17 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
                 self.logger.error(f"FUSE failed with return code {result.returncode}")
                 return False
 
+        except subprocess.TimeoutExpired as e:
+            # subprocess.run has already killed the child. Without this the
+            # workflow blocks forever on a wedged binary: observed on Windows
+            # as fuse.exe sitting at 0% CPU for 37h after writing only the
+            # output NetCDF header, holding its run slot the whole time.
+            self.logger.error(
+                f"FUSE exceeded its {e.timeout:.0f}s timeout and was killed "
+                f"(log: {log_file}). Raise FUSE_TIMEOUT if this domain is "
+                f"legitimately slower than that."
+            )
+            return False
         except subprocess.CalledProcessError as e:
             self.logger.error(f"FUSE execution failed: {str(e)}")
             return False
@@ -630,7 +659,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
         # before crashing, so the file may exist but contain no time steps)
         best_needs_copy = not best_file.exists() or best_file.stat().st_size < 1024
         if source_file and best_needs_copy:
-            self.logger.info(f"Copying {source_file.name} to {best_file.name} for compatibility")
+            self.logger.debug(f"Copying {source_file.name} to {best_file.name} for compatibility")
             shutil.copy2(source_file, best_file)
 
         return best_file if best_file.exists() else (source_file or def_file)
@@ -683,7 +712,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
             # 1) Locate the FUSE output that the control file points to
             #    Control uses: <fname_qsim> DOMAIN_EXPERIMENT_runs_def.nc
             #    Prefer runs_def; fall back to runs_best if needed.
-            out_dir = self.project_dir / "simulations" / self.experiment_id / "FUSE"
+            out_dir = self.get_simulation_dir('FUSE')
             fuse_id = self._get_fuse_file_id()
             base = f"{self.domain_name}_{fuse_id}"
             candidates = [
@@ -704,7 +733,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
             #    back to _runs_def.nc since that's what the control file names.
             write_target = out_dir / f"{base}_runs_def.nc"
             mizu_ds.to_netcdf(write_target, format="NETCDF4")
-            self.logger.info(f"Converted FUSE output → mizuRoute format: {write_target}")
+            self.logger.debug(f"Converted FUSE output → mizuRoute format: {write_target}")
             return True
 
         except (FileNotFoundError, OSError, ValueError, KeyError) as e:
@@ -828,7 +857,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
             # Also check optimization target from config
             optimization_target = self._get_config_value(
                 lambda: self.config.optimization.target,
-                default='streamflow'
+                dict_key='OPTIMIZATION_TARGET',
             )
             if optimization_target in ['swe', 'sca', 'snow_depth', 'snow']:
                 return True
@@ -840,7 +869,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
             # Fall back to checking config
             optimization_target = self._get_config_value(
                 lambda: self.config.optimization.target,
-                default='streamflow'
+                dict_key='OPTIMIZATION_TARGET',
             )
             return optimization_target in ['swe', 'sca', 'snow_depth', 'snow']
 
@@ -854,12 +883,20 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
             if default_params.exists():
                 # Use module-level shutil import (already imported at top of file)
                 shutil.copy2(default_params, best_params)
-                self.logger.info("Copied default parameters to best parameters file for snow optimization")
+                self.logger.debug("Copied default parameters to best parameters file for snow optimization")
             else:
                 self.logger.warning("Default parameter file not found - snow optimization may fail")
 
         except Exception as e:  # noqa: BLE001 — model execution resilience
             self.logger.error(f"Error copying default to best parameters: {str(e)}", exc_info=True)
+
+    def _forcing_elevation(self, bands: Dict[str, Any]) -> float:
+        """Z_FORCING: ``FUSE_FORCING_ELEVATION`` when set, else the bands' mean elevation."""
+        configured = self._get_config_value(
+            lambda: self.config.model.fuse.forcing_elevation if self.config.model and self.config.model.fuse else None,
+            default=None,
+        )
+        return float(configured) if configured is not None else float(bands['z_forcing'])
 
     def _add_elevation_params_to_constraints(self) -> bool:
         """
@@ -883,11 +920,13 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
                 self.logger.warning(f"Elevation bands file not found: {elev_bands_path}")
                 return False
 
-            with xr.open_dataset(elev_bands_path) as eb_ds:
-                n_bands = eb_ds.sizes.get('elevation_band', 1)
-                mean_elevs = eb_ds['mean_elev'].values.flatten()
-                area_fracs = eb_ds['area_frac'].values.flatten()
-                z_forcing = float(np.sum(mean_elevs * area_fracs))
+            # Per-band values of the (first) spatial unit; Z_FORCING is the
+            # area-weighted mean elevation
+            bands = read_band_parameters(elev_bands_path)
+            n_bands = bands['n_bands']
+            mean_elevs = bands['mean_elev']
+            area_fracs = bands['area_frac']
+            z_forcing = self._forcing_elevation(bands)
 
             # Find constraints file
             constraints_file = self.setup_dir / 'fuse_zConstraints_snow.txt'
@@ -949,7 +988,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
             with open(constraints_file, 'w', encoding='utf-8') as f:
                 f.writelines(lines)
 
-            self.logger.info(f"Added elevation params to constraints: N_BANDS={n_bands}, "
+            self.logger.debug(f"Added elevation params to constraints: N_BANDS={n_bands}, "
                            f"Z_FORCING={z_forcing:.1f}, Z_MID01={mean_elevs[0]:.1f}, AF01={area_fracs[0]:.3f}")
             return True
 
@@ -988,13 +1027,13 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
                 self.logger.warning(f"Elevation bands file not found: {elev_bands_path}")
                 return False
 
-            with xr.open_dataset(elev_bands_path) as eb_ds:
-                n_bands = eb_ds.sizes.get('elevation_band', 1)
-                mean_elevs = eb_ds['mean_elev'].values.flatten()
-                area_fracs = eb_ds['area_frac'].values.flatten()
-
-                # Calculate Z_FORCING as area-weighted mean elevation
-                z_forcing = float(np.sum(mean_elevs * area_fracs))
+            # Per-band values of the (first) spatial unit; Z_FORCING is the
+            # area-weighted mean elevation
+            bands = read_band_parameters(elev_bands_path)
+            n_bands = bands['n_bands']
+            mean_elevs = bands['mean_elev']
+            area_fracs = bands['area_frac']
+            z_forcing = self._forcing_elevation(bands)
 
             # Update para_def.nc with correct elevation band parameters
             with xr.open_dataset(para_def_path) as ds:
@@ -1010,32 +1049,34 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
                         f"para_def.nc has empty par dimension (0 records). "
                         f"Initializing with default values for {len(ds.data_vars)} variables."
                     )
+                    from symfluence.core.calibration.parameters.parameter_bounds_registry import get_fuse_bounds
                     from symfluence.models.fuse.calibration.parameter_application import parse_fuse_constraints_defaults
-                    from symfluence.optimization.core.parameter_bounds_registry import get_fuse_bounds
                     bounds = get_fuse_bounds()
 
                     # Read defaults from FUSE constraints file (authoritative source)
                     constraints_path = self.forcing_fuse_path.parent.parent / 'settings' / 'FUSE' / 'fuse_zConstraints_snow.txt'
                     constraint_defaults = parse_fuse_constraints_defaults(constraints_path)
                     if constraint_defaults:
-                        self.logger.info(f"Loaded {len(constraint_defaults)} defaults from constraints file")
+                        self.logger.debug(f"Loaded {len(constraint_defaults)} defaults from constraints file")
 
                     for var in ds.data_vars:
-                        if var in constraint_defaults:
-                            default_val = constraint_defaults[var]
-                        elif var in bounds:
-                            default_val = (bounds[var]['min'] + bounds[var]['max']) / 2.0
+                        var_name = str(var)
+                        if var_name in constraint_defaults:
+                            default_val = constraint_defaults[var_name]
+                        elif var_name in bounds:
+                            default_val = (bounds[var_name]['min'] + bounds[var_name]['max']) / 2.0
                         else:
                             default_val = 0.0
-                        ds_dict[var] = np.array([default_val])
+                        ds_dict[var_name] = np.array([default_val])
                 else:
                     # Normal case: keep only first parameter set
                     for var in ds.data_vars:
                         vals = ds[var].values
+                        var_name = str(var)
                         if vals.ndim > 0 and len(vals) > 0:
-                            ds_dict[var] = np.array([vals[0]])
+                            ds_dict[var_name] = np.array([vals[0]])
                         else:
-                            ds_dict[var] = np.array([0.0])
+                            ds_dict[var_name] = np.array([0.0])
 
             # Update the elevation band parameters
             ds_dict['N_BANDS'] = np.array([float(n_bands)])
@@ -1077,7 +1118,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
             from symfluence.models.fuse.calibration.parameter_application import compute_derived_parameters
             compute_derived_parameters(para_def_path, self.logger)
 
-            self.logger.info(
+            self.logger.debug(
                 f"Fixed para_def.nc: N_BANDS={n_bands}, Z_FORCING={z_forcing:.1f}, "
                 f"MAXTENS_1={maxwatr_1 * fracten:.1f}, MAXFREE_1={maxwatr_1 * (1.0 - fracten):.1f}"
             )
@@ -1112,11 +1153,13 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
                 self.logger.warning(f"Elevation bands file not found: {elev_bands_path}")
                 return False
 
-            with xr.open_dataset(elev_bands_path) as eb_ds:
-                n_bands = eb_ds.sizes.get('elevation_band', 1)
-                mean_elevs = eb_ds['mean_elev'].values.flatten()
-                area_fracs = eb_ds['area_frac'].values.flatten()
-                z_forcing = float(np.sum(mean_elevs * area_fracs))
+            # Per-band values of the (first) spatial unit; Z_FORCING is the
+            # area-weighted mean elevation
+            bands = read_band_parameters(elev_bands_path)
+            n_bands = bands['n_bands']
+            mean_elevs = bands['mean_elev']
+            area_fracs = bands['area_frac']
+            z_forcing = self._forcing_elevation(bands)
 
             # Update para_sce.nc with correct elevation band parameters
             # Need to handle the 'par' dimension which may have multiple parameter sets
@@ -1146,7 +1189,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
             )
             new_ds.to_netcdf(para_sce_path, mode='w')
 
-            self.logger.info(f"Fixed elevation band params in para_sce.nc: N_BANDS={n_bands}, "
+            self.logger.debug(f"Fixed elevation band params in para_sce.nc: N_BANDS={n_bands}, "
                            f"Z_FORCING={z_forcing:.1f}, Z_MID01={mean_elevs[0]:.1f}, AF01={area_fracs[0]:.3f}")
             return True
 
@@ -1167,7 +1210,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
         try:
             fuse_fm = self._get_config_value(
                 lambda: self.config.model.fuse.filemanager,
-                default='fm_catch.txt'
+                dict_key='SETTINGS_FUSE_FILEMANAGER',
             )
             if fuse_fm == 'default':
                 fuse_fm = 'fm_catch.txt'
@@ -1226,7 +1269,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
             with open(fm_path, 'w', encoding='utf-8') as f:
                 f.writelines(updated_lines)
 
-            self.logger.info(
+            self.logger.debug(
                 f"Updated file manager ({fm_path.name}): "
                 f"OUTPUT_PATH={output_path}, INPUT_PATH={input_path_str}, "
                 f"FMODEL_ID={fuse_id}, M_DECISIONS={decisions_file}"
@@ -1259,7 +1302,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
                         patched.append(ln)
                 with open(fm_path, 'w', encoding='utf-8') as f:
                     f.writelines(patched)
-                self.logger.info("Brute-force path replacement applied to file manager")
+                self.logger.debug("Brute-force path replacement applied to file manager")
 
             return True
 
@@ -1296,7 +1339,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
         # Construct command
         fuse_fm = self._get_config_value(
             lambda: self.config.model.fuse.filemanager,
-            default='fm_catch.txt'
+            dict_key='SETTINGS_FUSE_FILEMANAGER',
         )
         if fuse_fm == 'default':
             fuse_fm = 'fm_catch.txt'
@@ -1324,9 +1367,10 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
                 log_file,
                 cwd=self.setup_dir,  # Run from settings directory where input_info.txt lives
                 check=False,  # Don't raise, we'll return boolean
-                success_message="FUSE execution completed"
+                success_message="FUSE execution completed",
+                timeout=self._get_config_value(lambda: self.config.model.fuse.timeout, dict_key='FUSE_TIMEOUT'),
             )
-            self.logger.info(f"FUSE return code: {result.return_code}")
+            self.logger.debug(f"FUSE return code: {result.return_code}")
 
             # Check log for silent failures (FUSE returns exit 0 on Fortran STOP
             # and NetCDF errors on macOS)
@@ -1334,22 +1378,33 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
                 try:
                     log_content = log_file.read_text(encoding='utf-8', errors='replace')
                     if 'NetCDF:' in log_content:
-                        nc_lines = [l.strip() for l in log_content.splitlines() if 'NetCDF:' in l]
-                        self.logger.error(
-                            f"FUSE NetCDF error (exit code 0): {'; '.join(nc_lines[:3])}"
+                        nc_first = next(
+                            (l.strip() for l in log_content.splitlines() if 'NetCDF:' in l), ''
+                        )
+                        log_once(
+                            self.logger, logging.ERROR,
+                            f"fuse-netcdf:{nc_first}",
+                            f"FUSE NetCDF error (exit code 0): {nc_first}; "
+                            f"full output: {log_file}",
                         )
                         return False
                     # Check for Fortran STOP statements. Exclude SCE's normal
                     # completion messages ("SEARCH WAS STOPPED AT", "KSTOP")
                     # which contain STOP as a substring but are not errors.
                     import re
-                    stop_lines = [
-                        l.strip() for l in log_content.splitlines()
-                        if re.search(r'\bSTOP\b', l) and 'STOPPED' not in l and 'KSTOP' not in l
-                    ]
-                    if stop_lines:
-                        self.logger.error(
-                            f"FUSE Fortran STOP (exit code 0): {'; '.join(stop_lines[:3])}"
+                    stop_first = next(
+                        (
+                            l.strip() for l in log_content.splitlines()
+                            if re.search(r'\bSTOP\b', l) and 'STOPPED' not in l and 'KSTOP' not in l
+                        ),
+                        None,
+                    )
+                    if stop_first is not None:
+                        log_once(
+                            self.logger, logging.ERROR,
+                            f"fuse-stop:{stop_first}",
+                            f"FUSE Fortran STOP (exit code 0): {stop_first}; "
+                            f"full output: {log_file}",
                         )
                         return False
                 except OSError:
@@ -1357,6 +1412,13 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
 
             return result.success
 
+        except subprocess.TimeoutExpired as e:
+            self.logger.error(
+                f"FUSE exceeded its {e.timeout:.0f}s timeout and was killed "
+                f"(log: {log_file}). Raise FUSE_TIMEOUT if this domain is "
+                f"legitimately slower than that."
+            )
+            return False
         except subprocess.CalledProcessError as e:
             self.logger.error(f"FUSE execution failed with error: {str(e)}")
             return False
@@ -1395,7 +1457,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
                 # Save processed output
                 processed_file = self.output_path / f"{self.experiment_id}_states.nc"
                 ds.to_netcdf(processed_file)
-                self.logger.info(f"Processed state variables saved to: {processed_file}")
+                self.logger.debug(f"Processed state variables saved to: {processed_file}")
 
 
     def _recover_para_def_from_cwd(self, fuse_id: str, expected_path: Path) -> Path:
@@ -1463,7 +1525,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
         try:
             # Check if this is a snow optimization case
             if self._is_snow_optimization():
-                self.logger.info("Snow optimization detected - copying default to best parameters")
+                self.logger.debug("Snow optimization detected - copying default to best parameters")
                 self._copy_default_to_best_params()
 
             fuse_id = self._get_fuse_file_id()
@@ -1506,7 +1568,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
             # Check if FUSE internal calibration should run (independent of external optimization)
             run_internal_calibration = self._get_config_value(
                 lambda: self.config.model.fuse.run_internal_calibration,
-                default=True
+                dict_key='FUSE_RUN_INTERNAL_CALIBRATION',
             )
 
             if run_internal_calibration:
@@ -1549,7 +1611,7 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
 
     def backup_run_files(self):
         """Backup important run files for reproducibility."""
-        self.logger.info("Backing up run files")
+        self.logger.debug("Backing up run files")
 
         backup_dir = self.output_path / 'run_settings'
         backup_dir.mkdir(exist_ok=True)
@@ -1563,4 +1625,4 @@ class FUSERunner(BaseModelRunner, SpatialOrchestrator, OutputConverterMixin, Miz
         for file in files_to_backup:
             if file.exists():
                 shutil.copy2(file, backup_dir / file.name)
-                self.logger.info(f"Backed up {file.name}")
+                self.logger.debug(f"Backed up {file.name}")

@@ -13,8 +13,8 @@ import logging
 from pathlib import Path
 from typing import Any, Dict
 
+from symfluence.core.calibration.workers.base_worker import BaseWorker, run_worker_task
 from symfluence.core.registries import R
-from symfluence.optimization.workers.base_worker import BaseWorker, WorkerTask
 
 logger = logging.getLogger(__name__)
 
@@ -151,37 +151,12 @@ class ParFlowWorker(BaseWorker):
         config: Dict[str, Any],
         **kwargs,
     ) -> Dict[str, Any]:
-        """Calculate performance metrics from ParFlow output.
-
-        Extracts overland flow + subsurface drainage and compares
-        against observed streamflow using KGE, NSE, RMSE.
-        """
-        try:
-            from .targets import ParFlowStreamflowTarget
-
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-            domain_name = config.get('DOMAIN_NAME')
-            project_dir = data_dir / f"domain_{domain_name}"
-
-            # Pass settings_dir so target can read routing_params.json
-            settings_dir = kwargs.get('settings_dir')
-            target = ParFlowStreamflowTarget(
-                config, project_dir, self.logger,
-                settings_dir=settings_dir,
-            )
-            metrics = target.calculate_metrics(output_dir, calibration_only=True)
-
-            if metrics:
-                return metrics
-            else:
-                self.logger.warning("ParFlow target returned empty metrics")
-                return {'kge': self.penalty_score}
-
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error calculating ParFlow metrics: {e}", exc_info=True)
-            import traceback
-            self.logger.debug(traceback.format_exc())
-            return {'kge': self.penalty_score}
+        """Calculate performance metrics from ParFlow output via ParFlowStreamflowTarget."""
+        from .targets import ParFlowStreamflowTarget
+        return self.calculate_metrics_via_target(
+            ParFlowStreamflowTarget, output_dir, config,
+            label='ParFlow', settings_dir=kwargs.get('settings_dir'),
+        )
 
     @staticmethod
     def evaluate_worker_function(task_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -190,8 +165,10 @@ class ParFlowWorker(BaseWorker):
 
 
 def _evaluate_parflow_parameters_worker(task_data: Dict[str, Any]) -> Dict[str, Any]:
-    """Module-level worker function for MPI execution."""
-    worker = ParFlowWorker(config=task_data.get('config'))
-    task = WorkerTask.from_legacy_dict(task_data)
-    result = worker.evaluate(task)
-    return result.to_legacy_dict()
+    """Module-level worker function for MPI execution (delegates to ``run_worker_task``)."""
+    return run_worker_task(
+        ParFlowWorker,
+        task_data,
+        isolate=False,
+        catch_exceptions=False,
+    )

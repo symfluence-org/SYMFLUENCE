@@ -11,6 +11,7 @@ from __future__ import annotations
 import gc
 import logging
 import shutil
+import uuid
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -29,16 +30,10 @@ def _create_easymore_instance():
     from contextlib import redirect_stdout
     from io import StringIO
 
-    import easymore
-
     captured_output = StringIO()
     with redirect_stdout(captured_output):
-        if hasattr(easymore, "Easymore"):
-            instance = easymore.Easymore()
-        elif hasattr(easymore, "easymore"):
-            instance = easymore.easymore()
-        else:
-            raise AttributeError("easymore module does not expose an Easymore class")
+        from ..easymore_compat import NativePointEasymore
+        instance = NativePointEasymore()
     return instance
 
 
@@ -139,6 +134,11 @@ class RemappingWeightGenerator(ConfigMixin):
         grid's cell count. On any read error, return False (regenerate = safe).
         """
         try:
+            from .grid_identity import grid_signature, read_manifest
+            manifest = read_manifest(remap_file)
+            if manifest:
+                return grid_signature(sample_forcing_file, manifest['coordinate_names']) == manifest['grid_signature']
+
             import pandas as pd
 
             w = pd.read_csv(remap_file)
@@ -200,8 +200,8 @@ class RemappingWeightGenerator(ConfigMixin):
             Path to the remapping CSV file
         """
         # Ensure shapefiles are in WGS84
-        source_shp_wgs84 = self.shapefile_processor.ensure_wgs84(source_shp_path, "_wgs84")
-        target_result = self.shapefile_processor.ensure_wgs84(target_shp_path, "_wgs84")
+        source_shp_wgs84 = self.shapefile_processor.ensure_wgs84(source_shp_path, "_wgs84", is_target=False)
+        target_result = self.shapefile_processor.ensure_wgs84(target_shp_path, "_wgs84", is_target=True)
 
         if isinstance(target_result, tuple):
             target_shp_wgs84, actual_hru_field = target_result
@@ -241,12 +241,18 @@ class RemappingWeightGenerator(ConfigMixin):
 
         self.logger.debug("Creating remapping weights...")
 
-        temp_dir = resolve_data_subdir(self.project_dir, 'forcing') / 'temp_easymore_weights'
+        # Per-invocation scratch dir. A fixed name is shared by concurrent
+        # workflows on the same domain, and the ``finally`` below rmtree's it —
+        # one workflow would delete another's working files mid-run.
+        temp_dir = (
+            resolve_data_subdir(self.project_dir, 'forcing')
+            / f'temp_easymore_weights_{uuid.uuid4().hex[:8]}'
+        )
         temp_dir.mkdir(parents=True, exist_ok=True)
 
         try:
             # Handle longitude alignment
-            target_shp_for_easymore, disable_lon_correction = self._align_longitudes(
+            source_shp_wgs84, target_shp_for_easymore, disable_lon_correction = self._align_longitudes(
                 source_shp_wgs84, target_shp_wgs84, temp_dir
             )
 
@@ -279,46 +285,73 @@ class RemappingWeightGenerator(ConfigMixin):
         source_shp_wgs84: Path,
         target_shp_wgs84: Path,
         temp_dir: Path
-    ) -> Tuple[Path, bool]:
-        """Align target longitudes to 0-360 if source uses that frame."""
-        target_shp_for_easymore = target_shp_wgs84
-        disable_lon_correction = False
+    ) -> Tuple[Path, Path, bool]:
+        """Put source and target polygons in the same longitude frame.
 
-        try:
-            source_gdf = gpd.read_file(source_shp_wgs84)
-            source_lon_field = self._get_config_value(lambda: self.config.forcing.shape_lon_name, dict_key='FORCING_SHAPE_LON_NAME')
+        Only acts when the SOURCE grid is in the 0-360 frame:
 
-            if source_lon_field in source_gdf.columns:
-                source_lon_max = float(source_gdf[source_lon_field].max())
+        - target entirely west of 0 deg (all longitudes < 0): shift the target
+          +360 into the source frame;
+        - target straddling 0 deg (minx < 0 < maxx): no single shift of the
+          target works (its eastern part would land beyond 360), so instead
+          the source cells east of 180 deg are moved -360 into the -180..180
+          frame. Only the source GEOMETRY moves; its lat/lon attribute fields
+          keep their 0-360 values, which is what EASYMORE uses to map each
+          cell back to the NetCDF grid;
+        - target entirely east of 0 deg: nothing to do.
 
-                if source_lon_max > 180:
-                    target_gdf = gpd.read_file(target_shp_wgs84)
-                    minx, _, maxx, _ = target_gdf.total_bounds
+        Errors are raised, not swallowed: misaligned frames silently yield
+        empty or partial weights.
 
-                    if minx < 0 or maxx < 0:
-                        from shapely.affinity import translate
+        Returns:
+            (source shapefile, target shapefile, longitude-correction-disabled)
+        """
+        from shapely.affinity import translate
 
-                        target_gdf = target_gdf.copy()
-                        target_gdf["geometry"] = target_gdf["geometry"].apply(
-                            lambda geom: translate(geom, xoff=360) if geom is not None else geom
-                        )
+        source_gdf = gpd.read_file(source_shp_wgs84)
+        source_lon_field = self._get_config_value(lambda: self.config.forcing.shape_lon_name, dict_key='FORCING_SHAPE_LON_NAME')
 
-                        target_lon_field = self._get_config_value(lambda: self.config.paths.catchment_lon, dict_key='CATCHMENT_SHP_LON')
-                        if target_lon_field in target_gdf.columns:
-                            target_gdf[target_lon_field] = target_gdf[target_lon_field].apply(
-                                lambda v: v + 360 if v < 0 else v
-                            )
+        if source_lon_field in source_gdf.columns:
+            source_lon_max = float(source_gdf[source_lon_field].max())
+        else:
+            source_lon_max = float(source_gdf.total_bounds[2])
+        if source_lon_max <= 180:
+            return source_shp_wgs84, target_shp_wgs84, False
 
-                        shifted_path = temp_dir / f"{target_shp_wgs84.stem}_lon360.shp"
-                        target_gdf.to_file(shifted_path)
-                        target_shp_for_easymore = shifted_path
-                        disable_lon_correction = True
-                        self.logger.debug("Shifted target shapefile longitudes to 0-360.")
+        target_gdf = gpd.read_file(target_shp_wgs84)
+        minx, _, maxx, _ = target_gdf.total_bounds
 
-        except Exception as e:  # noqa: BLE001 — preprocessing resilience
-            self.logger.warning(f"Failed to align target longitudes: {e}", exc_info=True)
+        if maxx <= 0:
+            target_gdf = target_gdf.copy()
+            target_gdf["geometry"] = target_gdf["geometry"].apply(
+                lambda geom: translate(geom, xoff=360) if geom is not None else geom
+            )
+            target_lon_field = self._get_config_value(lambda: self.config.paths.catchment_lon, dict_key='CATCHMENT_SHP_LON')
+            if target_lon_field in target_gdf.columns:
+                target_gdf[target_lon_field] = target_gdf[target_lon_field].apply(
+                    lambda v: v + 360 if v < 0 else v
+                )
+            shifted_path = temp_dir / f"{target_shp_wgs84.stem}_lon360.shp"
+            target_gdf.to_file(shifted_path)
+            self.logger.debug("Shifted target shapefile longitudes to 0-360.")
+            return source_shp_wgs84, shifted_path, True
 
-        return target_shp_for_easymore, disable_lon_correction
+        if minx < 0:
+            # Target straddles the prime meridian: move the source instead.
+            source_gdf = source_gdf.copy()
+            centroid_x = source_gdf.geometry.bounds[["minx", "maxx"]].mean(axis=1)
+            east = centroid_x > 180
+            source_gdf.loc[east, "geometry"] = source_gdf.loc[east, "geometry"].apply(
+                lambda geom: translate(geom, xoff=-360) if geom is not None else geom
+            )
+            shifted_path = temp_dir / f"{Path(source_shp_wgs84).stem}_lon180.shp"
+            source_gdf.to_file(shifted_path)
+            self.logger.debug(
+                "Target straddles 0 deg; shifted %d source cells from 0-360 to -180..180 "
+                "(attribute longitudes unchanged).", int(east.sum()))
+            return shifted_path, target_shp_wgs84, True
+
+        return source_shp_wgs84, target_shp_wgs84, False
 
     def _configure_easymore(
         self,
@@ -342,7 +375,7 @@ class RemappingWeightGenerator(ConfigMixin):
         esmr.source_shp = str(source_shp_wgs84)
         esmr.source_shp_lat = self._get_config_value(lambda: self.config.forcing.shape_lat_name, dict_key='FORCING_SHAPE_LAT_NAME')
         esmr.source_shp_lon = self._get_config_value(lambda: self.config.forcing.shape_lon_name, dict_key='FORCING_SHAPE_LON_NAME')
-        esmr.source_shp_ID = self._get_config_value(lambda: self.config.forcing.shape_id_name, default='ID')
+        esmr.source_shp_ID = self._get_config_value(lambda: None, default='ID', dict_key='FORCING_SHAPE_ID_NAME')
 
         esmr.target_shp = str(target_shp_for_easymore)
         esmr.target_shp_ID = actual_hru_field

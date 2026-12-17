@@ -3,6 +3,10 @@ name = "symfluence"
 platforms = ["linux-64", "osx-arm64", "win-64"]
 channels = ["conda-forge", "pytorch"]
 
+[tasks]
+clean = "python scripts/clean_workspace.py"
+clean-apply = "python scripts/clean_workspace.py --apply"
+
 [dependencies]
 python = ">=3.11,<3.14"
 
@@ -11,6 +15,7 @@ hdf5 = ">=1.14"
 h5py = "*"
 netcdf4 = ">=1.6,<2"
 h5netcdf = ">=1.1,<2"
+zarr = ">=2.18,<4"
 
 # Geospatial — upper bounds match pyproject.toml to avoid conda↔PyPI conflicts
 gdal = "*"
@@ -20,30 +25,22 @@ geopandas = ">=0.13,<2"
 pyproj = ">=3.5,<4"
 shapely = ">=2.0,<3"
 rasterstats = "*"
-contextily = "*"
 
 # Scientific — upper bounds match pyproject.toml
 numpy = ">=2.0,<3"
 pandas = ">=2.0,<3"
 scipy = ">=1.10,<2"
-xarray = ">=2023.0,<2026.0"
+xarray = ">=2023.0,<2027.0"
 cftime = ">=1.6,<2"
-numexpr = ">=2.8,<3"
+# bottleneck is required by xarray ffill/bfill (not imported directly)
 bottleneck = ">=1.3,<2"
 networkx = ">=3.0,<4"
-scikit-learn = ">=1.2,<2"
 pint-xarray = "*"
 dask = "*"
-distributed = "*"
-
-# PyTorch (CPU) — upper bound matches pyproject.toml
-pytorch = { version = ">=2.0,<3", channel = "pytorch" }
-cpuonly = { version = "*", channel = "pytorch" }
 
 # Visualization — upper bounds match pyproject.toml
 matplotlib = ">=3.7,<4"
 seaborn = ">=0.12,<1"
-plotly = ">=5.0,<6"
 
 # Utilities — upper bounds match pyproject.toml
 pyyaml = ">=6.0,<7"
@@ -52,7 +49,6 @@ psutil = ">=5.9,<6"
 tqdm = ">=4.64,<5"
 rich = ">=13.0,<14"
 pydantic = ">=2.0,<3"
-salib = ">=1.4,<2"
 pvlib-python = "*"
 # cdsapi >=0.7 speaks the post-Sept-2024 CDS endpoint; <0.7 silently 404s.
 # Keep in sync with pyproject.toml (enforced by check_manifest_consistency.py).
@@ -75,10 +71,8 @@ pip = "*"
 easymore = "*"
 pyviscous = "*"
 hydrobm = "*"
-openai = ">=1.0,<2"
 cdo = ">=1.6,<3"
 gcsfs = ">=2023.0"
-intake-xarray = "*"
 s3fs = ">=2023.0"
 
 [feature.test.dependencies]
@@ -87,6 +81,17 @@ pytest-xdist = ">=3.0"
 pytest-cov = ">=4.0"
 pytest-timeout = ">=2.0"
 hypothesis = ">=6.0"
+
+[feature.ml.dependencies]
+scikit-learn = ">=1.2,<2"
+pytorch = { version = ">=2.0,<3", channel = "pytorch" }
+cpuonly = { version = "*", channel = "pytorch" }
+
+[feature.sensitivity.dependencies]
+salib = ">=1.4,<2"
+
+[feature.conus404.pypi-dependencies]
+intake-xarray = "*"
 
 # Build feature — CI uses this to compile external hydrological models.
 # Provides compilers, build tools, and libraries needed by the model
@@ -122,5 +127,6 @@ perl = "*"
 
 [environments]
 default = { features = [], solve-group = "default" }
-test = { features = ["test"], solve-group = "default" }
+test = { features = ["test", "ml", "sensitivity"], solve-group = "default" }
+conus404 = { features = ["conus404"], solve-group = "default" }
 build = { features = ["build"] }

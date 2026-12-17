@@ -17,103 +17,42 @@ from symfluence.core.registries import R
 
 from .base import FROZEN_CONFIG
 from .model_config_types import SpatialModeType
-from .model_configs_hydrology import (
-    CLMConfig,
-    CRHMConfig,
-    CWatMConfig,
-    FUSEConfig,
-    GRConfig,
-    GSFLOWConfig,
-    HYPEConfig,
-    LisfloodConfig,
-    MESHConfig,
-    MHMConfig,
-    NGENConfig,
-    NoahMPConfig,
-    PCRGLOBWBConfig,
-    PRMSConfig,
-    RHESSysConfig,
-    SUMMAConfig,
-    SWATConfig,
-    VICConfig,
-    WATFLOODConfig,
-    WflowConfig,
-    WRFHydroConfig,
-)
-from .model_configs_integrated import (
-    CLMParFlowConfig,
-    MODFLOWConfig,
-    ParFlowConfig,
-    PIHMConfig,
-)
-from .model_configs_ml_fire import GNNConfig, IGNACIOConfig, LSTMConfig, WMFireConfig
 
-# DROUTE config schema now lives in the external ``droute`` package and registers itself via
-# ``model_manifest(config_schema=DRouteConfig)`` (JAX-model plugin pattern).
-from .model_configs_routing import MizuRouteConfig, TRouteConfig
-
-# Single source of truth mapping canonical model name (UPPER) -> its Pydantic
-# config schema, for every in-tree model that has a typed config. The attribute
-# name used on ``ModelConfig`` (and the ``model_specific`` key) is the lower-case
-# of the canonical name.
-#
-# These are registered into ``R.config_schemas`` at import time so the core
-# validation pipeline and the resolution helpers in
-# ``symfluence.models.config_resolution`` find in-tree schemas through the *same*
-# path an external plugin uses when it calls ``model_manifest(config_schema=...)``.
-# Before this, ``R.config_schemas`` was empty and the typed-config plugin contract
-# was notional (RTI review item 18).
-IN_TREE_CONFIG_SCHEMAS: dict[str, type[BaseModel]] = {
-    'SUMMA': SUMMAConfig,
-    'FUSE': FUSEConfig,
-    'GR': GRConfig,
-    'HYPE': HYPEConfig,
-    'NGEN': NGENConfig,
-    'MESH': MESHConfig,
-    'MIZUROUTE': MizuRouteConfig,
-    # 'DROUTE' is contributed by the external droute plugin via model_manifest(config_schema=...)
-    'TROUTE': TRouteConfig,
-    'LSTM': LSTMConfig,
-    'RHESSYS': RHESSysConfig,
-    'GNN': GNNConfig,
-    'IGNACIO': IGNACIOConfig,
-    'VIC': VICConfig,
-    'CLM': CLMConfig,
-    'MODFLOW': MODFLOWConfig,
-    'PARFLOW': ParFlowConfig,
-    'CLMPARFLOW': CLMParFlowConfig,
-    'SWAT': SWATConfig,
-    'MHM': MHMConfig,
-    'CRHM': CRHMConfig,
-    'WRFHYDRO': WRFHydroConfig,
-    'PRMS': PRMSConfig,
-    'PIHM': PIHMConfig,
-    'GSFLOW': GSFLOWConfig,
-    'WATFLOOD': WATFLOODConfig,
-    'WFLOW': WflowConfig,
-    'LISFLOOD': LisfloodConfig,
-    'PCRGLOBWB': PCRGLOBWBConfig,
-    'CWATM': CWatMConfig,
-    'NOAHMP': NoahMPConfig,
+# Per-model config schemas live with their model packages
+# (``symfluence.models.<model>.config_schema``) and register into
+# ``R.config_schemas`` through each package's manifest/``register()`` — the
+# same path an external plugin uses (``model_manifest(config_schema=...)``,
+# e.g. the droute package). Legacy class-name imports from this module keep
+# working via the registry-backed ``__getattr__`` below.
+_LEGACY_SCHEMA_EXPORTS: Dict[str, str] = {
+    'SUMMAConfig': 'SUMMA', 'FUSEConfig': 'FUSE', 'GRConfig': 'GR',
+    'HYPEConfig': 'HYPE', 'NGENConfig': 'NGEN', 'MESHConfig': 'MESH',
+    'RHESSysConfig': 'RHESSYS', 'VICConfig': 'VIC', 'CLMConfig': 'CLM',
+    'SWATConfig': 'SWAT', 'MHMConfig': 'MHM', 'CRHMConfig': 'CRHM',
+    'WRFHydroConfig': 'WRFHYDRO', 'PRMSConfig': 'PRMS',
+    'GSFLOWConfig': 'GSFLOW', 'WATFLOODConfig': 'WATFLOOD',
+    'WflowConfig': 'WFLOW', 'LisfloodConfig': 'LISFLOOD',
+    'PCRGLOBWBConfig': 'PCRGLOBWB', 'CWatMConfig': 'CWATM',
+    'NoahMPConfig': 'NOAHMP', 'MODFLOWConfig': 'MODFLOW',
+    'ParFlowConfig': 'PARFLOW', 'CLMParFlowConfig': 'CLMPARFLOW',
+    'PIHMConfig': 'PIHM', 'MizuRouteConfig': 'MIZUROUTE',
+    'TRouteConfig': 'TROUTE', 'LSTMConfig': 'LSTM', 'GNNConfig': 'GNN',
+    'IGNACIOConfig': 'IGNACIO', 'WMFireConfig': 'WMFIRE',
 }
 
 
-def _register_in_tree_config_schemas() -> None:
-    """Bridge in-tree config schemas into the unified ``R.config_schemas``.
-
-    Idempotent: skips names already registered (e.g. by a model package's
-    ``model_manifest(config_schema=...)`` call), so an explicit per-model
-    registration always wins over this bridge.
-    """
-    from symfluence.core.registries import R
-
-    for name, schema_cls in IN_TREE_CONFIG_SCHEMAS.items():
-        if name not in R.config_schemas:
-            R.config_schemas.add(name, schema_cls)
-
-
-_register_in_tree_config_schemas()
-
+def __getattr__(name: str):
+    key = _LEGACY_SCHEMA_EXPORTS.get(name)
+    if key is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    schema = R.config_schemas.get(key)
+    if schema is None:
+        raise AttributeError(
+            f"{name} is unavailable: no config schema registered for model "
+            f"'{key}' (is the model package installed and registered?)"
+        )
+    globals()[name] = schema
+    return schema
 
 # Selection keys (alias, field-name) whose value names a single model whose
 # typed config should be auto-created, in addition to the hydrological list.
@@ -184,10 +123,68 @@ class ModelConfig(BaseModel):
     @field_validator('hydrological_model')
     @classmethod
     def validate_hydrological_model(cls, v):
-        """Normalize model list to comma-separated string"""
-        if isinstance(v, list):
-            return ",".join(str(i).strip() for i in v)
+        """Normalize to an upper-case comma-separated string and validate.
+
+        Model names are registry keys (upper case): a lower-case ``summa``
+        used to bypass case-sensitive checks downstream (e.g. it silently
+        skipped mizuRoute). Every name must be registered in ``R.runners``
+        or ``R.config_schemas`` (core or plugin, resolved lazily — no model
+        module is imported); unknown names fail with a did-you-mean suggestion.
+        """
+        from .choices import MODEL_NAME_HINTS, did_you_mean
+
+        items = v if isinstance(v, list) else str(v).split(',')
+        names = [str(i).strip().upper() for i in items if str(i).strip()]
+        if not names:
+            raise ValueError("HYDROLOGICAL_MODEL must name at least one model")
+
+        known = R.runners.keys()
+        if known:  # an unseeded/empty registry (stripped test env) can't judge
+            for name in names:
+                if name in MODEL_NAME_HINTS:
+                    raise ValueError(
+                        f"HYDROLOGICAL_MODEL: '{name}' is not a model; {MODEL_NAME_HINTS[name]}"
+                    )
+                if name not in R.runners and name not in R.config_schemas:
+                    raise ValueError(
+                        f"HYDROLOGICAL_MODEL: unknown model '{name}'{did_you_mean(name, known)}. "
+                        f"Registered models: {', '.join(known)} "
+                        "(plugin models must be installed to be recognized)"
+                    )
+        return ",".join(names)
+
+    @field_validator('routing_model')
+    @classmethod
+    def validate_routing_model(cls, v):
+        """ROUTING_MODEL must be 'none' or a registered (routing) runner."""
+        if v is None:
+            return v
+        from .choices import ROUTING_NONE_VALUES, ROUTING_PLUGIN_MODELS, ROUTING_SPELLINGS, did_you_mean
+
+        known = R.runners.keys()
+        if not known:
+            return v
+        for item in str(v).split(','):
+            name = item.strip().upper()
+            if (name in ROUTING_NONE_VALUES or name in ROUTING_SPELLINGS
+                    or name in ROUTING_PLUGIN_MODELS or name in R.runners):
+                continue
+            raise ValueError(
+                f"ROUTING_MODEL: unknown routing model '{item.strip()}'"
+                f"{did_you_mean(name, list(known) + ['NONE'])}. "
+                "Use 'none' or a registered model (e.g. mizuRoute, dRoute, troute)"
+            )
         return v
+
+    @field_validator('coupling_mode')
+    @classmethod
+    def validate_coupling_mode(cls, v):
+        from .choices import COUPLING_MODES, unknown_value_message
+
+        mode = str(v).strip().lower()
+        if mode not in COUPLING_MODES:
+            raise ValueError(unknown_value_message('COUPLING_MODE', str(v), COUPLING_MODES))
+        return mode
 
     @model_validator(mode='before')
     @classmethod
@@ -289,34 +286,4 @@ class ModelConfig(BaseModel):
                     data.setdefault(key, value)
         return data
 
-__all__ = [
-    'SpatialModeType',
-    'ModelConfig',
-    'SUMMAConfig',
-    'FUSEConfig',
-    'GRConfig',
-    'HYPEConfig',
-    'NGENConfig',
-    'MESHConfig',
-    'MizuRouteConfig',
-    'TRouteConfig',
-    'LSTMConfig',
-    'WMFireConfig',
-    'RHESSysConfig',
-    'VICConfig',
-    'CLMConfig',
-    'MODFLOWConfig',
-    'ParFlowConfig',
-    'CLMParFlowConfig',
-    'PIHMConfig',
-    'GNNConfig',
-    'IGNACIOConfig',
-    'SWATConfig',
-    'MHMConfig',
-    'CRHMConfig',
-    'WRFHydroConfig',
-    'PRMSConfig',
-    'GSFLOWConfig',
-    'WATFLOODConfig',
-    'WflowConfig',
-]
+__all__ = ['SpatialModeType', 'ModelConfig', *sorted(_LEGACY_SCHEMA_EXPORTS)]

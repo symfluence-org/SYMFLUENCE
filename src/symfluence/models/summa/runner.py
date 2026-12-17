@@ -20,6 +20,7 @@ Author: SYMFLUENCE Development Team
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -27,11 +28,13 @@ import geopandas as gpd
 import pandas as pd
 import xarray as xr
 
+from symfluence.core.exceptions import ModelExecutionError
+from symfluence.core.modeling.execution import ExecutionResult, SlurmJobConfig
+from symfluence.core.modeling.mixins.slurm_execution import SlurmJobNotMonitoredError
+from symfluence.core.modeling.state import ModelState, StateCapableMixin, StateFormat, StateMetadata
+from symfluence.core.modeling.templates import ModelRunResult, UnifiedModelRunner
 from symfluence.core.registries import R
 
-from ..execution import ExecutionResult, SlurmJobConfig
-from ..state import ModelState, StateCapableMixin, StateFormat, StateMetadata
-from ..templates import ModelRunResult, UnifiedModelRunner
 from .parallel_gru_execution import run_summa_gru_parallel
 
 
@@ -65,7 +68,7 @@ class SummaRunner(UnifiedModelRunner, StateCapableMixin):  # type: ignore[misc]
         )
         self.file_manager = self.settings_path / self._get_config_value(
             lambda: self.config.model.summa.filemanager,
-            default='fileManager.txt'
+            dict_key='SETTINGS_SUMMA_FILEMANAGER',
         )
 
         # Legacy alias for backward compatibility
@@ -112,7 +115,8 @@ class SummaRunner(UnifiedModelRunner, StateCapableMixin):  # type: ignore[misc]
     def _get_slurm_config(self) -> Optional[SlurmJobConfig]:
         """Get SLURM configuration for parallel SUMMA."""
         use_parallel = self._get_config_value(
-            lambda: self.config.model.summa.use_parallel, default=False
+            lambda: self.config.model.summa.use_parallel,
+            dict_key='SETTINGS_SUMMA_USE_PARALLEL_SUMMA',
         )
 
         if not use_parallel:
@@ -149,9 +153,10 @@ class SummaRunner(UnifiedModelRunner, StateCapableMixin):  # type: ignore[misc]
 
         # Backup settings if requested
         backup = self._get_config_value(
-            lambda: self.config.model.summa.backup_settings, default='no'
+            lambda: self.config.model.summa.backup_settings,
+            dict_key='EXPERIMENT_BACKUP_SETTINGS',
         )
-        if backup == 'yes':
+        if backup is True or str(backup).strip().lower() == 'yes':
             self.backup_settings(self.settings_path)
 
         return True
@@ -171,10 +176,24 @@ class SummaRunner(UnifiedModelRunner, StateCapableMixin):  # type: ignore[misc]
         if not result.success:
             return run_result
 
+        from symfluence.core.exceptions import ValidationError
+
+        from .output_validation import validate_output_coverage
+        try:
+            validate_output_coverage(self.file_manager, self.output_dir,
+                                     self._get_config_value(
+                                         lambda: self.config.forcing.time_step_size, default=None))
+        except (ValidationError, ValueError) as exc:
+            run_result.success = False
+            run_result.error = str(exc)
+            self.logger.error(str(exc))
+            return run_result
+
         # Check if we need to convert lumped output for distributed routing
         domain_method = self.domain_definition_method
         routing_delineation = self._get_config_value(
-            lambda: self.config.domain.delineation.routing, default='lumped'
+            lambda: self.config.domain.delineation.routing,
+            dict_key='ROUTING_DELINEATION',
         )
 
         if domain_method == 'lumped' and routing_delineation == 'river_network':
@@ -220,7 +239,7 @@ class SummaRunner(UnifiedModelRunner, StateCapableMixin):  # type: ignore[misc]
         restart_files = sorted(state_dir.glob(self.get_state_file_pattern()))
 
         if not restart_files:
-            from ..state.exceptions import StateError
+            from symfluence.core.modeling.state.exceptions import StateError
             raise StateError(f"No SUMMA restart files found in {state_dir}")
 
         newest = max(restart_files, key=lambda p: p.stat().st_mtime)
@@ -246,13 +265,32 @@ class SummaRunner(UnifiedModelRunner, StateCapableMixin):  # type: ignore[misc]
             return
 
         coldstate_name = self._get_config_value(
-            lambda: self.config.model.summa.coldstate, default='coldState.nc'
+            lambda: self.config.model.summa.coldstate,
+            dict_key='SETTINGS_SUMMA_COLDSTATE',
         )
         dst = self.settings_path / coldstate_name
 
         src = state.files[0]
         shutil.copy2(str(src), str(dst))
         self.logger.info("Loaded SUMMA state: %s -> %s", src, dst)
+        # A restart SUMMA wrote may hold a thin snow layer SUMMA refuses to
+        # start from; the copy is ours, so always repair it.
+        self._repair_initial_state(dst)
+
+    def _initial_state_path(self) -> Path:
+        """The initial-condition file SUMMA will read (named by the file manager)."""
+        from .calibration.parameter_files import resolve_settings_file_names
+
+        return self.settings_path / resolve_settings_file_names(self.config, self.settings_path).coldstate
+
+    def _repair_initial_state(self, path: Path) -> None:
+        """Thicken snow layers SUMMA's check_icond would refuse (mass-conserving)."""
+        from .restart_repair import repair_snow_restart
+
+        if not path.exists():
+            return
+        for note in repair_snow_restart(path):
+            self.logger.warning("Repaired SUMMA initial state %s: %s", path.name, note)
 
     # =========================================================================
     # SUMMA-Specific Methods
@@ -267,19 +305,43 @@ class SummaRunner(UnifiedModelRunner, StateCapableMixin):  # type: ignore[misc]
 
         Delegates to appropriate execution method based on configuration.
         """
+        self._unmonitored_slurm_job_id: Optional[str] = None
+
+        if self._get_config_value(
+            lambda: self.config.model.summa.repair_initial_state, dict_key='SUMMA_REPAIR_INITIAL_STATE'
+        ):
+            self._repair_initial_state(self._initial_state_path())
+
         # Check for point mode
         if self.domain_definition_method == 'point':
-            return self.run_summa_point()
-
-        use_parallel = self._get_config_value(
-            lambda: self.config.model.summa.use_parallel, default=False
-        )
-
-        if use_parallel:
-            return self.run_parallel_summa()
+            output = self.run_summa_point()
         else:
-            # Serial execution handled by base class run() method via _build_command
-            return self.run()
+            use_parallel = self._get_config_value(
+                lambda: self.config.model.summa.use_parallel,
+                dict_key='SETTINGS_SUMMA_USE_PARALLEL_SUMMA',
+            )
+            if use_parallel:
+                output = self.run_parallel_summa()
+            else:
+                # Serial execution handled by the base class.
+                output = self.run()
+
+        # The sequential manager ignores return values. A failed upstream run
+        # must raise so downstream routing never consumes unfinished output.
+        if output is None:
+            unmonitored_job = getattr(self, '_unmonitored_slurm_job_id', None)
+            if unmonitored_job is not None:
+                # Submitted, not finished: say exactly that instead of the
+                # generic failure below (nothing failed, and there is no
+                # "underlying failure" in the SUMMA log to look for).
+                raise SlurmJobNotMonitoredError(
+                    self._unmonitored_submission_message(unmonitored_job), job_id=unmonitored_job
+                )
+            raise ModelExecutionError(
+                'SUMMA did not complete successfully; downstream routing is blocked. '
+                'See the SUMMA execution log for the underlying failure.'
+            )
+        return output
 
     def run_parallel_summa(self) -> Optional[Path]:
         """
@@ -289,7 +351,8 @@ class SummaRunner(UnifiedModelRunner, StateCapableMixin):  # type: ignore[misc]
         Python's ThreadPoolExecutor (also used as a fallback if SLURM is unavailable).
         """
         backend = self._get_config_value(
-            lambda: self.config.model.summa.parallel_backend, default='slurm'
+            lambda: self.config.model.summa.parallel_backend,
+            dict_key='SETTINGS_SUMMA_PARALLEL_BACKEND',
         )
         backend = str(backend or 'slurm').lower()
 
@@ -340,19 +403,33 @@ class SummaRunner(UnifiedModelRunner, StateCapableMixin):  # type: ignore[misc]
 
         # Backup settings if requested
         backup = self._get_config_value(
-            lambda: self.config.model.summa.backup_settings, default='no'
+            lambda: self.config.model.summa.backup_settings,
+            dict_key='EXPERIMENT_BACKUP_SETTINGS',
         )
-        if backup == 'yes':
+        if backup is True or str(backup).strip().lower() == 'yes':
             self.backup_settings(self.settings_path)
 
         # Submit and optionally wait
         result = self.submit_slurm_job(
             script_path=script_path,
             wait=self._get_config_value(
-                lambda: self.config.model.summa.monitor_slurm_job, default=True
+                lambda: self.config.model.summa.monitor_slurm_job,
+                dict_key='MONITOR_SLURM_JOB',
             ),
-            max_wait_time=3600
+            # No fixed hour here: the monitor never counts queue time and
+            # takes its backstop from the job's own --time limit.
         )
+
+        if result.success and not self.slurm_job_finished(result):
+            # A bare sbatch is not a finished run: merging now would stitch
+            # together whatever chunk files a previous run left behind.
+            # run_summa() reports this as "submitted, not monitored".
+            self._unmonitored_slurm_job_id = str(result.job_id)
+            self.logger.info(
+                f"SUMMA SLURM job array {result.job_id} submitted; not monitored "
+                f"(MONITOR_SLURM_JOB is off), so outputs are not merged."
+            )
+            return None
 
         if result.success:
             return self._merge_parallel_outputs()
@@ -367,11 +444,10 @@ class SummaRunner(UnifiedModelRunner, StateCapableMixin):  # type: ignore[misc]
         if not self._pre_execution():
             return None
 
-        timeout = self._get_config_value(
-            lambda: self.config.model.summa.timeout, default=7200
-        )
+        timeout = self._get_config_value(lambda: self.config.model.summa.timeout, dict_key='SUMMA_TIMEOUT')
         cpus_per_task = self._get_config_value(
-            lambda: self.config.model.summa.cpus_per_task, default=32
+            lambda: self.config.model.summa.cpus_per_task,
+            dict_key='SETTINGS_SUMMA_CPUS_PER_TASK',
         )
         debug_info: Dict[str, List[str]] = {'errors': []}
 
@@ -391,6 +467,15 @@ class SummaRunner(UnifiedModelRunner, StateCapableMixin):  # type: ignore[misc]
             self.logger.error("Local parallel SUMMA failed")
             return None
 
+        from symfluence.core.exceptions import ValidationError
+
+        from .output_validation import validate_output_coverage
+        try:
+            validate_output_coverage(self.file_manager, self.output_dir)
+        except (ValidationError, ValueError) as exc:
+            self.logger.error(str(exc))
+            return None
+
         self.logger.info("Local parallel SUMMA completed")
         return self.output_dir
 
@@ -402,7 +487,8 @@ class SummaRunner(UnifiedModelRunner, StateCapableMixin):  # type: ignore[misc]
         try:
             gdf = gpd.read_file(shapefile)
             gru_col = self._get_config_value(
-                lambda: self.config.paths.catchment_gruid, default='GRU_ID'
+                lambda: self.config.paths.catchment_gruid,
+                dict_key='CATCHMENT_SHP_GRUID',
             )
             return len(gdf[gru_col].unique())
         except Exception as e:  # noqa: BLE001 — wrap-and-raise to domain error
@@ -431,59 +517,137 @@ class SummaRunner(UnifiedModelRunner, StateCapableMixin):  # type: ignore[misc]
                 self._merge_files(pattern, output_file)
 
             self.logger.info("SUMMA output merging completed")
+            from .output_validation import validate_output_coverage
+            validate_output_coverage(self.file_manager, self.output_dir)
             return self.output_dir
 
         except Exception as e:  # noqa: BLE001 — model execution resilience
             self.logger.error(f"Error merging outputs: {e}", exc_info=True)
             return None
 
+    def merge_parallel_outputs(self) -> Optional[Path]:
+        """Merge the per-chunk outputs of a GRU-parallel run that finished elsewhere.
+
+        For a SLURM job array submitted with ``MONITOR_SLURM_JOB: false``:
+        once every array task has completed, this stitches
+        ``{experiment_id}_*_timestep.nc`` / ``_day.nc`` in the output
+        directory into the unified files and checks their time coverage.
+        Returns the output directory, or None when merging failed.
+        """
+        return self._merge_parallel_outputs()
+
+    def _unmonitored_submission_message(self, job_id: str) -> str:
+        """What an unmonitored SLURM submission means and what to do next."""
+        return (
+            f"SUMMA was submitted as SLURM job array {job_id} and is not monitored "
+            f"(MONITOR_SLURM_JOB: false). Submitted, not finished: this is the expected outcome "
+            f"of an unmonitored submission, not a model failure, but the step is not complete - "
+            f"no outputs were merged and downstream steps (routing, evaluation) must wait. "
+            f"Check the job with 'squeue -j {job_id}' or 'sacct -j {job_id}'. When every array "
+            f"task has completed, merge the chunk outputs in {self.output_dir} "
+            f"({self.experiment_id}_*_timestep.nc, {self.experiment_id}_*_day.nc) with "
+            f"SummaRunner(config, logger).merge_parallel_outputs() and run the remaining workflow "
+            f"steps individually. Re-running this step submits a new job array; to have SYMFLUENCE "
+            f"wait for the job and merge by itself, set MONITOR_SLURM_JOB: true."
+        )
+
+    @staticmethod
+    def _chunk_start_gru(path: Path, ds: xr.Dataset) -> int:
+        """GRU-start sort key for a per-chunk SUMMA output file.
+
+        Prefers the first ``gruId`` in the file; falls back to the
+        ``_G<start>-<end>`` tag SUMMA appends for ``-g start n`` runs.
+        """
+        if 'gruId' in ds.variables and ds['gruId'].size > 0:
+            return int(ds['gruId'].values.ravel()[0])
+        match = re.search(r'_G0*(\d+)-\d+', path.name)
+        if match:
+            return int(match.group(1))
+        raise ModelExecutionError(
+            f"Cannot determine the GRU start of chunk output {path.name}: "
+            f"no gruId variable and no _G<start>-<end> tag in the file name"
+        )
+
     def _merge_files(self, pattern: str, output_file: Path) -> None:
-        """Merge files matching pattern into output file."""
+        """Merge per-GRU-chunk SUMMA outputs matching pattern into output file.
+
+        Chunks are concatenated along ``hru`` / ``gru`` in GRU-start order;
+        variables without those dimensions (e.g. time) are taken once from the
+        first chunk. Raises if any chunk cannot be read or combined, so a
+        partial merge is never written.
+        """
         input_files = sorted(self.output_dir.glob(pattern))
 
         if not input_files:
             self.logger.warning(f"No files matching: {pattern}")
             return
 
-        merged_ds = None
-        reference_date = pd.Timestamp('1990-01-01')
+        datasets = [xr.open_dataset(f) for f in input_files]
+        try:
+            order = sorted(
+                range(len(datasets)),
+                key=lambda i: self._chunk_start_gru(input_files[i], datasets[i]),
+            )
+            datasets = [datasets[i] for i in order]
+            first = datasets[0]
 
-        for src_file in input_files:
-            try:
-                ds = xr.open_dataset(src_file)
+            hru_vars = [v for v in first.data_vars if 'hru' in first[v].dims]
+            gru_vars = [v for v in first.data_vars
+                        if 'gru' in first[v].dims and v not in hru_vars]
+            other_vars = [v for v in first.data_vars if v not in hru_vars and v not in gru_vars]
 
-                # Convert time to seconds since reference
-                time_values = pd.to_datetime(ds.time.values)
-                seconds_since_ref = (time_values - reference_date).total_seconds()
-                ds = ds.assign_coords(time=seconds_since_ref)
-                ds.time.attrs = {
-                    'units': 'seconds since 1990-1-1 0:0:0.0 -0:00',
-                    'calendar': 'standard',
-                }
+            parts = []
+            for dim, names in (('hru', hru_vars), ('gru', gru_vars)):
+                if names:
+                    parts.append(xr.concat(
+                        [ds[names] for ds in datasets],
+                        dim=dim, data_vars='all', coords='minimal',
+                        compat='override', join='exact',
+                    ))
+            if other_vars:
+                parts.append(first[other_vars])
+            if not parts:
+                raise ModelExecutionError(f"No variables to merge in files matching {pattern}")
 
-                if merged_ds is None:
-                    merged_ds = ds
-                else:
-                    merged_ds = xr.merge([merged_ds, ds])
+            merged_ds = xr.merge(parts, compat='override', join='exact')
 
+            for dim in ('hru', 'gru'):
+                expected = sum(ds.sizes.get(dim, 0) for ds in datasets)
+                if merged_ds.sizes.get(dim, 0) != expected:
+                    raise ModelExecutionError(
+                        f"Merged {dim} size {merged_ds.sizes.get(dim, 0)} != {expected} "
+                        f"across {len(datasets)} chunks matching {pattern}"
+                    )
+
+            # Convert time to seconds since reference
+            reference_date = pd.Timestamp('1990-01-01')
+            time_values = pd.to_datetime(merged_ds.time.values)
+            seconds_since_ref = (time_values - reference_date).total_seconds()
+            merged_ds = merged_ds.assign_coords(time=seconds_since_ref)
+            merged_ds.time.attrs = {
+                'units': 'seconds since 1990-1-1 0:0:0.0 -0:00',
+                'calendar': 'standard',
+            }
+
+            merged_ds = merged_ds.load()
+        except ValueError as exc:  # xarray AlignmentError: chunks disagree on time etc.
+            raise ModelExecutionError(f"Cannot merge SUMMA chunks matching {pattern}: {exc}") from exc
+        finally:
+            for ds in datasets:
                 ds.close()
 
-            except Exception as e:  # noqa: BLE001 — model execution resilience
-                self.logger.warning(f"Error processing {src_file}: {e}", exc_info=True)
+        encoding = {'time': {'dtype': 'double', '_FillValue': None}}
+        for var in merged_ds.data_vars:
+            encoding[str(var)] = {'_FillValue': None}
 
-        if merged_ds is not None:
-            encoding = {'time': {'dtype': 'double', '_FillValue': None}}
-            for var in merged_ds.data_vars:
-                encoding[str(var)] = {'_FillValue': None}
-
-            merged_ds.to_netcdf(
-                output_file,
-                encoding=encoding,
-                unlimited_dims=['time'],
-                format='NETCDF4'
-            )
-            merged_ds.close()
-            self.logger.info(f"Created: {output_file}")
+        merged_ds.to_netcdf(
+            output_file,
+            encoding=encoding,
+            unlimited_dims=['time'],
+            format='NETCDF4'
+        )
+        merged_ds.close()
+        self.logger.info(f"Created: {output_file} ({len(input_files)} chunks)")
 
     def _convert_lumped_for_routing(self) -> None:
         """Convert lumped SUMMA output for distributed routing."""
@@ -505,6 +669,13 @@ class SummaRunner(UnifiedModelRunner, StateCapableMixin):  # type: ignore[misc]
         Run SUMMA in point simulation mode.
 
         Executes SUMMA for multiple point simulations based on file manager lists.
+
+        Returns the output directory only when every site's IC and main runs
+        succeed. If any site fails the method logs the failed sites and
+        returns None (which ``run_summa`` turns into a ModelExecutionError):
+        a partial set of site outputs is indistinguishable downstream from a
+        complete one, so it must not be reported as success. The remaining
+        sites are still run so one invocation reports every failure.
         """
         self.logger.info("Starting SUMMA point simulations")
 
@@ -524,8 +695,17 @@ class SummaRunner(UnifiedModelRunner, StateCapableMixin):  # type: ignore[misc]
             fm_list = [line.strip() for line in f if line.strip()]
 
         # Create output directory
-        output_path = self.project_dir / 'simulations' / self.experiment_id / 'SUMMA'
+        output_path = self.get_simulation_dir('SUMMA')
         output_path.mkdir(parents=True, exist_ok=True)
+
+        if not fm_list or len(fm_ic_list) != len(fm_list):
+            self.logger.error(
+                f"SUMMA point mode needs matching, non-empty file manager lists "
+                f"({len(fm_ic_list)} IC vs {len(fm_list)} main)"
+            )
+            return None
+
+        failed_sites: List[str] = []
 
         # Process each site
         for i, (ic_fm, main_fm) in enumerate(zip(fm_ic_list, fm_list)):
@@ -560,6 +740,7 @@ class SummaRunner(UnifiedModelRunner, StateCapableMixin):  # type: ignore[misc]
                 self.logger.error(f"IC simulation failed for {site_name}. See {ic_log_file}")
                 if ic_result.error_message:
                     self.logger.error(f"Error: {ic_result.error_message}")
+                failed_sites.append(site_name)
                 continue
 
             # Copy restart file
@@ -586,6 +767,14 @@ class SummaRunner(UnifiedModelRunner, StateCapableMixin):  # type: ignore[misc]
                 self.logger.error(f"Main simulation failed for {site_name}. See {main_log_file}")
                 if main_result.error_message:
                     self.logger.error(f"Error: {main_result.error_message}")
+                failed_sites.append(site_name)
+
+        if failed_sites:
+            self.logger.error(
+                f"SUMMA point mode: {len(failed_sites)}/{len(fm_list)} site(s) failed: "
+                f"{', '.join(failed_sites)}"
+            )
+            return None
 
         self.logger.info(f"Completed {len(fm_list)} point simulations")
         return output_path

@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import gzip
 import math
+import time
 from pathlib import Path
 
 import numpy as np
@@ -47,6 +48,7 @@ from rasterio.transform import from_bounds as rio_from_bounds
 from rasterio.windows import Window, from_bounds
 
 from symfluence.core.registries import R
+from symfluence.data.acquisition.utils import atomic_write
 
 from ..base import BaseAcquisitionHandler
 from ..mixins import RetryMixin
@@ -107,6 +109,23 @@ class _TileDownloadMixin:
             self.logger.warning(f"Cached tile {tile_name} is corrupted, will re-download")
             return False
 
+    def _unlink_tile(self, tile_path: Path) -> None:
+        """Remove a tile file, retrying transient Windows share violations.
+
+        On Windows a freshly written/inspected file can be briefly held open
+        by another process (antivirus scan, search indexer), making unlink
+        fail with WinError 32. Retry with backoff instead of failing the
+        whole acquisition; POSIX never takes more than one attempt.
+        """
+        for attempt in range(5):
+            try:
+                tile_path.unlink(missing_ok=True)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.5 * (2 ** attempt))
+
     def _download_tile_with_retry(
         self, session, url: str, local_tile: Path, tile_name: str
     ) -> Path | None:
@@ -118,7 +137,7 @@ class _TileDownloadMixin:
                     if r.status_code == 200:
                         expected_size = int(r.headers.get('Content-Length', 0))
                         bytes_written = 0
-                        with open(local_tile, "wb") as f:
+                        with atomic_write(local_tile) as _part, open(_part, 'wb') as f:
                             for chunk in r.iter_content(chunk_size=65536):
                                 if chunk:
                                     f.write(chunk)
@@ -316,7 +335,7 @@ class CopDEM30Acquirer(BaseAcquisitionHandler, RetryMixin, _TileDownloadMixin):
                     local_tile = dem_dir / f"temp_{tile_name}.tif"
                     if local_tile.exists():
                         if not self._validate_tile(local_tile, tile_name):
-                            local_tile.unlink()
+                            self._unlink_tile(local_tile)
                         else:
                             self.logger.info(f"Using cached tile: {tile_name}")
                             tile_paths.append(local_tile)
@@ -458,9 +477,22 @@ class FABDEMAcquirer(BaseAcquisitionHandler):
                         self.logger.info(f"Fetching FABDEM tile: {tile_name}")
                         with requests.get(url, stream=True, timeout=60) as r:
                             if r.status_code == 200:
-                                with open(local_tile, "wb") as f:
-                                    for chunk in r.iter_content(chunk_size=65536): f.write(chunk)
+                                # .part + rename: a truncated tile must not be
+                                # reused as complete on the next run.
+                                part = local_tile.with_name(local_tile.name + ".part")
+                                try:
+                                    with open(part, "wb") as f:
+                                        for chunk in r.iter_content(chunk_size=65536): f.write(chunk)
+                                    part.replace(local_tile)
+                                finally:
+                                    part.unlink(missing_ok=True)
                                 tile_paths.append(local_tile)
+                            elif r.status_code != 404:
+                                # 404 = ocean tile (no data). Anything else would
+                                # silently leave a hole in the mosaic.
+                                r.raise_for_status()
+                                raise RuntimeError(
+                                    f"FABDEM tile {tile_name}: unexpected HTTP {r.status_code}")
                     else:
                         tile_paths.append(local_tile)
 
@@ -654,7 +686,7 @@ class SRTMAcquirer(BaseAcquisitionHandler, RetryMixin, _TileDownloadMixin):
                     local_tile = dem_dir / f"temp_srtm_{tile_name}.tif"
                     if local_tile.exists():
                         if not self._validate_tile(local_tile, tile_name):
-                            local_tile.unlink()
+                            self._unlink_tile(local_tile)
                         else:
                             self.logger.info(f"Using cached tile: {tile_name}")
                             tile_paths.append(local_tile)
@@ -890,7 +922,7 @@ class MapzenAcquirer(BaseAcquisitionHandler, RetryMixin, _TileDownloadMixin):
                     local_tile = dem_dir / f"temp_mapzen_{tile_name}.tif"
                     if local_tile.exists():
                         if not self._validate_tile(local_tile, tile_name):
-                            local_tile.unlink()
+                            self._unlink_tile(local_tile)
                         else:
                             self.logger.info(f"Using cached tile: {tile_name}")
                             tile_paths.append(local_tile)
@@ -908,7 +940,7 @@ class MapzenAcquirer(BaseAcquisitionHandler, RetryMixin, _TileDownloadMixin):
                     if tile_result:
                         # Decompress gzip
                         with gzip.open(gz_path, 'rb') as gz_in:
-                            with open(hgt_path, 'wb') as hgt_out:
+                            with atomic_write(hgt_path) as _part, open(_part, 'wb') as hgt_out:
                                 hgt_out.write(gz_in.read())
                         gz_path.unlink(missing_ok=True)
 
@@ -1046,7 +1078,7 @@ class ALOSAcquirer(BaseAcquisitionHandler, RetryMixin, _TileDownloadMixin):
 
                 if local_tile.exists():
                     if not self._validate_tile(local_tile, tile_name):
-                        local_tile.unlink()
+                        self._unlink_tile(local_tile)
                     else:
                         self.logger.info(f"Using cached tile: {tile_name}")
                         tile_paths.append(local_tile)

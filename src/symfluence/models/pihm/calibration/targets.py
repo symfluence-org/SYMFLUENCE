@@ -16,8 +16,8 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
+from symfluence.core.modeling.evaluators.streamflow import StreamflowEvaluator
 from symfluence.core.registries import R
-from symfluence.evaluation.evaluators.streamflow import StreamflowEvaluator
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +92,10 @@ class PIHMStreamflowTarget(StreamflowEvaluator):
 
             streamflow = extractor.extract_variable(
                 output_dir, 'river_flux', start_date=start_date,
+                outlet_segment=int(self._get_config_value(
+                    lambda: self.config.model.pihm.outlet_segment,
+                    dict_key='PIHM_OUTLET_SEGMENT',
+                )),
             )
 
             if streamflow.empty:

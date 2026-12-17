@@ -12,12 +12,15 @@ Handles geological and hydrogeological attributes including:
 """
 from __future__ import annotations
 
-import pickle  # nosec B403 - used for caching geology lookup tables, not untrusted data
+# Security rationale: used for caching geology lookup tables, not untrusted data
+import pickle  # nosec B403
 from pathlib import Path
 from typing import Any, Dict
 
 import geopandas as gpd
 import numpy as np
+
+from symfluence.core.geometry_utils import feature_areas_m2
 
 from .base import BaseAttributeProcessor
 
@@ -74,7 +77,8 @@ class GeologyProcessor(BaseAttributeProcessor):
             self.logger.info(f"Loading cached GLHYMPS results from {cache_file}")
             try:
                 with open(cache_file, 'rb') as f:
-                    return pickle.load(f)  # nosec B301 - loading trusted local cache files
+                    # Security rationale: loading trusted local cache files
+                    return pickle.load(f)  # nosec B301
             except (OSError, ValueError, TypeError, RuntimeError, KeyError, AttributeError, ImportError, LookupError) as e:
                 self.logger.warning(f"Error loading cached GLHYMPS results: {str(e)}")
 
@@ -130,8 +134,8 @@ class GeologyProcessor(BaseAttributeProcessor):
             catchment['geometry'] = catchment.geometry.simplify(simplify_tolerance)
 
             # Calculate area in equal area projection for weighting
-            equal_area_crs = 'ESRI:102008'  # North America Albers Equal Area Conic
-            glhymps['New_area_m2'] = glhymps.to_crs(equal_area_crs).area
+            # (local equal-area projection: valid anywhere, not only North America)
+            glhymps['New_area_m2'] = feature_areas_m2(glhymps)
 
             # Check if we're dealing with lumped or distributed catchment
             is_lumped = self._is_lumped()
@@ -149,7 +153,7 @@ class GeologyProcessor(BaseAttributeProcessor):
 
                     if not intersection.empty:
                         # Convert to equal area for proper area calculation
-                        intersection['New_area_m2'] = intersection.to_crs(equal_area_crs).area
+                        intersection['New_area_m2'] = feature_areas_m2(intersection)
                         total_area = intersection['New_area_m2'].sum()
 
                         if total_area > 0:
@@ -208,7 +212,10 @@ class GeologyProcessor(BaseAttributeProcessor):
             else:
                 # For distributed catchment, process each HRU
                 catchment = gpd.read_file(self.catchment_path)
-                hru_id_field = self._get_config_value(lambda: self.config.paths.catchment_hruid, default='HRU_ID', dict_key='CATCHMENT_SHP_HRUID')
+                hru_id_field = self._get_config_value(
+                    lambda: self.config.paths.catchment_hruid,
+                    dict_key='CATCHMENT_SHP_HRUID',
+                )
 
                 # Ensure CRS match
                 if glhymps.crs != catchment.crs:
@@ -251,7 +258,7 @@ class GeologyProcessor(BaseAttributeProcessor):
 
                             if not intersection.empty:
                                 # Convert to equal area for proper area calculation
-                                intersection['New_area_m2'] = intersection.to_crs(equal_area_crs).area
+                                intersection['New_area_m2'] = feature_areas_m2(intersection)
                                 total_area = intersection['New_area_m2'].sum()
 
                                 if total_area > 0:
@@ -429,11 +436,11 @@ class GeologyProcessor(BaseAttributeProcessor):
 
                 if not intersection.empty:
                     # Convert to equal area for proper area calculation
-                    equal_area_crs = 'ESRI:102008'  # North America Albers Equal Area Conic
-                    intersection_equal_area = intersection.to_crs(equal_area_crs)
+                    # (local equal-area projection: valid anywhere, not only North America)
+                    intersection_equal_area = intersection.copy()
 
                     # Calculate area for each lithology class
-                    intersection_equal_area['area_km2'] = intersection_equal_area.geometry.area / 10**6  # m² to km²
+                    intersection_equal_area['area_km2'] = feature_areas_m2(intersection) / 10**6  # m² to km²
 
                     # Calculate lithology class distribution
                     litho_areas = intersection_equal_area.groupby(litho_column)['area_km2'].sum()
@@ -491,7 +498,10 @@ class GeologyProcessor(BaseAttributeProcessor):
             else:
                 # For distributed catchment, process each HRU
                 catchment = gpd.read_file(self.catchment_path)
-                hru_id_field = self._get_config_value(lambda: self.config.paths.catchment_hruid, default='HRU_ID', dict_key='CATCHMENT_SHP_HRUID')
+                hru_id_field = self._get_config_value(
+                    lambda: self.config.paths.catchment_hruid,
+                    dict_key='CATCHMENT_SHP_HRUID',
+                )
 
                 # Ensure CRS match
                 if geo_map.crs != catchment.crs:
@@ -510,11 +520,11 @@ class GeologyProcessor(BaseAttributeProcessor):
 
                         if not intersection.empty:
                             # Convert to equal area for proper area calculation
-                            equal_area_crs = 'ESRI:102008'  # North America Albers Equal Area Conic
-                            intersection_equal_area = intersection.to_crs(equal_area_crs)
+                            # (local equal-area projection: valid anywhere, not only North America)
+                            intersection_equal_area = intersection.copy()
 
                             # Calculate area for each lithology class
-                            intersection_equal_area['area_km2'] = intersection_equal_area.geometry.area / 10**6  # m² to km²
+                            intersection_equal_area['area_km2'] = feature_areas_m2(intersection) / 10**6  # m² to km²
 
                             # Calculate lithology class distribution
                             litho_areas = intersection_equal_area.groupby(litho_column)['area_km2'].sum()

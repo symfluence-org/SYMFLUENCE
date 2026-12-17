@@ -16,7 +16,11 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+from symfluence.core.logging_utils import log_once
+from symfluence.core.mixins.config import resolve_config_value
 from symfluence.core.mixins.project import resolve_data_subdir
+from symfluence.core.path_resolver import resolve_install_dir
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.models.fuse.calibration.file_manager import resolve_fuse_id
 
 logger = logging.getLogger(__name__)
@@ -52,7 +56,7 @@ def detect_fuse_run_mode(config: Dict[str, Any], kwargs: Dict[str, Any],
     """
     log = log or logger
 
-    requested = config.get('FUSE_RUN_MODE') or kwargs.get('mode')
+    requested = resolve_config_value(config, lambda: config.model.fuse.run_mode, None, 'FUSE_RUN_MODE') or kwargs.get('mode')
     if requested and requested != 'run_pre' and requested not in _REJECTED_MODES_WARNED:
         _REJECTED_MODES_WARNED.add(requested)
         log.warning(
@@ -84,12 +88,9 @@ def resolve_fuse_paths(
     log = log or logger
 
     # Resolve executable
-    fuse_install = config.get('FUSE_INSTALL_PATH', 'default')
-    if fuse_install == 'default':
-        data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-        fuse_exe = data_dir / 'installs' / 'fuse' / 'bin' / 'fuse.exe'
-    else:
-        fuse_exe = Path(fuse_install) / 'fuse.exe'
+    fuse_install = resolve_config_value(config, lambda: config.model.fuse.install_path, dict_key='FUSE_INSTALL_PATH')
+    data_dir = resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR')
+    fuse_exe = resolve_install_dir(fuse_install, data_dir, 'installs/fuse/bin') / 'fuse.exe'
 
     # Resolve file manager and execution directory
     if settings_dir.name == 'FUSE':
@@ -125,11 +126,11 @@ def prepare_input_files(
     log = log or logger
 
     fuse_run_id = 'sim'
-    data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-    domain_name = config.get('DOMAIN_NAME')
+    data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
+    domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
     project_dir = data_dir / f"domain_{domain_name}"
     fuse_input_dir = resolve_data_subdir(project_dir, 'forcing') / 'FUSE_input'
-    experiment_id = config.get('EXPERIMENT_ID', 'run_1')
+    experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, 'run_1', 'EXPERIMENT_ID')
     fuse_id = resolve_fuse_id(config, experiment_id)
 
     # Input files to symlink
@@ -189,7 +190,8 @@ def _copy_parameter_file(
         shutil.copy2(param_file_src, param_file_dst)
         log.debug(f"FUSE para_def copied (not symlinked): {param_file_dst.name}")
     else:
-        log.warning(f"FUSE para_def source not found: {param_file_src}")
+        log_once(log, logging.WARNING, key=f'fuse-paradef-missing-{param_file_src}',
+                 message=f"FUSE para_def source not found: {param_file_src}")
 
 
 def _ensure_config_files(
@@ -209,13 +211,15 @@ def _ensure_config_files(
     if (project_settings_dir / actual_decisions_file).exists():
         config_files.append(actual_decisions_file)
     else:
-        log.warning(f"Decisions file {actual_decisions_file} not found in {project_settings_dir}")
+        log_once(log, logging.WARNING, key=f'fuse-decisions-missing-{actual_decisions_file}',
+                    message=f"Decisions file {actual_decisions_file} not found in {project_settings_dir}")
         try:
             decisions = list(project_settings_dir.glob("fuse_zDecisions_*.txt"))
             if decisions:
                 actual_decisions_file = decisions[0].name
                 config_files.append(actual_decisions_file)
-                log.warning(f"Using fallback decisions file: {actual_decisions_file}")
+                log_once(log, logging.WARNING, key=f'fuse-decisions-fallback-{actual_decisions_file}',
+                         message=f"Using fallback decisions file: {actual_decisions_file}")
         except Exception as e:  # noqa: BLE001 — calibration resilience
             log.warning(f"Error searching for decisions files: {e}", exc_info=True)
 
@@ -225,7 +229,8 @@ def _ensure_config_files(
             src_path = project_settings_dir / cfg_file
             if src_path.exists():
                 input_files.append((src_path, cfg_file))
-                log.warning(f"Restoring missing config file: {cfg_file}")
+                log_once(log, logging.WARNING, key=f'fuse-restore-config-{cfg_file}',
+                         message=f"Restoring missing config file: {cfg_file}")
             else:
                 log.error(f"Source config file not found: {src_path}")
 
@@ -389,7 +394,7 @@ def execute_fuse(
     # For run_pre mode, append parameter file
     if mode == 'run_pre':
         param_file = _find_run_pre_param_file(execution_cwd, fuse_run_id, fuse_id,
-                                               config.get('DOMAIN_NAME', ''), log)
+                                               resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME'), log)
         if param_file:
             cmd.append(str(param_file.name))
             cmd.append('1')
@@ -415,7 +420,8 @@ def execute_fuse(
             stale_runs.unlink()
             log.debug(f"Removed stale output: {stale_runs.name}")
         except OSError as e:
-            log.warning(f"Could not remove stale output {stale_runs.name}: {e}")
+            log_once(log, logging.WARNING, key=f'fuse-stale-runs-{stale_runs.name}',
+                     message=f"Could not remove stale output {stale_runs.name}: {e}")
 
     # In run_def mode, FUSE also recreates para_def.nc from the constraints
     # file. Remove the stale one so FUSE creates it fresh in its native
@@ -425,18 +431,19 @@ def execute_fuse(
             expected_para_def.unlink()
             log.debug(f"Removed stale para_def for run_def: {expected_para_def.name}")
         except OSError as e:
-            log.warning(f"Could not remove stale para_def {expected_para_def.name}: {e}")
+            log_once(log, logging.WARNING, key=f'fuse-stale-paradef-{expected_para_def.name}',
+                     message=f"Could not remove stale para_def {expected_para_def.name}: {e}")
 
     env = _build_fuse_library_env(fuse_exe)
 
-    result = subprocess.run(
+    result = run_subprocess(
         cmd,
         cwd=str(execution_cwd),
         capture_output=True,
         text=True,
         encoding='utf-8',
         errors='replace',
-        timeout=config.get('FUSE_TIMEOUT', 3600),
+        timeout=resolve_config_value(config, lambda: config.model.fuse.timeout, dict_key='FUSE_TIMEOUT'),
         env=env
     )
 
@@ -526,7 +533,7 @@ def handle_fuse_output(
     """
     log = log or logger
 
-    domain_name = config.get('DOMAIN_NAME')
+    domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
     fuse_id = resolve_fuse_id(config)
 
     run_suffix = 'runs_def' if mode == 'run_def' else 'runs_pre'

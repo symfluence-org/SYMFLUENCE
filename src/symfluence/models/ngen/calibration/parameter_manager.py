@@ -23,9 +23,11 @@ from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 
+from symfluence.core.calibration.parameters.base_parameter_manager import BaseParameterManager
+from symfluence.core.calibration.parameters.parameter_bounds_registry import get_ngen_bounds
+from symfluence.core.logging_utils import log_once
+from symfluence.core.mixins.config import resolve_config_value
 from symfluence.core.registries import R
-from symfluence.optimization.core.base_parameter_manager import BaseParameterManager
-from symfluence.optimization.core.parameter_bounds_registry import get_ngen_bounds
 
 
 @R.parameter_managers.add('NGEN')
@@ -45,8 +47,8 @@ class NgenParameterManager(BaseParameterManager):
         super().__init__(config, logger, ngen_settings_dir)
 
         # Ngen-specific setup
-        self.domain_name = config.get('DOMAIN_NAME')
-        self.experiment_id = config.get('EXPERIMENT_ID')
+        self.domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
+        self.experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, None, 'EXPERIMENT_ID')
 
         # Parse which modules to calibrate
         self.modules_to_calibrate = self._parse_modules_to_calibrate()
@@ -224,7 +226,10 @@ class NgenParameterManager(BaseParameterManager):
 
     def _parse_modules_to_calibrate(self) -> List[str]:
         """Parse which ngen modules to calibrate from config"""
-        modules_str = self._get_config_value(lambda: self.config.model.ngen.modules_to_calibrate, default='CFE', dict_key='NGEN_MODULES_TO_CALIBRATE')
+        modules_str = self._get_config_value(
+            lambda: self.config.model.ngen.modules_to_calibrate,
+            dict_key='NGEN_MODULES_TO_CALIBRATE',
+        )
         if modules_str is None:
             modules_str = 'CFE'
         modules = [m.strip().upper() for m in modules_str.split(',') if m.strip()]
@@ -252,42 +257,57 @@ class NgenParameterManager(BaseParameterManager):
 
         # CFE parameters
         if 'CFE' in self.modules_to_calibrate:
-            cfe_params_str = self._get_config_value(lambda: self.config.model.ngen.cfe_params_to_calibrate, default='maxsmc,satdk,bb,slop,Cgw,max_gw_storage,K_nash,K_lf,soil_depth', dict_key='NGEN_CFE_PARAMS_TO_CALIBRATE')
+            cfe_params_str = self._get_config_value(
+                lambda: self.config.model.ngen.cfe_params_to_calibrate,
+                dict_key='NGEN_CFE_PARAMS_TO_CALIBRATE',
+            )
             if cfe_params_str is None:
                 cfe_params_str = 'maxsmc,satdk,bb,slop,Cgw,max_gw_storage,K_nash,K_lf,soil_depth'
             params['CFE'] = [p.strip() for p in cfe_params_str.split(',') if p.strip()]
 
         # NOAH-OWP parameters
         if 'NOAH' in self.modules_to_calibrate:
-            noah_params_str = self._get_config_value(lambda: self.config.model.ngen.noah_params_to_calibrate, default='refkdt,slope,smcmax,dksat,bexp', dict_key='NGEN_NOAH_PARAMS_TO_CALIBRATE')
+            noah_params_str = self._get_config_value(
+                lambda: self.config.model.ngen.noah_params_to_calibrate,
+                dict_key='NGEN_NOAH_PARAMS_TO_CALIBRATE',
+            )
             if noah_params_str is None:
                 noah_params_str = 'refkdt,slope,smcmax,dksat,bexp'
             params['NOAH'] = [p.strip() for p in noah_params_str.split(',') if p.strip()]
 
         # PET parameters
         if 'PET' in self.modules_to_calibrate:
-            pet_params_str = self._get_config_value(lambda: self.config.model.ngen.pet_params_to_calibrate, default='wind_speed_measurement_height_m', dict_key='NGEN_PET_PARAMS_TO_CALIBRATE')
+            pet_params_str = self._get_config_value(
+                lambda: self.config.model.ngen.pet_params_to_calibrate,
+                dict_key='NGEN_PET_PARAMS_TO_CALIBRATE',
+            )
             if pet_params_str is None:
                 pet_params_str = 'wind_speed_measurement_height_m'
             params['PET'] = [p.strip() for p in pet_params_str.split(',') if p.strip()]
 
         # TOPMODEL parameters
         if 'TOPMODEL' in self.modules_to_calibrate:
-            topmodel_params_str = self._get_config_value(lambda: self.config.model.ngen.topmodel_params_to_calibrate, default='m,lnTe,Srmax,td', dict_key='NGEN_TOPMODEL_PARAMS_TO_CALIBRATE')
+            topmodel_params_str = self._get_config_value(lambda: None, default='m,lnTe,Srmax,td', dict_key='NGEN_TOPMODEL_PARAMS_TO_CALIBRATE')
             if topmodel_params_str is None:
                 topmodel_params_str = 'm,lnTe,Srmax,td'
             params['TOPMODEL'] = [p.strip() for p in topmodel_params_str.split(',') if p.strip()]
 
         # SAC-SMA parameters
         if 'SACSMA' in self.modules_to_calibrate:
-            sacsma_params_str = self._get_config_value(lambda: self.config.model.ngen.sacsma_params_to_calibrate, default='UZTWM,UZFWM,UZK,LZTWM,LZFPM,LZFSM,LZPK,LZSK,ZPERC,REXP,PFREE', dict_key='NGEN_SACSMA_PARAMS_TO_CALIBRATE')
+            sacsma_params_str = self._get_config_value(
+                lambda: self.config.model.ngen.sacsma_params_to_calibrate,
+                dict_key='NGEN_SACSMA_PARAMS_TO_CALIBRATE',
+            )
             if sacsma_params_str is None:
                 sacsma_params_str = 'UZTWM,UZFWM,UZK,LZTWM,LZFPM,LZFSM,LZPK,LZSK,ZPERC,REXP,PFREE'
             params['SACSMA'] = [p.strip() for p in sacsma_params_str.split(',') if p.strip()]
 
         # Snow-17 parameters
         if 'SNOW17' in self.modules_to_calibrate:
-            snow17_params_str = self._get_config_value(lambda: self.config.model.ngen.snow17_params_to_calibrate, default='SCF,MFMAX,MFMIN,TIPM,PLWHC', dict_key='NGEN_SNOW17_PARAMS_TO_CALIBRATE')
+            snow17_params_str = self._get_config_value(
+                lambda: self.config.model.ngen.snow17_params_to_calibrate,
+                dict_key='NGEN_SNOW17_PARAMS_TO_CALIBRATE',
+            )
             if snow17_params_str is None:
                 snow17_params_str = 'SCF,MFMAX,MFMIN,TIPM,PLWHC'
             params['SNOW17'] = [p.strip() for p in snow17_params_str.split(',') if p.strip()]
@@ -347,9 +367,10 @@ class NgenParameterManager(BaseParameterManager):
         for param_name, expected_value in param_dict.items():
             # Check if parameter appears in file
             if param_name in content or param_name.replace('_', '.') in content:
-                self.logger.info(f"✓ Parameter {param_name} found in config")
+                self.logger.debug(f"Parameter {param_name} found in config")
             else:
-                self.logger.error(f"✗ Parameter {param_name} NOT found in config")
+                log_once(self.logger, logging.ERROR, key=f'ngen-param-not-found-{param_name}',
+                          message=f"Parameter {param_name} NOT found in config")
                 all_found = False
 
         return all_found
@@ -419,7 +440,8 @@ class NgenParameterManager(BaseParameterManager):
                         cfg[k] = v
                         updated += 1
                     else:
-                        self.logger.warning(f"CFE parameter {k} not found in JSON config")
+                        log_once(self.logger, logging.WARNING, key=f'ngen-cfe-json-missing-{k}',
+                                 message=f"CFE parameter {k} not found in JSON config")
                 with open(self.cfe_config, 'w', encoding='utf-8') as f:
                     json.dump(cfg, f, indent=2)
                 self.logger.debug(f"Updated CFE JSON with {updated} parameters")
@@ -489,7 +511,10 @@ class NgenParameterManager(BaseParameterManager):
             # Determine num_timesteps from config using FORCING_TIME_STEP_SIZE
             start_time = self._get_config_value(lambda: self.config.domain.time_start, dict_key='EXPERIMENT_TIME_START')
             end_time = self._get_config_value(lambda: self.config.domain.time_end, dict_key='EXPERIMENT_TIME_END')
-            forcing_timestep = self._get_config_value(lambda: self.config.forcing.time_step_size, default=3600, dict_key='FORCING_TIME_STEP_SIZE')
+            forcing_timestep = self._get_config_value(
+                lambda: self.config.forcing.time_step_size,
+                dict_key='FORCING_TIME_STEP_SIZE',
+            )
             try:
                 forcing_timestep = int(forcing_timestep)
             except (ValueError, TypeError):
@@ -542,7 +567,8 @@ class NgenParameterManager(BaseParameterManager):
             # Warn about any requested params we couldn't find in the BMI file
             for p in params:
                 if p not in updated and p in keymap:
-                    self.logger.warning(f"CFE parameter {p} not found in BMI config {path.name}")
+                    log_once(self.logger, logging.WARNING, key=f'ngen-cfe-bmi-missing-{p}',
+                             message=f"CFE parameter {p} not found in BMI config {path.name}")
 
             path.write_text("\n".join(lines) + "\n", encoding='utf-8')
             self.logger.debug(f"Updated CFE BMI text ({path.name}) with {len(updated)} parameters")
@@ -593,7 +619,8 @@ class NgenParameterManager(BaseParameterManager):
                 cfg[key] = value
                 updated += 1
             else:
-                self.logger.warning(f"NOAH parameter {key} not in JSON config")
+                log_once(self.logger, logging.WARNING, key=f'ngen-noah-json-missing-{key}',
+                         message=f"NOAH parameter {key} not in JSON config")
 
         with open(self.noah_config, 'w', encoding='utf-8') as f:
             json.dump(cfg, f, indent=2)
@@ -664,8 +691,10 @@ class NgenParameterManager(BaseParameterManager):
             if updated:
                 updated_inputs += 1
             else:
-                self.logger.warning(
-                    f"NOAH param {param_name} ({section}.{key}) not found in {input_file.name}"
+                log_once(
+                    self.logger, logging.WARNING,
+                    key=f'ngen-noah-input-missing-{param_name}',
+                    message=f"NOAH param {param_name} ({section}.{key}) not found in {input_file.name}",
                 )
 
         if updated_inputs > 0:
@@ -806,8 +835,10 @@ class NgenParameterManager(BaseParameterManager):
             if self._edit_noah_tbl_value(table_path, variable, col, params[param_name], isltyp):
                 updated_tbls += 1
             else:
-                self.logger.warning(
-                    f"NOAH TBL param {param_name} ({fname}:{variable}[{col}]) not found/updated"
+                log_once(
+                    self.logger, logging.WARNING,
+                    key=f'ngen-noah-tbl-missing-{param_name}',
+                    message=f"NOAH TBL param {param_name} ({fname}:{variable}[{col}]) not found/updated",
                 )
 
         if updated_tbls > 0:
@@ -832,7 +863,8 @@ class NgenParameterManager(BaseParameterManager):
                         cfg[k] = v
                         up += 1
                     else:
-                        self.logger.warning(f"PET parameter {k} not in JSON config")
+                        log_once(self.logger, logging.WARNING, key=f'ngen-pet-json-missing-{k}',
+                                 message=f"PET parameter {k} not in JSON config")
                 with open(self.pet_config, 'w', encoding='utf-8') as f:
                     json.dump(cfg, f, indent=2)
                 self.logger.debug(f"Updated PET JSON with {up} parameter(s)")
@@ -863,7 +895,10 @@ class NgenParameterManager(BaseParameterManager):
             # Determine num_timesteps from config using FORCING_TIME_STEP_SIZE
             start_time = self._get_config_value(lambda: self.config.domain.time_start, dict_key='EXPERIMENT_TIME_START')
             end_time = self._get_config_value(lambda: self.config.domain.time_end, dict_key='EXPERIMENT_TIME_END')
-            forcing_timestep = self._get_config_value(lambda: self.config.forcing.time_step_size, default=3600, dict_key='FORCING_TIME_STEP_SIZE')
+            forcing_timestep = self._get_config_value(
+                lambda: self.config.forcing.time_step_size,
+                dict_key='FORCING_TIME_STEP_SIZE',
+            )
             try:
                 forcing_timestep = int(forcing_timestep)
             except (ValueError, TypeError):
@@ -929,7 +964,8 @@ class NgenParameterManager(BaseParameterManager):
 
             for p in params:
                 if p in keymap and p not in updated:
-                    self.logger.warning(f"PET parameter {p} not found in {path.name}")
+                    log_once(self.logger, logging.WARNING, key=f'ngen-pet-missing-{p}',
+                             message=f"PET parameter {p} not found in {path.name}")
 
             if updated:
                 path.write_text("\n".join(lines) + "\n", encoding='utf-8')
@@ -982,7 +1018,8 @@ class NgenParameterManager(BaseParameterManager):
 
             for p in params:
                 if p in keymap and p not in updated:
-                    self.logger.warning(f"TOPMODEL parameter {p} not found in {path.name}")
+                    log_once(self.logger, logging.WARNING, key=f'ngen-topmodel-missing-{p}',
+                             message=f"TOPMODEL parameter {p} not found in {path.name}")
 
             if updated:
                 path.write_text("\n".join(lines) + "\n", encoding='utf-8')
@@ -1039,7 +1076,8 @@ class NgenParameterManager(BaseParameterManager):
 
             for p in params:
                 if p.lower() not in updated:
-                    self.logger.warning(f"SAC-SMA parameter {p} not found in {path.name}")
+                    log_once(self.logger, logging.WARNING, key=f'ngen-sacsma-missing-{p}',
+                             message=f"SAC-SMA parameter {p} not found in {path.name}")
 
             if updated:
                 path.write_text("\n".join(lines) + "\n", encoding='utf-8')
@@ -1130,7 +1168,8 @@ class NgenParameterManager(BaseParameterManager):
 
             for p in params:
                 if p.lower() not in updated:
-                    self.logger.warning(f"Snow-17 parameter {p} not found in {path.name}")
+                    log_once(self.logger, logging.WARNING, key=f'ngen-snow17-missing-{p}',
+                             message=f"Snow-17 parameter {p} not found in {path.name}")
 
             if updated:
                 path.write_text("\n".join(lines) + "\n", encoding='utf-8')

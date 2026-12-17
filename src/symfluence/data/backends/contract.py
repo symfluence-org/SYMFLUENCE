@@ -69,8 +69,8 @@ from typing import Any, Protocol, runtime_checkable
 #: the version they target via ``AcquisitionBackend.interface_version`` /
 #: ``ObservationBackend.interface_version``.
 #:
-#: PRE-1.0 SEMANTICS: while the major version is 0, a MINOR bump is a
-#: BREAKING change (enforced by :func:`is_compatible`). 0.2.0 added the
+#: PRE-1.0 SEMANTICS: each MINOR bump is additive-only — it never removes or
+#: changes an existing flavour's types. 0.2.0 added the
 #: observation flavour (``ObservationCapability`` / ``ObservationRequest`` /
 #: ``ObservationBackend``); 0.3.0 added the attribute flavour
 #: (``AttributeCapability`` / ``AttributeRequest`` / ``AttributeBackend``,
@@ -82,9 +82,16 @@ from typing import Any, Protocol, runtime_checkable
 #: ``dataset_doi`` / ``dataset_version`` / ``dataset_checksum`` on
 #: ``ObservationCapability``) so DATASET_ARTIFACT sources are admitted by a
 #: provenance gate (DOI+version+checksum+license) rather than the parity gate.
-#: Backends hardcoding an older target are *detected* as skew by the
-#: selection layer and declined — never silently claimed compatible.
-PROTOCOL_VERSION = "0.5.0"
+#: 0.6.0 dropped the synchronized pip upper caps on the community-service
+#: packages: services release independently and the resolver picks each
+#: newest release, with compatibility enforced HERE at registration time
+#: rather than by pinning. Backends targeting an older-or-equal minor are
+#: compatible (additive-only minors mean they use only types the protocol
+#: still ships); FORWARD skew — a backend targeting a NEWER minor than the
+#: running framework — is declined by :func:`is_compatible`, never silently
+#: claimed compatible, because the framework may lack the newer flavour's
+#: types.
+PROTOCOL_VERSION = "0.6.0"
 
 #: Name of the sidecar manifest written next to acquired raw files. The
 #: persisted, declared schema lets resumed runs dispatch preprocessing
@@ -470,9 +477,10 @@ def is_compatible(backend_version: str, protocol_version: str = PROTOCOL_VERSION
     compatible (it uses only types the protocol still ships); FORWARD skew —
     a backend targeting a NEWER minor than the framework's protocol — is the
     breaking case and is declined (the framework lacks the newer flavour's
-    types). This is what lets a contract-0.2.0 forcing/observation backend
-    keep working unchanged when the in-tree protocol advances to 0.3.0, while
-    a 0.3.0 backend is still detected as skew on a 0.2.0 framework.
+    types). This runtime guard is what makes the uncapped community-service
+    pip requirements safe: services release independently, and a service
+    release that genuinely needs a newer contract is cleanly declined at
+    registration on an older framework instead of failing mid-run.
     """
     try:
         backend = parse_version(backend_version)

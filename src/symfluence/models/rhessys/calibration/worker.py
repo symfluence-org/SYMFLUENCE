@@ -12,20 +12,23 @@ import logging
 import os
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, Optional
 
-import numpy as np
 import pandas as pd
 
-from symfluence.core.constants import ModelDefaults
+from symfluence.core.calibration.workers.base_worker import run_worker_task
+from symfluence.core.calibration.workers.streamflow_worker import StreamflowWorker
+from symfluence.core.exceptions import ModelExecutionError
+from symfluence.core.logging_utils import log_once
+from symfluence.core.mixins.config import resolve_config_value
+from symfluence.core.path_resolver import resolve_install_executable
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.evaluation.utilities import StreamflowMetrics
-from symfluence.optimization.workers.base_worker import BaseWorker, WorkerTask
 
 
 @R.workers.add('RHESSys')
-class RHESSysWorker(BaseWorker):
+class RHESSysWorker(StreamflowWorker):
     """
     Worker for RHESSys model calibration.
 
@@ -45,9 +48,6 @@ class RHESSysWorker(BaseWorker):
             logger: Logger instance
         """
         super().__init__(config, logger)
-
-    # Shared utilities
-    _streamflow_metrics = StreamflowMetrics()
 
     def apply_parameters(
         self,
@@ -164,7 +164,8 @@ class RHESSysWorker(BaseWorker):
                     params_by_file[def_file_name] = {}
                 params_by_file[def_file_name][param_name] = value
             else:
-                self.logger.warning(f"Unknown RHESSys parameter '{param_name}' - not in PARAM_FILE_MAP")
+                log_once(self.logger, logging.WARNING, key=f'rhessys-unknown-param-{param_name}',
+                         message=f"Unknown RHESSys parameter '{param_name}' - not in PARAM_FILE_MAP")
 
         total_params_updated = 0
 
@@ -172,7 +173,8 @@ class RHESSysWorker(BaseWorker):
         for def_file_name, file_params in params_by_file.items():
             def_file = defs_dir / def_file_name
             if not def_file.exists():
-                self.logger.warning(f"Definition file not found: {def_file}")
+                log_once(self.logger, logging.WARNING, key=f'rhessys-def-missing-{def_file}',
+                         message=f"Definition file not found: {def_file}")
                 continue
 
             with open(def_file, 'r', encoding='utf-8') as f:
@@ -223,9 +225,13 @@ class RHESSysWorker(BaseWorker):
             # Check for unmatched parameters - use INFO level to ensure visibility
             unmatched = set(file_params.keys()) - params_matched
             if unmatched:
-                self.logger.info(
-                    f"RHESSys params NOT FOUND in {def_file_name}: {unmatched}. "
-                    f"Looking for pattern: 'value<whitespace>param_name'"
+                log_once(
+                    self.logger, logging.INFO,
+                    key=f'rhessys-params-unmatched-{def_file_name}',
+                    message=(
+                        f"RHESSys params NOT FOUND in {def_file_name}: {unmatched}. "
+                        f"Looking for pattern: 'value<whitespace>param_name'"
+                    ),
                 )
 
             total_params_updated += len(params_matched)
@@ -262,8 +268,8 @@ class RHESSysWorker(BaseWorker):
         """
         try:
             # Get paths
-            domain_name = config.get('DOMAIN_NAME')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
             project_dir = data_dir / f'domain_{domain_name}'
             rhessys_input_dir = project_dir / 'settings' / 'RHESSys'
 
@@ -297,9 +303,14 @@ class RHESSysWorker(BaseWorker):
             env = os.environ.copy()
             lib_paths = []
             rhessys_bin_dir = rhessys_exe.parent
+            # libwmfire.so ships inside the RHESSys install tree (installs/rhessys/lib),
+            # NOT under installs/wmfire/lib. Mirror RHESSysRunner._get_run_environment():
+            # without this dir on the search path, the binary fails at dynamic-link time
+            # ("libwmfire.so: cannot open shared object file") on every calibration eval.
+            rhessys_lib_dir = rhessys_bin_dir.parent / "lib"
             wmfire_lib_dir = data_dir / "installs" / "wmfire" / "lib"
 
-            for lib_dir in [rhessys_bin_dir, wmfire_lib_dir]:
+            for lib_dir in [rhessys_bin_dir, rhessys_lib_dir, wmfire_lib_dir]:
                 if lib_dir.exists():
                     lib_paths.append(str(lib_dir))
 
@@ -323,7 +334,7 @@ class RHESSysWorker(BaseWorker):
 
             try:
                 with open(stdout_file, 'w', encoding='utf-8') as stdout_f, open(stderr_file, 'w', encoding='utf-8') as stderr_f:
-                    result = subprocess.run(
+                    result = run_subprocess(
                         cmd,
                         cwd=str(rhessys_output_dir),
                         env=env,
@@ -391,19 +402,39 @@ class RHESSysWorker(BaseWorker):
         if hasattr(self, cache_key):
             return getattr(self, cache_key)
         try:
-            result = subprocess.run(
+            # Put the install lib dir on the library path so a binary linked
+            # against libwmfire (the patched build) can load during this probe.
+            # Without it the probe fails with "libwmfire.so: cannot open shared
+            # object file", the flag is silently dropped, and calibration runs
+            # WITHOUT the subsurface-to-GW recharge pathway — silently capping
+            # skill (observed: KGE 0.365 instead of ~0.83, matching an unpatched
+            # binary). run_model already sets this path; the probe must too.
+            env = os.environ.copy()
+            lib_dir = exe.parent.parent / 'lib'
+            if lib_dir.is_dir():
+                for _var in ('LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH'):
+                    env[_var] = str(lib_dir) + (
+                        os.pathsep + env[_var] if env.get(_var) else '')
+            result = run_subprocess(
                 [str(exe), '-subsurfacegw', '-w', '/dev/null'],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, text=True, timeout=5, check=False, env=env,
             )
             stderr = result.stderr + result.stdout
+            # A binary that could not even load its shared libs tells us nothing
+            # about flag support — do NOT treat that as "supported" (it would pass
+            # the flag to a binary that then also fails at run time).
+            if 'cannot open shared object' in stderr.lower() or 'error while loading' in stderr.lower():
+                raise ModelExecutionError(
+                    f"RHESSys probe could not load libraries: {stderr.strip()[:200]}"
+                )
             supported = not ('invalid' in stderr.lower() and 'subsurfacegw' in stderr.lower())
             if not supported:
-                self.logger.info(
+                self.logger.debug(
                     "RHESSys binary does not support -subsurfacegw; "
                     "calibrating without subsurface-to-GW recharge pathway"
                 )
             else:
-                self.logger.info("RHESSys binary supports -subsurfacegw (SYMFLUENCE-patched)")
+                self.logger.debug("RHESSys binary supports -subsurfacegw (SYMFLUENCE-patched)")
             setattr(self, cache_key, supported)
             return supported
         except Exception:  # noqa: BLE001 — calibration resilience
@@ -412,16 +443,22 @@ class RHESSysWorker(BaseWorker):
 
     def _get_rhessys_executable(self, config: Dict[str, Any], data_dir: Path) -> Path:
         """Get RHESSys executable path."""
-        install_path = config.get('RHESSYS_INSTALL_PATH', 'default')
-        exe_name = config.get('RHESSYS_EXE', 'rhessys')
-        if install_path == 'default':
-            return data_dir / "installs" / "rhessys" / "bin" / exe_name
-        # If install_path is a directory, append exe_name
-        install_path = Path(install_path)
-        if install_path.is_dir():
-            return install_path / exe_name
-        # If it's already a full path to executable
-        return install_path
+        install_path = resolve_config_value(
+            config,
+            lambda: config.model.rhessys.install_path,
+            dict_key='RHESSYS_INSTALL_PATH',
+        )
+        exe_name = resolve_config_value(config, lambda: config.model.rhessys.exe, dict_key='RHESSYS_EXE')
+        # A directory install_path gets exe_name appended; otherwise it is the full path
+        exe = resolve_install_executable(install_path, data_dir, 'installs/rhessys/bin', exe_name)
+        # Windows builds produce <name>.exe even when the config declares a bare
+        # name; fall back to the .exe variant when the bare path is absent (else
+        # every eval reports "executable not found" -> 100% crash rate).
+        if exe.suffix != '.exe':
+            exe_win = exe.with_suffix('.exe')
+            if exe_win.exists():
+                return exe_win
+        return exe
 
     def _build_command(
         self,
@@ -432,7 +469,7 @@ class RHESSysWorker(BaseWorker):
         output_dir: Path
     ) -> list:
         """Build RHESSys command line."""
-        domain_name = config.get('DOMAIN_NAME')
+        domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
 
         # Use worker-specific defs directory if available
         worker_defs_dir = settings_dir / 'defs'
@@ -464,11 +501,12 @@ class RHESSysWorker(BaseWorker):
                 self._create_worker_header(original_hdr, worker_hdr, worker_defs_dir, rhessys_input_dir)
                 self.logger.debug(f"Created/updated worker header: {worker_hdr}")
         else:
-            self.logger.warning(f"Worker defs directory does not exist: {worker_defs_dir}")
+            log_once(self.logger, logging.WARNING, key=f'rhessys-defs-dir-missing-{worker_defs_dir}',
+                     message=f"Worker defs directory does not exist: {worker_defs_dir}")
 
         # Parse dates
-        start_str = config.get('EXPERIMENT_TIME_START', '2004-01-01 01:00')
-        end_str = config.get('EXPERIMENT_TIME_END', '2004-12-31 23:00')
+        start_str = resolve_config_value(config, lambda: config.domain.time_start, '2004-01-01 01:00', 'EXPERIMENT_TIME_START')
+        end_str = resolve_config_value(config, lambda: config.domain.time_end, '2004-12-31 23:00', 'EXPERIMENT_TIME_END')
         start_date = pd.to_datetime(start_str)
         end_date = pd.to_datetime(end_str)
 
@@ -499,8 +537,10 @@ class RHESSysWorker(BaseWorker):
                 hdr_lines = hdr_content.split('\n')[:4]
             self.logger.debug(f"Header file content (first 4 lines): {hdr_lines}")
 
-            # CRITICAL: Verify header points to worker defs, not original defs
-            worker_defs_str = str(worker_defs_dir)
+            # CRITICAL: Verify header points to worker defs, not original defs.
+            # The header is written with forward-slash def paths (see
+            # _create_worker_header), so compare against the POSIX form.
+            worker_defs_str = worker_defs_dir.as_posix()
             if worker_defs_str in hdr_content:
                 self.logger.debug(f"Header CORRECTLY points to worker defs: {worker_defs_str}")
             else:
@@ -557,31 +597,50 @@ class RHESSysWorker(BaseWorker):
         cmd.extend(['-longwaveevap'])
 
         # Fire spread if WMFire is enabled
-        wmfire_enabled = config.get('RHESSYS_USE_WMFIRE', False)
+        wmfire_enabled = resolve_config_value(
+            config,
+            lambda: config.model.rhessys.use_wmfire,
+            dict_key='RHESSYS_USE_WMFIRE',
+        )
         if wmfire_enabled:
             fire_dir = rhessys_input_dir / "fire"
             patch_grid = fire_dir / "patch_grid.txt"
             dem_grid = fire_dir / "dem_grid.txt"
             if patch_grid.exists() and dem_grid.exists():
-                resolution = config.get('WMFIRE_GRID_RESOLUTION', 30)
+                resolution = resolve_config_value(
+                    config,
+                    lambda: config.model.rhessys.wmfire.grid_resolution,
+                    dict_key='WMFIRE_GRID_RESOLUTION',
+                )
                 cmd.extend(["-firespread", str(resolution), str(patch_grid), str(dem_grid)])
                 self.logger.debug(f"WMFire fire spread enabled: {resolution}m resolution")
             else:
-                self.logger.warning(
-                    f"WMFire is enabled but fire grid files not found at {fire_dir}. "
-                    "Fire spread will be disabled for calibration."
+                log_once(
+                    self.logger, logging.WARNING,
+                    key=f'rhessys-wmfire-grids-missing-{fire_dir}',
+                    message=(
+                        f"WMFire is enabled but fire grid files not found at {fire_dir}. "
+                        "Fire spread will be disabled for calibration."
+                    ),
                 )
 
         # Subgrid variability for lumped mode (-stdev enables variance-based return flow)
         # This uses normal distribution around mean sat_deficit to generate partial saturation
-        std_scale = config.get('RHESSYS_STD_SCALE', 1.0)
+        std_scale = resolve_config_value(config, lambda: config.model.rhessys.std_scale, dict_key='RHESSYS_STD_SCALE')
         if std_scale > 0:
             cmd.extend(["-stdev", str(std_scale)])
             self.logger.debug(f"Subgrid variability enabled with std_scale={std_scale}")
 
         # Subsurface-to-GW recharge pathway (SYMFLUENCE Patch 1)
         # Requires SYMFLUENCE-patched build (symfluence binary install rhessys --patched)
-        if self._binary_supports_subsurfacegw(exe):
+        # Same switch as the runner (RHESSYS_USE_SUBSURFACE_GW); previously the
+        # worker always added the flag when the binary supported it.
+        use_subsurface_gw = resolve_config_value(
+            config,
+            lambda: config.model.rhessys.use_subsurface_gw,
+            dict_key='RHESSYS_USE_SUBSURFACE_GW',
+        )
+        if use_subsurface_gw and self._binary_supports_subsurfacegw(exe):
             cmd.extend(["-subsurfacegw"])
 
         return cmd
@@ -631,11 +690,25 @@ class RHESSysWorker(BaseWorker):
 
         for line in lines:
             stripped = line.strip()
-            # Match lines that are file paths ending in .def
-            if stripped.endswith('.def') and '/' in stripped:
-                # Extract just the filename (e.g. basin.def)
-                def_filename = Path(stripped).name
-                new_path = str(worker_defs_dir / def_filename)
+            # Match lines that are file paths ending in .def. Accept either path
+            # separator: on native Windows the preprocessor writes the header
+            # with backslash paths (C:\...\defs\basin.def), so a '/'-only check
+            # would never fire and the header would keep pointing at the original
+            # (non-worker) defs -- causing a HEADER MISMATCH and RHESSys reading
+            # the wrong def files.
+            if stripped.endswith('.def') and ('/' in stripped or '\\' in stripped):
+                # Extract just the filename (e.g. basin.def). PureWindowsPath
+                # splits on both separators so a POSIX or Windows path both work.
+                def_filename = PureWindowsPath(stripped).name
+                # Emit the def path with FORWARD slashes even on Windows. RHESSys
+                # (construct_*_defaults.c) derives the "<pre>_<name>.params" output
+                # filename by tokenising this path on '/' only; a backslash path is
+                # never split, so the whole "C:\...\soil.def" becomes the basename
+                # and RHESSys tries to open "rhessys_C:\...soil.params" -- an
+                # invalid name (embedded ':' / '\\') that aborts the run. A
+                # forward-slash path tokenises correctly and Windows fopen() still
+                # opens it.
+                new_path = (worker_defs_dir / def_filename).as_posix()
                 new_lines.append(new_path + '\n')
                 replacements += 1
                 self.logger.debug(f"Header path: {stripped} -> {new_path}")
@@ -643,9 +716,13 @@ class RHESSysWorker(BaseWorker):
                 new_lines.append(line)
 
         if replacements == 0:
-            self.logger.warning(
-                f"No .def path replacements made in header file. "
-                f"Header content: '{(''.join(lines))[:500]}...'"
+            log_once(
+                self.logger, logging.WARNING,
+                key='rhessys-header-no-def-paths',
+                message=(
+                    f"No .def path replacements made in header file. "
+                    f"Header content: '{(''.join(lines))[:500]}...'"
+                ),
             )
         else:
             self.logger.debug(
@@ -687,7 +764,8 @@ class RHESSysWorker(BaseWorker):
                     files_removed += 1
                     self.logger.debug(f"Removed stale output: {direct_file}")
                 except (OSError, IOError) as e:
-                    self.logger.warning(f"Could not remove stale file {direct_file}: {e}")
+                    log_once(self.logger, logging.WARNING, key=f'rhessys-stale-file-{direct_file}',
+                                  message=f"Could not remove stale file {direct_file}: {e}")
 
         # Clean the RHESSys-specific output file with wildcard
         for file_path in output_dir.glob('rhessys_*.daily'):
@@ -695,194 +773,94 @@ class RHESSysWorker(BaseWorker):
                 file_path.unlink()
                 files_removed += 1
             except (OSError, IOError) as e:
-                self.logger.warning(f"Could not remove stale file {file_path}: {e}")
+                log_once(self.logger, logging.WARNING, key=f'rhessys-stale-file-{file_path}',
+                          message=f"Could not remove stale file {file_path}: {e}")
 
         for file_path in output_dir.glob('rhessys_*.hourly'):
             try:
                 file_path.unlink()
                 files_removed += 1
             except (OSError, IOError) as e:
-                self.logger.warning(f"Could not remove stale file {file_path}: {e}")
+                log_once(self.logger, logging.WARNING, key=f'rhessys-stale-file-{file_path}',
+                          message=f"Could not remove stale file {file_path}: {e}")
 
         if files_removed > 0:
             self.logger.debug(f"Cleaned up {files_removed} stale RHESSys output files from {output_dir}")
 
-    def calculate_metrics(
+    def read_simulated_streamflow(
         self,
         output_dir: Path,
         config: Dict[str, Any],
         **kwargs
-    ) -> Dict[str, Any]:
-        """
-        Calculate metrics from RHESSys output.
+    ) -> Optional[pd.Series]:
+        """Read simulated RHESSys daily discharge (m3/s), auto-trimming spinup if no period is set."""
+        sim_dir = Path(kwargs.get('sim_dir', output_dir))
+        experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, 'run_1', 'EXPERIMENT_ID')
+        possible_paths = [
+            sim_dir / 'rhessys_basin.daily',
+            sim_dir / 'simulations' / experiment_id / 'RHESSys' / 'rhessys_basin.daily',
+        ]
+        sim_file = next((p for p in possible_paths if p.exists()), None)
+        if sim_file is None:
+            found = list(sim_dir.glob('**/rhessys_basin.daily'))
+            sim_file = found[0] if found else None
+        if sim_file is None:
+            raise ModelExecutionError(f"rhessys_basin.daily not found in {sim_dir}")
 
-        Args:
-            output_dir: Directory containing model outputs
-            config: Configuration dictionary
-            **kwargs: Additional arguments
+        sim_df = pd.read_csv(sim_file, sep=r'\s+', header=0)
+        self.logger.debug(f"Read {len(sim_df)} rows from {sim_file}")
 
-        Returns:
-            Dictionary of metric names to values
-        """
-        try:
-            # Get simulation directory
-            sim_dir = Path(kwargs.get('sim_dir', output_dir))
+        # Prefer unrouted 'streamflow' for lumped calibration; fall back to 'routedstreamflow'.
+        if 'streamflow' in sim_df.columns:
+            streamflow_mm = sim_df['streamflow'].values
+        elif 'routedstreamflow' in sim_df.columns:
+            streamflow_mm = sim_df['routedstreamflow'].values
+        else:
+            raise ModelExecutionError("No streamflow column found in basin.daily")
 
-            # Read RHESSys output - robustly locate the file
-            # RHESSys produces output in a nested structure: [sim_dir]/simulations/[experiment_id]/RHESSys/
-            experiment_id = config.get('EXPERIMENT_ID', 'run_1')
-            possible_paths = [
-                sim_dir / 'rhessys_basin.daily',
-                sim_dir / 'simulations' / experiment_id / 'RHESSys' / 'rhessys_basin.daily',
-            ]
-
-            sim_file = None
-            for path in possible_paths:
-                if path.exists():
-                    sim_file = path
-                    break
-
-            if not sim_file:
-                # Last resort: try recursive glob
-                found = list(sim_dir.glob('**/rhessys_basin.daily'))
-                if found:
-                    sim_file = found[0]
-
-            if not sim_file:
-                self.logger.error(f"rhessys_basin.daily not found in {sim_dir}")
-                return {'kge': self.penalty_score, 'error': 'rhessys_basin.daily not found'}
-
-            sim_df = pd.read_csv(sim_file, sep=r'\s+', header=0)
-            self.logger.debug(f"Read {len(sim_df)} rows from {sim_file}")
-
-            # Get streamflow in mm/day
-            # Use unrouted 'streamflow' for calibration. The 'routedstreamflow'
-            # column applies a gamma-function routing that artificially damps
-            # peak flows in single-patch (lumped) models where there is no
-            # spatial network to route through. This causes low variability
-            # ratio (alpha) in KGE. For distributed models, routedstreamflow
-            # would be more appropriate but for lumped calibration, the raw
-            # hillslope streamflow is the correct signal.
-            if 'streamflow' in sim_df.columns:
-                streamflow_mm = sim_df['streamflow'].values
-            elif 'routedstreamflow' in sim_df.columns:
-                streamflow_mm = sim_df['routedstreamflow'].values
-            else:
-                self.logger.error("No streamflow column found in basin.daily")
-                return {'kge': self.penalty_score, 'error': 'No streamflow column'}
-
-            # Convert to m³/s using catchment area from shared utility
-            domain_name = config.get('DOMAIN_NAME')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-            project_dir = data_dir / f'domain_{domain_name}'
-
-            # Cache catchment area to avoid repeated shapefile reads
-            cache_key = f"_cached_area_{domain_name}"
-            if hasattr(self, cache_key):
-                area_km2 = getattr(self, cache_key)
-            else:
-                area_km2 = self._streamflow_metrics.get_catchment_area(
-                    config, project_dir, domain_name, source='shapefile'
-                )
-                setattr(self, cache_key, area_km2)
-                self.logger.debug(f"Cached catchment area: {area_km2:.2f} km²")
-            area_m2 = area_km2 * 1e6  # Convert km² to m²
-
-            # Q (m³/s) = Q (mm/day) * area (m²) / 86400 / 1000
-            streamflow_m3s = streamflow_mm * area_m2 / 86400 / 1000
-
-            # Check for NaN values in simulation
-            nan_count = pd.isna(streamflow_m3s).sum()
-            if nan_count > 0:
-                self.logger.warning(
-                    f"RHESSys output contains {nan_count} NaN values out of {len(streamflow_m3s)} timesteps"
-                )
-
-            # Check for zero discharge (model didn't produce runoff)
-            if streamflow_m3s.sum() == 0:
-                self.logger.warning(
-                    "RHESSys simulation produced zero streamflow - check model parameters"
-                )
-                return {'kge': self.penalty_score, 'error': 'Zero streamflow from model'}
-
-            # Create dates
-            sim_dates = pd.to_datetime(
-                sim_df.apply(
-                    lambda r: f"{int(r['year'])}-{int(r['month']):02d}-{int(r['day']):02d}",
-                    axis=1
-                )
+        project_dir, domain_name = self._project_location(config)
+        cache_key = f"_cached_area_{domain_name}"
+        if hasattr(self, cache_key):
+            area_km2 = getattr(self, cache_key)
+        else:
+            area_km2 = self._streamflow_metrics.get_catchment_area(
+                config, project_dir, domain_name, source='shapefile'
             )
-            sim_series = pd.Series(streamflow_m3s, index=sim_dates)
+            setattr(self, cache_key, area_km2)
+            self.logger.debug(f"Cached catchment area: {area_km2:.2f} km²")
 
-            # Load observations - cache to avoid repeated CSV reads
-            obs_cache_key = f"_cached_obs_{domain_name}"
-            if hasattr(self, obs_cache_key):
-                obs_values, obs_index = getattr(self, obs_cache_key)
-            else:
-                obs_values, obs_index = self._streamflow_metrics.load_observations(
-                    config, project_dir, domain_name, resample_freq='D'
-                )
-                if obs_values is not None:
-                    setattr(self, obs_cache_key, (obs_values, obs_index))
-                    self.logger.debug(f"Cached {len(obs_values)} observations")
-            if obs_values is None:
-                self.logger.error("Observations not found for metric calculation")
-                return {'kge': self.penalty_score, 'error': 'Observations not found'}
+        streamflow_m3s = streamflow_mm * (area_km2 * 1e6) / 86400 / 1000
 
-            obs_series = pd.Series(obs_values, index=obs_index)
+        nan_count = int(pd.isna(streamflow_m3s).sum())
+        if nan_count > 0:
+            log_once(
+                self.logger, logging.WARNING,
+                key='rhessys-output-nan',
+                message=f"RHESSys output contains {nan_count} NaN values out of {len(streamflow_m3s)} timesteps",
+            )
+        if streamflow_m3s.sum() == 0:
+            log_once(
+                self.logger, logging.WARNING,
+                key='rhessys-zero-streamflow',
+                message="RHESSys simulation produced zero streamflow - check model parameters",
+            )
+            raise ModelExecutionError("Zero streamflow from model")
 
-            # Align and calculate metrics
-            try:
-                # Parse calibration period if specified
-                calib_period_tuple = None
-                calib_period_str = config.get('CALIBRATION_PERIOD', '')
-                if calib_period_str:
-                    try:
-                        start_str, end_str = calib_period_str.split(',')
-                        calib_period_tuple = (start_str.strip(), end_str.strip())
-                    except (ValueError, IndexError) as e:
-                        self.logger.warning(f"Could not parse calibration period '{calib_period_str}': {e}")
+        sim_dates = pd.to_datetime(sim_df[['year', 'month', 'day']])
+        sim_series = pd.Series(streamflow_m3s, index=sim_dates)
 
-                # Auto-exclude spinup: if no calibration period is set, skip the
-                # first year of simulation to avoid initial condition transients
-                if calib_period_tuple is None and len(sim_dates) > 365:
-                    spinup_days = int(config.get('RHESSYS_SPINUP_DAYS', 365))
-                    spinup_end = sim_dates.min() + pd.Timedelta(days=spinup_days)
-                    calib_period_tuple = (
-                        spinup_end.strftime('%Y-%m-%d'),
-                        sim_dates.max().strftime('%Y-%m-%d')
-                    )
-                    self.logger.info(
-                        f"No CALIBRATION_PERIOD set; auto-excluding {spinup_days}-day spinup. "
-                        f"Evaluating from {calib_period_tuple[0]} to {calib_period_tuple[1]}"
-                    )
+        # Auto-exclude spinup when no CALIBRATION_PERIOD / explicit period is configured
+        if self.scoring_period(config, **kwargs) is None and len(sim_dates) > 365:
+            spinup_days = int(resolve_config_value(config, lambda: None, 365, 'RHESSYS_SPINUP_DAYS') or 365)
+            spinup_end = sim_dates.min() + pd.Timedelta(days=spinup_days)
+            sim_series = sim_series.loc[sim_series.index >= spinup_end]
+            log_once(
+                self.logger, logging.INFO,
+                key='rhessys-auto-spinup',
+                message=f"No CALIBRATION_PERIOD set; auto-excluding {spinup_days}-day spinup.",
+            )
 
-                # Let StreamflowMetrics handle alignment and period filtering
-                obs_aligned, sim_aligned = self._streamflow_metrics.align_timeseries(
-                    sim_series, obs_series, calibration_period=calib_period_tuple
-                )
-
-                # Log streamflow statistics for diagnostics
-                self.logger.debug(
-                    f"RHESSys metrics: n={len(obs_aligned)}, "
-                    f"obs_mean={np.nanmean(obs_aligned):.2f}, obs_std={np.nanstd(obs_aligned):.2f}, "
-                    f"sim_mean={np.nanmean(sim_aligned):.2f}, sim_std={np.nanstd(sim_aligned):.2f}"
-                )
-
-                results = self._streamflow_metrics.calculate_metrics(
-                    obs_aligned, sim_aligned, metrics=['kge', 'nse']
-                )
-                return results
-
-            except ValueError as e:
-                self.logger.error(f"Alignment error: {e}")
-                return {'kge': self.penalty_score, 'error': str(e)}
-
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error calculating RHESSys metrics: {e}", exc_info=True)
-            import traceback
-            self.logger.error(traceback.format_exc())
-            return {'kge': self.penalty_score}
+        return sim_series
 
     @staticmethod
     def evaluate_worker_function(task_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -899,56 +877,11 @@ class RHESSysWorker(BaseWorker):
 
 
 def _evaluate_rhessys_parameters_worker(task_data: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Module-level worker function for MPI/ProcessPool execution.
-
-    Args:
-        task_data: Task dictionary
-
-    Returns:
-        Result dictionary
-    """
-    import os
-    import random
-    import signal
-    import sys
-    import time
-    import traceback
-
-    # Set up signal handler for clean termination
-    def signal_handler(signum, frame):
-        sys.exit(1)
-
-    try:
-        signal.signal(signal.SIGTERM, signal_handler)
-        signal.signal(signal.SIGINT, signal_handler)
-    except ValueError:
-        pass
-
-    # Force single-threaded execution
-    os.environ.update({
-        'OMP_NUM_THREADS': '1',
-        'MKL_NUM_THREADS': '1',
-        'OPENBLAS_NUM_THREADS': '1',
-        'NETCDF_DISABLE_LOCKING': '1',
-        'HDF5_USE_FILE_LOCKING': 'FALSE',
-        'HDF5_DISABLE_VERSION_CHECK': '1',
-    })
-
-    # Add small random delay
-    initial_delay = random.uniform(0.1, 0.8)
-    time.sleep(initial_delay)
-
-    try:
-        worker = RHESSysWorker(config=task_data.get('config'))
-        task = WorkerTask.from_legacy_dict(task_data)
-        result = worker.evaluate(task)
-        return result.to_legacy_dict()
-    except Exception as e:  # noqa: BLE001 — calibration resilience
-        return {
-            'individual_id': task_data.get('individual_id', -1),
-            'params': task_data.get('params', {}),
-            'score': ModelDefaults.PENALTY_SCORE,
-            'error': f'Critical RHESSys worker exception: {str(e)}\n{traceback.format_exc()}',
-            'proc_id': task_data.get('proc_id', -1)
-        }
+    """Module-level worker function for MPI/ProcessPool execution (delegates to ``run_worker_task``)."""
+    return run_worker_task(
+        RHESSysWorker,
+        task_data,
+        extra_env={'HDF5_DISABLE_VERSION_CHECK': '1'},
+        start_jitter=(0.1, 0.8),
+        error_prefix='Critical RHESSys worker exception',
+    )

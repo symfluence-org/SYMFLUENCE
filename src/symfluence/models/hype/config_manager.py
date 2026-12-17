@@ -19,6 +19,7 @@ Example usage:
 from __future__ import annotations
 
 import logging
+import math
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Match
@@ -26,7 +27,10 @@ from typing import TYPE_CHECKING, Any, Match
 import numpy as np
 import pandas as pd
 
+from symfluence.core.exceptions import ConfigurationError, ValidationError
 from symfluence.core.mixins import ConfigMixin
+
+from .forcing_processor import required_extra_obs
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -185,16 +189,19 @@ class HYPEConfigManager(ConfigMixin):
                 self._get_config_value(lambda: self.config.domain.time_end, default='2000-12-31', dict_key='EXPERIMENT_TIME_END')
             )
 
-        # Ensure start_date is not before forcing starts
+        # Ensure start_date is not before forcing starts. The spin-up is counted
+        # from the requested start, so a later forcing start (e.g. a dropped
+        # partial first day) shortens spin-up instead of moving cdate.
+        requested_start = start_date
         if forcing_start is not None and start_date < forcing_start:
             start_date = forcing_start
 
-        # Ensure end_date is not after forcing ends
-        # HYPE sometimes tries to read the next day if edate is the last day
-        if forcing_end is not None and end_date >= forcing_end:
-            end_date = forcing_end - pd.Timedelta(days=1)
+        # Daily observation dates are inclusive. Dropping a day here silently
+        # shortens every run, including a complete calendar-month smoke test.
+        if forcing_end is not None:
+            end_date = min(end_date.normalize(), forcing_end.normalize())
 
-        spinup_date = start_date + pd.Timedelta(days=spinup_days)
+        spinup_date = max(requested_start + pd.Timedelta(days=spinup_days), start_date)
 
         # Handle edge cases
         if spinup_date >= end_date:
@@ -216,7 +223,7 @@ class HYPEConfigManager(ConfigMixin):
 
         # Disable HYPE internal obs loading when using external multi-gauge metrics
         multi_gauge = self._get_config_value(
-            lambda: self.config.calibration.multi_gauge_calibration,
+            lambda: self.config.optimization.multi_gauge.calibration,
             default=False, dict_key='MULTI_GAUGE_CALIBRATION',
         )
         readobsid_flag = 'n' if multi_gauge else 'y'
@@ -224,7 +231,7 @@ class HYPEConfigManager(ConfigMixin):
         # Resolve configurable model options
         infilt_opt = self._get_config_value(
             lambda: self.config.model.hype.infiltration_model,
-            default=3, dict_key='HYPE_INFILTRATION_MODEL',
+            dict_key='HYPE_INFILTRATION_MODEL',
         )
         petmodel_opt = self._get_config_value(
             lambda: self.config.model.hype.pet_model,
@@ -232,26 +239,53 @@ class HYPEConfigManager(ConfigMixin):
         )
         frozensoil_opt = self._get_config_value(
             lambda: self.config.model.hype.frozen_soil_model,
-            default=2, dict_key='HYPE_FROZEN_SOIL_MODEL',
+            dict_key='HYPE_FROZEN_SOIL_MODEL',
         )
         snowevap_opt = self._get_config_value(
             lambda: self.config.model.hype.snow_evaporation,
-            default=0, dict_key='HYPE_SNOW_EVAPORATION',
+            dict_key='HYPE_SNOW_EVAPORATION',
         )
         deepground_opt = self._get_config_value(
             lambda: self.config.model.hype.deep_ground,
-            default=0, dict_key='HYPE_DEEP_GROUND',
+            dict_key='HYPE_DEEP_GROUND',
         )
+        from .geodata_manager import groundwater_export_enabled
+        groundwater_export = groundwater_export_enabled(self.config)
+        if groundwater_export:
+            if deepground_opt not in (0, 1, None):
+                raise ConfigurationError('HYPE_GROUNDWATER_EXPORT requires HYPE_DEEP_GROUND 1 (or unset)')
+            deepground_opt = 1
         surfrunoff_opt = self._get_config_value(
             lambda: self.config.model.hype.surface_runoff,
-            default=0, dict_key='HYPE_SURFACE_RUNOFF',
+            dict_key='HYPE_SURFACE_RUNOFF',
         )
         soiliniwet_opt = 'y' if self._get_config_value(
             lambda: self.config.model.hype.soil_init_wet,
-            default=False, dict_key='HYPE_SOIL_INIT_WET',
+            dict_key='HYPE_SOIL_INIT_WET',
         ) else 'n'
 
         # Build info.txt content
+        glacier_outputs = '\tGLCV\tGLCA\tGMLT' if self._get_config_value(lambda: self.config.model.hype.glacier_fraction, dict_key='HYPE_GLACIER_FRACTION') is not None else ''
+        if self._get_config_value(
+            lambda: self.config.model.hype.cryosphere_constraints,
+            dict_key='HYPE_CRYOSPHERE_CONSTRAINTS',
+        ):
+            glacier_outputs = '\tGLCV\tGLCA\tGMLT\tCFSC'
+        if self._get_config_value(
+            lambda: self.config.model.hype.water_balance_diagnostics,
+            dict_key='HYPE_WATER_BALANCE_DIAGNOSTICS',
+        ):
+            glacier_outputs += '\tSOIM\tSML1\tSML2\tSML3\tCLRV\tCMRV\tCPRC\tEPOT'
+        if groundwater_export:
+            glacier_outputs += '\tAQIN'
+        snow_melt_model = self._get_config_value(
+            lambda: self.config.model.hype.snow_melt_model,
+            dict_key='HYPE_SNOW_MELT_MODEL',
+        )
+        extra_obs = required_extra_obs(self.config)
+        read_sf, read_sw, read_u, read_rh = ('y' if name in extra_obs else 'n'
+                                             for name in ('SFobs', 'SWobs', 'Uobs', 'RHobs'))
+        snowfall_model = 1 if 'SFobs' in extra_obs else 0
         info_content = f"""!! ----------------------------------------------------------------------------
 !!
 !! HYPE - Model Agnostic Framework
@@ -283,10 +317,10 @@ steplength\t1d
 !! Enable/disable optional input files
 !!
 !! -----------------
-readsfobs\tn
-readswobs\tn
-readuobs\tn
-readrhobs\tn
+readsfobs\t{read_sf}
+readswobs\t{read_sw}
+readuobs\t{read_u}
+readrhobs\t{read_rh}
 readtminobs\ty
 readtmaxobs\ty
 soiliniwet\t{soiliniwet_opt}
@@ -296,11 +330,11 @@ usestop84\tn
 !! Define model options (optional)
 !!
 !! -----------------
-modeloption snowfallmodel\t0
+modeloption snowfallmodel\t{snowfall_model}
 modeloption snowdensity\t0
 modeloption snowfalldist\t2
 modeloption snowheat\t0
-modeloption snowmeltmodel\t0
+modeloption snowmeltmodel\t{snow_melt_model}
 modeloption snowevaporation\t{snowevap_opt}
 modeloption lakeriverice\t0
 modeloption deepground\t{deepground_opt}
@@ -317,7 +351,7 @@ modeloption connectivity\t0
 !! Define outputs
 !!
 !! -----------------
-timeoutput variable COUT\tEVAP\tSNOW
+timeoutput variable COUT\tEVAP\tSNOW{glacier_outputs}
 timeoutput meanperiod\t1
 timeoutput decimals\t3
 !! ------------------------------------------------------------------------------------
@@ -386,6 +420,7 @@ timeoutput decimals\t3
         geoclass_file = self.output_path / 'GeoClass.txt'
         num_lu = 5  # Default
         num_soil = 2  # Default
+        has_ilake = False
 
         if geoclass_file.exists():
             try:
@@ -393,6 +428,8 @@ timeoutput decimals\t3
                 geoclass_df = pd.read_csv(geoclass_file, sep='\t', skiprows=1, header=None)
                 num_lu = int(geoclass_df.iloc[:, 1].max())  # Max LULC ID
                 num_soil = int(geoclass_df.iloc[:, 2].max())  # Max Soil ID
+                # Column 8 is the special class code; 2 = internal lake (ilake)
+                has_ilake = geoclass_df.shape[1] > 7 and bool((geoclass_df.iloc[:, 7] == 2).any())
 
                 # Extract land use IDs if not provided
                 if land_uses is None:
@@ -421,14 +458,152 @@ timeoutput decimals\t3
                 lu_params, lu_header, soil_header, max_lu, num_soil
             )
 
+        # Glacier melt uses general parameters, not the land-use snow cmlt.
+        # Keep these explicit so an active glacier class cannot silently have zero melt.
+        if land_uses is not None and 15 in land_uses and not template_file:
+            melt = self._get_config_value(
+                lambda: self.config.model.hype.glacier_melt_factor,
+                dict_key='HYPE_GLACIER_MELT_FACTOR',
+            )
+            threshold = self._get_config_value(
+                lambda: self.config.model.hype.glacier_melt_threshold,
+                dict_key='HYPE_GLACIER_MELT_THRESHOLD',
+            )
+            par_content += f'\n!! Glacier degree-day melt; initial volume uses HYPE area-volume defaults\nglaccmlt\t{melt}\nglacttmp\t{threshold}\nglacdens\t0.85\n'
+
+        # HYPE's native model 2 implements the Oudin temperature/radiation
+        # formulation; supply its reference constants explicitly (cevp is inactive).
+        # Models 2-5 scale reference PET by the land-use crop coefficient kc.
+        # Custom templates retain their own values.
+        pet_model = self._get_config_value(lambda: self.config.model.hype.pet_model, dict_key='HYPE_PET_MODEL')
+        if pet_model in (2, 3, 4, 5) and not template_file:
+            par_content += f'\n!! Reference PET (native petmodel {pet_model})\n'
+            if pet_model == 2:
+                par_content += 'jhtadd\t5.0\njhtscale\t100.0\n'
+            par_content += 'kc\t' + '\t'.join(['1.0'] * max_lu) + '\n'
+
         # Apply parameter substitutions
+        percolation = self._get_config_value(lambda: self.config.model.hype.soil_percolation, dict_key='HYPE_SOIL_PERCOLATION')
+        if percolation is not None:
+            if template_file or len(percolation) != 2 or any(not math.isfinite(v) or v < 0 for v in percolation):
+                raise ValidationError('Soil percolation requires two finite nonnegative values and no custom template')
+            for name, value in zip(('mperc1', 'mperc2'), percolation):
+                par_content += '\n' + name + '\t' + '\t'.join([str(value)] * num_soil) + '\n'
+        if self._get_config_value(lambda: self.config.model.hype.snow_melt_model, dict_key='HYPE_SNOW_MELT_MODEL') == 2:
+            if template_file:
+                raise ValidationError('Set radiation melt parameters directly in a custom HYPE template')
+            par_content += '\n!! Temperature and radiation melt (SWobs in MJ/m2/day)\n'
+            # Keep the snow radiation term zero initially so this candidate
+            # tests glacier radiation first. Both radiation coefficients can
+            # subsequently be calibrated explicitly.
+            for name, value in {'cmrad': 0.0, 'snalbmin': 0.5, 'snalbmax': 0.85,
+                                'snalbkexp': 0.05}.items():
+                par_content += name + '\t' + '\t'.join([str(value)] * max_lu) + '\n'
+            par_content += f"glaccmrad\t{self._get_config_value(lambda: self.config.model.hype.glacier_radiation_melt_factor, default=0.5, dict_key='HYPE_GLACIER_RADIATION_MELT_FACTOR')}\n"
+            par_content += f"glacalb\t{self._get_config_value(lambda: self.config.model.hype.glacier_albedo, default=0.35, dict_key='HYPE_GLACIER_ALBEDO')}\n"
+            par_content += 'glaccmrefr\t0.2\n'
+        if self._get_config_value(
+            lambda: self.config.model.hype.fractional_snow_cover,
+            dict_key='HYPE_FRACTIONAL_SNOW_COVER',
+        ):
+            if template_file:
+                raise ValidationError('Set fractional snow-cover parameters directly in a custom HYPE template')
+            # HYPE model_hype.f90 reference values. Without fscmax the model
+            # treats any nonzero snow pack as 100% covered within each class.
+            par_content += '\n!! Fractional snow cover: accumulation and depletion\n'
+            for name, value in {'fscmax': 0.95, 'fscmin': 0.001, 'fsclim': 0.001,
+                                'fsck1': 0.2, 'fsckexp': 1e-6}.items():
+                par_content += f'{name}\t{value}\n'
+            for name, value in {'fscdistmax': 0.8, 'fscdist0': 0.6, 'fscdist1': 0.001}.items():
+                par_content += name + '\t' + '\t'.join([str(value)] * max_lu) + '\n'
+        if self._get_config_value(
+            lambda: self.config.model.hype.preserve_icecap_volume,
+            dict_key='HYPE_PRESERVE_ICECAP_VOLUME',
+        ):
+            if template_file or any(k in (params or {}) for k in ('glacvcoef1', 'glacvexp1')):
+                raise ValidationError('Ice-cap volume preservation requires the default area-volume relation')
+            par_content += '\n!! Relation used to preserve parent ice-cap volume across bands\nglacvcoef1\t1.701\nglacvexp1\t1.25\n'
+        lakes = self._get_config_value(lambda: self.config.model.hype.outlet_lakes, dict_key='HYPE_OUTLET_LAKES')
+        if lakes or has_ilake:
+            par_content += self._lake_parameter_block(par_content, lakes, has_ilake)
+        extra = self._get_config_value(lambda: self.config.model.hype.extra_parameters, dict_key='HYPE_EXTRA_PARAMETERS')
+        if extra:
+            par_content = self._apply_extra_parameters(par_content, extra, max_lu, num_soil)
         if params:
+            missing = [k for k in params if not re.search(fr'^{re.escape(k)}\s', par_content, flags=re.MULTILINE)]
+            if missing:
+                # Substitution would silently leave these parameters inert.
+                raise ValidationError(f'Calibrated HYPE parameters not in par.txt: {missing}; '
+                                      'add them with HYPE_EXTRA_PARAMETERS')
             par_content = self._apply_param_substitutions(par_content, params)
 
         with open(output_file, 'w', encoding='utf-8') as f:
             f.write(par_content)
 
         self.logger.debug(f"Created par.txt in {self.output_path}")
+
+    # Class-dependent parameters a scalar HYPE_EXTRA_PARAMETERS entry is
+    # replicated across when the name is not already in par.txt (HYPE 5 par.txt
+    # documentation). Anything else is written as a single general value.
+    LANDUSE_PARAMETERS = frozenset({
+        'ttmp', 'cmlt', 'cmrad', 'snalbmin', 'snalbmax', 'snalbkexp', 'cevp', 'kc', 'alb',
+        'fepotsnow', 'ttrig', 'treda', 'tredb', 'srrcs', 'surfmem', 'depthrel', 'frost',
+        'fscdistmax', 'fscdist0', 'fscdist1', 'fepotglac'})
+    SOIL_PARAMETERS = frozenset({
+        'rrcs1', 'rrcs2', 'wcwp', 'wcfc', 'wcep', 'wcwp1', 'wcfc1', 'wcep1', 'mperc1', 'mperc2',
+        'bfroznsoil', 'logsatmp', 'bcosby', 'sfrost', 'macrate', 'mactrinf', 'mactrsm', 'srrate'})
+
+    def _lake_parameter_block(self, par_content: str, lakes: Any, has_ilake: bool) -> str:
+        """par.txt lines HYPE needs once lake classes exist (hype_tests.f90).
+
+        Rating curve gratk/gratp > 0 (outflow = gratk * (w - w0)^gratp) for any lake;
+        gldepo for outlet lakes; gldepi (> 0, or HYPE rejects an ilake with area) and
+        gicatch (share of local runoff routed through the ilake) for internal lakes.
+        Parameters already in par.txt are left alone.
+        """
+        def missing(name: str) -> bool:
+            return not re.search(fr'^{name}\s', par_content, flags=re.MULTILINE)
+
+        hype = lambda: self.config.model.hype  # noqa: E731
+        lines = []
+        if missing('gratk'):
+            lines.append(f'gratk\t{self._get_config_value(lambda: hype().lake_gratk, 100.0, dict_key="HYPE_LAKE_GRATK")}')
+        if missing('gratp'):
+            lines.append(f'gratp\t{self._get_config_value(lambda: hype().lake_gratp, 1.5, dict_key="HYPE_LAKE_GRATP")}')
+        if lakes and missing('gldepo'):
+            depth = max(float(dict(v or {}).get('depth', 0.0)) for v in lakes.values())
+            lines.append(f'gldepo\t{depth}')
+        if has_ilake and missing('gldepi'):
+            lines.append(f'gldepi\t{self._get_config_value(lambda: hype().ilake_depth, 5.0, dict_key="HYPE_ILAKE_DEPTH")}')
+        if has_ilake and missing('gicatch'):
+            lines.append(f'gicatch\t{self._get_config_value(lambda: hype().ilake_icatch, 0.0, dict_key="HYPE_ILAKE_ICATCH")}')
+        return '\n!! Lakes: general rating curve, depths, ilake catchment share\n' + '\n'.join(lines) + '\n' if lines else ''
+
+    def _apply_extra_parameters(
+        self, par_content: str, extra: dict[str, Any], max_lu: int, num_soil: int
+    ) -> str:
+        """Add or replace par.txt entries from ``HYPE_EXTRA_PARAMETERS``.
+
+        Existing entries keep their column count (scalars are replicated).
+        New class-dependent entries get one column per land-use or soil class;
+        lists are written as given and must match that class count.
+        """
+        for name, value in extra.items():
+            if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', str(name)):
+                raise ValidationError(f'Invalid HYPE parameter name {name!r}')
+            values = list(value) if isinstance(value, (list, tuple)) else [value]
+            if not values or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values):
+                raise ValidationError(f'HYPE parameter {name} needs finite numeric values')
+            width = max_lu if name in self.LANDUSE_PARAMETERS else num_soil if name in self.SOIL_PARAMETERS else 1
+            if re.search(fr'^{name}\s', par_content, flags=re.MULTILINE):
+                par_content = self._apply_param_substitutions(par_content, {name: value})
+                continue
+            if len(values) == 1:
+                values = values * width
+            elif len(values) != width:
+                raise ValidationError(f'HYPE parameter {name} needs 1 or {width} values, got {len(values)}')
+            par_content += f'{name}\t' + '\t'.join(str(v) for v in values) + '\t!! HYPE_EXTRA_PARAMETERS\n'
+        return par_content
 
     def _generate_landuse_params(
         self,
@@ -490,13 +665,13 @@ timeoutput decimals\t3
                 1: 9.6497, 2: 9.2928, 3: 9.8897, 4: 9.8897, 5: 9.8897,
                 6: 5.5393, 7: 5.5393, 8: 9.8897, 9: 9.8897, 10: 9.6497,
                 11: 2.5333, 12: 9.6497, 13: 9.2928, 14: 5.5393, 15: 2.5333,
-                16: 5.5393, 17: 0.0,
+                16: 5.5393, 17: 9.6497,
             },
             'cevp': {  # Evapotranspiration coefficient (-)
                 1: 0.4689, 2: 0.7925, 3: 0.6317, 4: 0.6317, 5: 0.6317,
                 6: 0.1699, 7: 0.1699, 8: 0.6317, 9: 0.6317, 10: 0.4689,
                 11: 0.4506, 12: 0.4689, 13: 0.7925, 14: 0.1699, 15: 0.4506,
-                16: 0.1699, 17: 0.0,
+                16: 0.1699, 17: 0.7925,
             },
             'ttrig': {  # Soil temperature threshold for transpiration (deg C)
                 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0,
@@ -505,17 +680,17 @@ timeoutput decimals\t3
             'treda': {  # Root water uptake coefficient A (-)
                 1: 0.84, 2: 0.84, 3: 0.84, 4: 0.84, 5: 0.84, 6: 0.84, 7: 0.84,
                 8: 0.84, 9: 0.84, 10: 0.84, 11: 0.95, 12: 0.84, 13: 0.84,
-                14: 0.84, 15: 0.95, 16: 0.84, 17: 0.0,
+                14: 0.84, 15: 0.95, 16: 0.84, 17: 0.84,
             },
             'tredb': {  # Root water uptake coefficient B (-)
                 1: 0.4, 2: 0.4, 3: 0.4, 4: 0.4, 5: 0.4, 6: 0.4, 7: 0.4,
                 8: 0.4, 9: 0.4, 10: 0.4, 11: 0.4, 12: 0.4, 13: 0.4,
-                14: 0.4, 15: 0.4, 16: 0.4, 17: 0.0,
+                14: 0.4, 15: 0.4, 16: 0.4, 17: 0.4,
             },
             'fepotsnow': {  # Fraction of PET for snow sublimation (-)
                 1: 0.8, 2: 0.8, 3: 0.8, 4: 0.8, 5: 0.8, 6: 0.8, 7: 0.8,
                 8: 0.8, 9: 0.8, 10: 0.8, 11: 0.8, 12: 0.8, 13: 0.8,
-                14: 0.8, 15: 0.8, 16: 0.8, 17: 0.0,
+                14: 0.8, 15: 0.8, 16: 0.8, 17: 0.8,
             },
             'srrcs': {  # Surface runoff coefficient (-)
                 1: 0.0673, 2: 0.1012, 3: 0.1984, 4: 0.1984, 5: 0.1984,
@@ -662,7 +837,7 @@ bcosby	    {bcosby_val}	!! Cosby B parameter
 !!	SOIL:	{soil_header}
 rrcs1   {rrcs1_val}	!! recession coefficients uppermost layer
 rrcs2   {rrcs2_val}	!! recession coefficients bottom layer
-rrcs3	    0.0939	!! Recession coefficient slope dependance
+rrcs3	    0.0002	!! Recession coefficient slope dependence (per % of slope_mean; HYPE demo value)
 sfrost  {sfrost_val}	!! frost depth parameter (cm/degree Celsius)
 wcwp    {wcwp_val}	!! Soil water content at wilting point
 wcfc    {wcfc_val}	!! Field capacity

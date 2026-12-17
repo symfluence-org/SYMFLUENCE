@@ -20,7 +20,7 @@ from .base import FROZEN_CONFIG
 # entry point; selecting it without the plugin installed fails at handler
 # lookup with a clear registry error.
 ForcingDatasetType = Literal[
-    'NLDAS', 'NLDAS2', 'NEX-GDDP', 'ERA5', 'EM-EARTH', 'RDRS', 'CASR', 'CARRA', 'CERRA',
+    'NLDAS', 'NLDAS2', 'NEX-GDDP', 'ERA5', 'EM-EARTH', 'RDRS', 'CASR', 'CARRA', 'CARRA2', 'CERRA',
     'MSWEP', 'AORC', 'CONUS404', 'HRRR', 'DAYMET', 'NWM3_RETROSPECTIVE', 'CFS', 'local'
 ]
 
@@ -88,27 +88,33 @@ class ERA5Config(BaseModel):
 
 
 class LapseRateConfig(BaseModel):
-    """Configuration for elevation-dependent variable corrections.
+    """Elevation corrections of remapped forcing (the ``lapse`` section).
 
-    Per-variable toggles control which corrections are applied beyond
-    the master ``apply_lapse_rate`` / ``lapse_rate`` temperature toggle.
-    All optional corrections default to OFF.
+    Applied by the forcing remapper to the basin-averaged files, using the
+    difference between each HRU's elevation and the area-weighted elevation of
+    the forcing cells it overlaps. Air temperature is not changed here: model
+    preprocessors apply ``APPLY_LAPSE_RATE`` / ``LAPSE_RATE``. All corrections
+    default to off. Changing any setting regenerates the remapped forcing.
+    Not applied by point-scale extraction (point domains, single-cell grids).
     """
     model_config = FROZEN_CONFIG
 
-    # Per-variable toggles (all default OFF except temperature via master toggle)
-    pressure: bool = False
-    humidity: bool = False
-    longwave: bool = False
-    shortwave: bool = False
-    precipitation: bool = False
-    wind: bool = False
+    pressure: bool = Field(default=False, description='Hypsometric pressure correction')
+    humidity: bool = Field(
+        default=False,
+        description='Recompute specific humidity conserving relative humidity')
+    longwave: bool = Field(default=False, description='Additive longwave gradient (lw_gradient)')
+    shortwave: bool = Field(default=False, description='Scale shortwave by 1 + sw_gradient * dz')
+    precipitation: bool = Field(
+        default=False, description='Scale precipitation by 1 + precip_gradient * dz')
+    wind: bool = Field(default=False, description='Scale wind speed by 1 + wind_gradient * dz')
 
-    # Configurable gradient parameters
-    lw_gradient: float = -0.029       # W/m² per m elevation (-2.9 W/m² per 100m)
-    sw_gradient: float = 0.00002      # fractional per m (+2% per km)
-    precip_gradient: float = 0.00004  # fractional per m (+4% per 100m)
-    wind_gradient: float = 0.0        # disabled even when wind=True
+    lw_gradient: float = Field(
+        default=-0.029, description='W m-2 per m of elevation (-2.9 W m-2 per 100 m)')
+    sw_gradient: float = Field(default=0.00002, description='Fraction per m (+2% per km)')
+    precip_gradient: float = Field(default=0.0004, description='Fraction per m (+4% per 100 m)')
+    wind_gradient: float = Field(
+        default=0.0, description='Fraction per m; 0 leaves wind unchanged even when wind is on')
 
 
 class ForcingConfig(BaseModel):
@@ -124,6 +130,14 @@ class ForcingConfig(BaseModel):
     measurement_height: float = Field(default=2.0, alias='FORCING_MEASUREMENT_HEIGHT', gt=0)
     apply_lapse_rate: bool = Field(default=True, alias='APPLY_LAPSE_RATE')
     lapse_rate: float = Field(default=0.0065, alias='LAPSE_RATE')
+    # Orographic precipitation gradient for elevation-banded forcing: fraction of
+    # reference-elevation precip added per metre of elevation (e.g. 0.0004 ≈
+    # +4%/100 m). Default 0.0 leaves precip unchanged. Corrects reanalysis precip
+    # under-catch that starves high-elevation snow accumulation in steep basins.
+    precip_lapse_rate: float = Field(default=0.0, alias='MESH_PRECIP_LAPSE_RATE')
+    # Uniform gauge-undercatch correction applied to every elevation band, on top
+    # of the orographic gradient. Default 1.0 leaves total precip volume unchanged.
+    precip_multiplier: float = Field(default=1.0, alias='MESH_PRECIP_MULTIPLIER', gt=0)
     shape_lat_name: str = Field(default='lat', alias='FORCING_SHAPE_LAT_NAME')
     shape_lon_name: str = Field(default='lon', alias='FORCING_SHAPE_LON_NAME')
     pet_method: PETMethodType = Field(default='oudin', alias='PET_METHOD')
@@ -141,7 +155,32 @@ class ForcingConfig(BaseModel):
     # ERA5-specific settings (legacy, prefer using era5 subsection)
     era5_use_cds: Optional[bool] = Field(default=None, alias='ERA5_USE_CDS')
 
+    # RDRS/CaSR acquisition endpoint. Left unset ('auto'), the handler tries
+    # OPeNDAP, then the tiled archive, then a full-domain daily fallback — so
+    # which endpoint a run lands on, and therefore its exact forcing values,
+    # depends on runtime network conditions. Pin it for reproducible acquisition.
+    rdrs_acquisition_method: Optional[Literal['auto', 'opendap', 'pavics', 'tiled', 'http', 'gpsc']] = Field(
+        default=None, alias='RDRS_ACQUISITION_METHOD',
+        description=(
+            "RDRS/CaSR acquisition endpoint. 'opendap'/'pavics' and 'tiled'/'http'/'gpsc' "
+            "both subset server-side; 'auto' (default) falls back between them and, as a "
+            "last resort, to full-domain daily files."
+        )
+    )
+
+    # Allow the full-domain daily CaSR fallback for long date ranges. That path
+    # downloads the entire CaSR domain per day (~700 MB/file) and subsets
+    # locally, so its volume scales with the date range, not the catchment.
+    rdrs_allow_full_domain_daily: bool = Field(
+        default=False, alias='RDRS_ALLOW_FULL_DOMAIN_DAILY',
+        description="Permit the full-domain daily CaSR fallback beyond the built-in file-count guard."
+    )
+
     # CARRA-specific settings
+    carra_source: Literal['cds', 'belgingur'] = Field(
+        default='cds', alias='CARRA_SOURCE',
+        description='CARRA provider; Belgingur is the three-hourly Iceland forecast archive'
+    )
     carra_domain: Optional[str] = Field(
         default=None, alias='CARRA_DOMAIN',
         description="CARRA regional domain: 'west_domain' or 'east_domain'"

@@ -10,12 +10,14 @@ direct print() calls throughout the codebase.
 """
 from __future__ import annotations
 
+import os
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Generator, List, Optional, TextIO
 
 from rich.console import Console as RichConsole
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import (
     BarColumn,
@@ -28,11 +30,36 @@ from rich.progress import (
 from rich.table import Table
 
 
+def _plain(message: Any) -> Any:
+    """Escape Rich markup in a message body so it prints literally.
+
+    Message text routinely contains square brackets that are not markup --
+    ``pip install "symfluence[tui]"``, ``[DRY RUN]``, paths, list reprs -- and
+    Rich would otherwise swallow anything that looks like a tag. Only the
+    level prefix added by the Console itself is styled; callers that want
+    markup use :meth:`Console.print` (or :meth:`Console.indent`).
+    Non-string renderables (tables, dicts) pass through unchanged.
+    """
+    return escape(message) if isinstance(message, str) else message
+
+
+def _colors_requested() -> bool:
+    """Colour unless the user opted out via ``NO_COLOR`` (https://no-color.org)."""
+    return not os.environ.get("NO_COLOR")
+
+
 @dataclass
 class ConsoleConfig:
-    """Configuration for console output behavior."""
+    """Configuration for console output behavior.
 
-    use_colors: bool = True
+    ``use_colors`` allows colour; whether ANSI codes are actually written is
+    decided per stream by Rich: only when the stream is a TTY (or
+    ``FORCE_COLOR`` is set), never when output is piped or redirected.
+    ``use_colors=False`` (or ``NO_COLOR`` in the environment) disables
+    styling entirely.
+    """
+
+    use_colors: bool = field(default_factory=_colors_requested)
     show_progress: bool = True
     quiet: bool = False
     output_stream: TextIO = field(default_factory=lambda: sys.stdout)
@@ -61,15 +88,19 @@ class Console:
             config: Console configuration. Uses defaults if not provided.
         """
         self._config = config or ConsoleConfig()
+        # force_terminal=None lets Rich detect a TTY per stream (and honour
+        # FORCE_COLOR / NO_COLOR / TERM=dumb), so piped output carries no ANSI
+        # escape codes. Forcing it on used to put escapes into redirected logs.
+        colors = self._config.use_colors
         self._console = RichConsole(
             file=self._config.output_stream,
-            force_terminal=self._config.use_colors if self._config.use_colors else None,
-            no_color=not self._config.use_colors,
+            force_terminal=None if colors else False,
+            no_color=None if colors else True,
         )
         self._error_console = RichConsole(
             file=self._config.error_stream,
-            force_terminal=self._config.use_colors if self._config.use_colors else None,
-            no_color=not self._config.use_colors,
+            force_terminal=None if colors else False,
+            no_color=None if colors else True,
             stderr=True,
         )
 
@@ -77,6 +108,19 @@ class Console:
     def is_quiet(self) -> bool:
         """Return True if console is in quiet mode."""
         return self._config.quiet
+
+    def set_quiet(self, quiet: bool = True) -> None:
+        """
+        Enable or disable quiet mode on this console.
+
+        In quiet mode all informational output (info, success, warning,
+        tables, panels, progress, ...) is suppressed; errors still go to
+        stderr. Used by the global ``--quiet/-q`` CLI flag.
+
+        Args:
+            quiet: Whether to suppress non-error output
+        """
+        self._config.quiet = quiet
 
     def info(self, message: str) -> None:
         """
@@ -86,7 +130,7 @@ class Console:
             message: Message to print
         """
         if not self._config.quiet:
-            self._console.print(message)
+            self._console.print(_plain(message))
 
     def success(self, message: str) -> None:
         """
@@ -96,7 +140,7 @@ class Console:
             message: Success message to print
         """
         if not self._config.quiet:
-            self._console.print(f"[green][OK][/green] {message}")
+            self._console.print(f"[green]\\[OK][/green] {_plain(message)}")
 
     def warning(self, message: str) -> None:
         """
@@ -106,7 +150,7 @@ class Console:
             message: Warning message to print
         """
         if not self._config.quiet:
-            self._console.print(f"[yellow][WARN][/yellow] {message}")
+            self._console.print(f"[yellow]\\[WARN][/yellow] {_plain(message)}")
 
     def error(self, message: str) -> None:
         """
@@ -115,7 +159,7 @@ class Console:
         Args:
             message: Error message to print
         """
-        self._error_console.print(f"[red][ERROR][/red] {message}")
+        self._error_console.print(f"[red]\\[ERROR][/red] {_plain(message)}")
 
     def debug(self, message: str) -> None:
         """
@@ -125,14 +169,14 @@ class Console:
             message: Debug message to print
         """
         if not self._config.quiet:
-            self._console.print(f"[dim][DEBUG] {message}[/dim]")
+            self._console.print(f"[dim]\\[DEBUG] {_plain(message)}[/dim]")
 
-    def print(self, message: str, style: Optional[str] = None) -> None:
+    def print(self, message: Any, style: Optional[str] = None) -> None:
         """
         Print message with optional rich styling.
 
         Args:
-            message: Message to print
+            message: Message or Rich renderable to print
             style: Optional rich style string
         """
         if not self._config.quiet:
@@ -281,3 +325,19 @@ def set_console(new_console: Console) -> None:
     """
     global console
     console = new_console
+
+
+def apply_global_flags(args: Any) -> None:
+    """
+    Apply parsed global CLI flags that affect console behavior.
+
+    Must be called by every CLI entry point right after argument parsing,
+    before any command output. Currently handles ``--quiet/-q`` (suppress
+    the Rich console's informational output; errors still go to stderr,
+    log files are unaffected).
+
+    Args:
+        args: Parsed argparse namespace (any object with a ``quiet`` attr)
+    """
+    if getattr(args, 'quiet', False):
+        console.set_quiet(True)

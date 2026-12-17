@@ -5,8 +5,8 @@
 MizuRoute remapping file generation sub-module.
 
 Handles creation of remapping NetCDF files that map between source model
-spatial units and routing network HRUs, supporting area-weighted, equal-weight,
-and spatial intersection-based remapping approaches.
+spatial units and routing network HRUs, supporting area-weighted and
+spatial intersection-based remapping approaches.
 """
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING
 import easymore
 import geopandas as gpd
 import netCDF4 as nc4
-import pandas as pd
 import xarray as xr
 
 from symfluence.core.exceptions import ModelExecutionError
@@ -94,6 +93,10 @@ class MizuRouteRemapGenerator:
                 )
             shp_catchments = gpd.read_file(catchment_path)
             weights = shp_catchments['avg_subbas'].values
+            # Same ids, same order, as the topology's hruId for this layout
+            # (create_network_topology_file takes them from GRU_ID too).
+            gru_ids = shp_catchments['GRU_ID'].values.astype(int)
+        lumped_gru_id = self._lumped_summa_gru_id()
         remap_name = self.pp.mizu_remap_file
         if not remap_name:
             remap_name = "remap_file.nc"
@@ -114,14 +117,16 @@ class MizuRouteRemapGenerator:
             rn_hru[:] = gru_ids
             rn_hru.long_name = 'River network HRU ID'
 
-            # nOverlaps: Each HRU gets input from 1 SUMMA GRU
+            # nOverlaps: Each HRU gets input from the single lumped SUMMA GRU
             noverlaps = ncid.createVariable('nOverlaps', 'i4', ('hru',))
-            noverlaps[:] = [1] * n_hrus  # Each HRU has 1 overlap (with SUMMA GRU 1)
+            noverlaps[:] = [1] * n_hrus
             noverlaps.long_name = 'Number of overlapping HM_HRUs for each RN_HRU'
 
-            # HM_hruId: The SUMMA GRU ID (1) for each entry
+            # HM_hruId: the lumped SUMMA GRU id for each entry. mizuRoute
+            # matches it against the runoff file's gruId (<vname_hruid>), which
+            # SUMMA copies from attributes.nc, so it must be that id, not 1.
             hm_hru = ncid.createVariable('HM_hruId', 'i4', ('data',))
-            hm_hru[:] = [1] * n_hrus  # All entries point to SUMMA GRU 1
+            hm_hru[:] = [lumped_gru_id] * n_hrus
             hm_hru.long_name = 'ID of overlapping HM_HRUs'
 
             # weight: Area-based weights from delineated catchments
@@ -133,81 +138,47 @@ class MizuRouteRemapGenerator:
         self.pp.logger.info(f"Weight range: {weights.min():.4f} to {weights.max():.4f}")
         self.pp.logger.info(f"Weight sum: {weights.sum():.4f}")
 
+    def _lumped_summa_gru_id(self) -> int:
+        """GRU id of the lumped SUMMA domain, read from SUMMA's attributes file.
+
+        Falls back to 1 (with a warning) when the attributes file is
+        unavailable or has no gruId.
+        """
+        settings_dir = self.pp._get_config_value(
+            lambda: self.pp.config.model.summa.settings_path,
+            default='default', dict_key='SETTINGS_SUMMA_PATH',
+        )
+        if not settings_dir or settings_dir == 'default':
+            settings_dir = self.pp.project_dir / 'settings' / 'SUMMA'
+        attr_name = self.pp._get_config_value(
+            lambda: self.pp.config.model.summa.attributes,
+            default='attributes.nc', dict_key='SETTINGS_SUMMA_ATTRIBUTES',
+        ) or 'attributes.nc'
+        attributes_path = Path(settings_dir) / attr_name
+        try:
+            with xr.open_dataset(attributes_path) as attrs:
+                gru_ids = attrs['gruId'].values.astype(int).ravel()
+        except (OSError, KeyError, ValueError) as exc:
+            self.pp.logger.warning(
+                f"Could not read gruId from SUMMA attributes {attributes_path} ({exc}); "
+                "assuming lumped GRU id 1 for HM_hruId"
+            )
+            return 1
+        if gru_ids.size == 0:
+            self.pp.logger.warning(
+                f"SUMMA attributes {attributes_path} has no gruId; assuming lumped GRU id 1"
+            )
+            return 1
+        if gru_ids.size > 1:
+            self.pp.logger.warning(
+                f"Lumped-to-distributed remap expects 1 SUMMA GRU but {attributes_path} has "
+                f"{gru_ids.size}; using the first ({gru_ids[0]})"
+            )
+        return int(gru_ids[0])
+
     # =========================================================================
     # Equal-weight remapping
     # =========================================================================
-
-    def create_equal_weight_remap_file(self):
-        """
-        Create remapping file with equal weights for all routing HRUs.
-
-        This method creates a NetCDF remapping file that distributes runoff
-        equally from a single lumped hydrological model GRU to multiple
-        routing HRUs. Used when routing a lumped model through a distributed
-        river network (e.g., single SUMMA GRU routed through multiple
-        mizuRoute segments).
-
-        The remapping file contains:
-        - RN_hruId: Routing network HRU IDs from topology
-        - nOverlaps: Number of source GRUs per routing HRU (always 1)
-        - HM_hruId: Source hydrological model GRU ID (always 1)
-        - weight: Equal areal weight (1/n_hrus) for each HRU
-
-        File is written to: {setup_dir}/{SETTINGS_MIZU_REMAP}
-
-        Note:
-            This equal-weight approach assumes uniform runoff distribution
-            and is appropriate only for lumped-to-distributed routing.
-            For area-weighted remapping, use create_area_weighted_remap_file.
-        """
-        self.pp.logger.info("Creating equal-weight remapping file")
-
-        # Load topology to get segment information
-        topology_file = self.pp.setup_dir / self.pp.mizu_topology_file
-        with xr.open_dataset(topology_file) as topo:
-            seg_ids = topo['segId'].values
-            hru_ids = topo['hruId'].values  # Now we have multiple HRUs
-
-        len(seg_ids)
-        n_hrus = len(hru_ids)
-        equal_weight = 1.0 / n_hrus  # Equal weight for each HRU
-
-        remap_name = self.pp.mizu_remap_file
-        if not remap_name:
-            remap_name = "remap_file.nc"
-            self.pp.logger.warning(f"SETTINGS_MIZU_REMAP not found in config, using default: {remap_name}")
-
-        with nc4.Dataset(self.pp.setup_dir / remap_name, 'w', format='NETCDF4') as ncid:
-            # Set attributes
-            ncid.setncattr('Author', "Created by SUMMA workflow scripts")
-            ncid.setncattr('Purpose', 'Equal-weight remapping for lumped to distributed routing')
-
-            # Create dimensions
-            ncid.createDimension('hru', n_hrus)  # One entry per HRU
-            ncid.createDimension('data', n_hrus)  # One data entry per HRU
-
-            # Create variables
-            # RN_hruId: The routing HRU IDs (1, 2, 3, ..., n_hrus)
-            rn_hru = ncid.createVariable('RN_hruId', 'i4', ('hru',))
-            rn_hru[:] = hru_ids
-            rn_hru.long_name = 'River network HRU ID'
-
-            # nOverlaps: Each HRU gets input from 1 SUMMA GRU
-            noverlaps = ncid.createVariable('nOverlaps', 'i4', ('hru',))
-            noverlaps[:] = [1] * n_hrus  # Each HRU has 1 overlap (with SUMMA GRU 1)
-            noverlaps.long_name = 'Number of overlapping HM_HRUs for each RN_HRU'
-
-            # HM_hruId: The SUMMA GRU ID (1) for each entry
-            hm_hru = ncid.createVariable('HM_hruId', 'i4', ('data',))
-            hm_hru[:] = [1] * n_hrus  # All entries point to SUMMA GRU 1
-            hm_hru.long_name = 'ID of overlapping HM_HRUs'
-
-            # weight: Equal weights for all HRUs
-            weights = ncid.createVariable('weight', 'f8', ('data',))
-            weights[:] = [equal_weight] * n_hrus
-            weights.long_name = f'Equal areal weights ({equal_weight:.4f}) for all HRUs'
-
-        self.pp.logger.info(f"Equal-weight remapping file created with {n_hrus} HRUs, weight = {equal_weight:.4f}")
 
     # =========================================================================
     # SUMMA catchment-to-routing remapping
@@ -243,39 +214,46 @@ class MizuRouteRemapGenerator:
         """
         self.pp.logger.info("Remapping SUMMA catchments to routing catchments")
         routing_delineation = self.pp._get_config_value(
-            lambda: self.pp.config.domain.delineation.routing, default='lumped'
+            lambda: self.pp.config.domain.delineation.routing,
+            dict_key='ROUTING_DELINEATION',
         )
         if self.pp.domain_definition_method == 'lumped' and routing_delineation == 'river_network':
             self.pp.logger.info("Area-weighted mapping for SUMMA catchments to routing catchments")
-            self.create_area_weighted_remap_file()  # Changed from create_equal_weight_remap_file
+            self.create_area_weighted_remap_file()
             return
 
         hm_path_cfg = self.pp._get_config_value(
-            lambda: self.pp.config.paths.catchment_path, default='default'
+            lambda: self.pp.config.paths.catchment_path,
+            dict_key='CATCHMENT_PATH',
         )
         hm_name_cfg = self.pp._get_config_value(
-            lambda: self.pp.config.paths.catchment_name, default='default'
+            lambda: self.pp.config.paths.catchment_name,
+            dict_key='CATCHMENT_SHP_NAME',
         )
         rm_path_cfg = self.pp._get_config_value(
-            lambda: self.pp.config.paths.river_basins_path, default='default'
+            lambda: self.pp.config.paths.river_basins_path,
+            dict_key='RIVER_BASINS_PATH',
         )
         rm_name_cfg = self.pp._get_config_value(
-            lambda: self.pp.config.paths.river_basins_name, default='default'
+            lambda: self.pp.config.paths.river_basins_name,
+            dict_key='RIVER_BASINS_NAME',
         )
 
-        intersect_path = Path(self.pp._get_config_value(
-            lambda: self.pp.config.paths.intersect_routing_path, default='default'
-        ))
+        intersect_path_value = self.pp._get_config_value(
+            lambda: self.pp.config.paths.intersect_routing_path,
+            dict_key='INTERSECT_ROUTING_PATH',
+        )
         intersect_name = self.pp._get_config_value(
-            lambda: self.pp.config.paths.intersect_routing_name, default='default'
+            lambda: self.pp.config.paths.intersect_routing_name,
+            dict_key='INTERSECT_ROUTING_NAME',
         )
         if intersect_name == 'default':
             intersect_name = 'catchment_with_routing_basins.shp'
 
-        if intersect_path == 'default':
+        if intersect_path_value == 'default':
             intersect_path = self.pp.project_dir / 'shapefiles/catchment_intersection'
         else:
-            intersect_path = Path(intersect_path)
+            intersect_path = Path(intersect_path_value)
 
         remap_name = self.pp.mizu_remap_file
         if not remap_name:
@@ -323,14 +301,21 @@ class MizuRouteRemapGenerator:
     # Remap NetCDF helpers
     # =========================================================================
 
+    def _routing_basin_id_field(self) -> str:
+        """GRU id column of the routing (river) basins shapefile."""
+        return self.pp._get_config_value(
+            lambda: self.pp.config.paths.river_basin_rm_gruid,
+            default='GRU_ID', dict_key='RIVER_BASIN_SHP_RM_GRUID',
+        ) or 'GRU_ID'
+
     def _process_remap_variables(self, intersected_shape):
-        int_rm_id = f"S_1_{self.pp._get_config_value(lambda: None, dict_key='RIVER_BASIN_SHP_RM_HRUID')}"
+        int_rm_id = f"S_1_{self._routing_basin_id_field()}"
         int_hm_id = f"S_2_{self.pp._get_config_value(lambda: self.pp.config.paths.catchment_gruid, default='GRU_ID')}"
         int_weight = 'AP1N'
 
         intersected_shape = intersected_shape.sort_values(by=[int_rm_id, int_hm_id])
 
-        self.nc_rnhruid = intersected_shape.groupby(int_rm_id).agg({int_rm_id: pd.unique}).values.astype(int)
+        self.nc_rnhruid = intersected_shape.groupby(int_rm_id).agg({int_rm_id: 'first'}).values.astype(int)
         self.nc_noverlaps = intersected_shape.groupby(int_rm_id).agg({int_hm_id: 'count'}).values.astype(int)
 
         multi_nested_list = intersected_shape.groupby(int_rm_id).agg({int_hm_id: list}).values.tolist()
@@ -340,7 +325,7 @@ class MizuRouteRemapGenerator:
         self.nc_weight = [item for sublist in multi_nested_list for item in sublist[0]]
 
     def _create_remap_file(self, intersected_shape, remap_name):
-        num_hru = len(intersected_shape[f"S_1_{self.pp._get_config_value(lambda: None, dict_key='RIVER_BASIN_SHP_RM_HRUID')}"].unique())
+        num_hru = len(intersected_shape[f"S_1_{self._routing_basin_id_field()}"].unique())
         num_data = len(intersected_shape)
 
         with nc4.Dataset(self.pp.setup_dir / remap_name, 'w', format='NETCDF4') as ncid:

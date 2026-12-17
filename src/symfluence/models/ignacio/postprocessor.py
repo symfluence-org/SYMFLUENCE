@@ -17,8 +17,8 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from symfluence.core.modeling.base.base_postprocessor import BaseModelPostProcessor
 from symfluence.core.registries import R
-from symfluence.models.base.base_postprocessor import BaseModelPostProcessor
 
 if TYPE_CHECKING:
     pass
@@ -50,10 +50,7 @@ class IGNACIOPostProcessor(BaseModelPostProcessor):
         super().__init__(config, logger_instance or logger, reporting_manager)
 
         # IGNACIO-specific paths
-        self.ignacio_output_dir = (
-            self.project_dir / "simulations" /
-            self.config.domain.experiment_id / "IGNACIO"
-        )
+        self.ignacio_output_dir = self.get_simulation_dir('IGNACIO', self.config.domain.experiment_id)
 
     def _get_model_name(self) -> str:
         """Return model name for directory structure."""
@@ -197,7 +194,10 @@ class IGNACIOPostProcessor(BaseModelPostProcessor):
                 return ignacio.compare_with_wmfire
 
         # Check config dict
-        return self._get_config_value(lambda: self.config.model.ignacio.compare_with_wmfire, default=False)
+        return self._get_config_value(
+            lambda: self.config.model.ignacio.compare_with_wmfire,
+            dict_key='IGNACIO_COMPARE_WMFIRE',
+        )
 
     def _compare_with_wmfire(self, ignacio_perimeters: List[Path]) -> Optional[Dict[str, Any]]:
         """
@@ -215,10 +215,7 @@ class IGNACIOPostProcessor(BaseModelPostProcessor):
             from symfluence.models.wmfire import FirePerimeterValidator
 
             # Find WMFire output
-            wmfire_output_dir = (
-                self.project_dir / "simulations" /
-                self.config.domain.experiment_id / "RHESSys"
-            )
+            wmfire_output_dir = self.get_simulation_dir('RHESSys', self.config.domain.experiment_id)
 
             # Look for WMFire perimeter files
             wmfire_perimeters = list(wmfire_output_dir.glob('**/fire_perimeter*.shp'))
@@ -282,7 +279,7 @@ class IGNACIOPostProcessor(BaseModelPostProcessor):
                     return Path(path)
 
         # Check config dict
-        obs_path = self._get_config_value(lambda: self.config.model.ignacio.observed_perimeter, default=None)
+        obs_path = self._get_config_value(lambda: None, default=None, dict_key='IGNACIO_OBSERVED_PERIMETER')
         if obs_path and Path(obs_path).exists():
             return Path(obs_path)
 

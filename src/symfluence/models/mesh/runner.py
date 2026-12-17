@@ -17,10 +17,54 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from symfluence.core.exceptions import ModelExecutionError, symfluence_error_handler
+from symfluence.core.exceptions import (
+    ConfigurationError,
+    ModelExecutionError,
+    symfluence_error_handler,
+)
+from symfluence.core.modeling.base import BaseModelRunner
 from symfluence.core.registries import R
+from symfluence.models.mesh.glacier_runtime import check_finite_output, check_finite_runtime
 
-from ..base import BaseModelRunner
+#: Line MESH prints at the very end of a normal run (``MESH_driver.f90``).
+MESH_NORMAL_TERMINATION = 'Program has terminated normally.'
+
+
+def parse_run_options_dates(run_options: Path):
+    """Simulation (start, stop) datetimes from ``MESH_input_run_options.ini``.
+
+    The run options file ends with two ``YYYY JJJ HH MM`` lines: the start
+    and the (exclusive) stop. This is the single parser shared by the runner,
+    the postprocessor and the calibration worker.
+
+    Raises:
+        ConfigurationError: if the file is missing or the two date lines cannot be
+            found -- callers must not silently assume a start date.
+    """
+    from datetime import timedelta
+
+    run_options = Path(run_options)
+    try:
+        lines = run_options.read_text(encoding='utf-8').splitlines()
+    except OSError as e:
+        raise ConfigurationError(f"Cannot read MESH run options {run_options}: {e}") from e
+
+    date_lines = []
+    for line in lines:
+        parts = line.strip().split()
+        if len(parts) == 4 and all(p.isdigit() for p in parts):
+            year, jday, hour, minute = (int(p) for p in parts)
+            if 1 <= jday <= 366 and 0 <= hour <= 23 and minute in (0, 30):
+                date_lines.append((year, jday, hour, minute))
+    if len(date_lines) < 2:
+        raise ConfigurationError(
+            f"No start/stop 'YYYY JJJ HH MM' lines in MESH run options {run_options}"
+        )
+
+    def _to_dt(entry):
+        return datetime(entry[0], 1, 1) + timedelta(days=entry[1] - 1, hours=entry[2], minutes=entry[3])
+
+    return _to_dt(date_lines[-2]), _to_dt(date_lines[-1])
 
 
 @R.runners.add('MESH', runner_method='run_mesh')
@@ -64,7 +108,7 @@ class MESHRunner(BaseModelRunner):  # type: ignore[misc]
             default_install_subpath='installs/mesh/bin',
             exe_name_key='MESH_EXE',
             default_exe_name='mesh.exe',
-            typed_exe_accessor=lambda: self.typed_config.model.mesh.exe if (self.typed_config and self.typed_config.model.mesh) else None
+            typed_exe_accessor=lambda: self.config.model.mesh.exe if self.config.model.mesh else None
         )
 
         # Catchment paths (use backward-compatible path resolution)
@@ -117,16 +161,36 @@ class MESHRunner(BaseModelRunner):  # type: ignore[misc]
             self.logger,
             error_type=ModelExecutionError
         ):
+            from symfluence.models.mesh.preprocessing.frozen_soil import validate_frozen_soil
             # Clear stale output files from output_dir to prevent a crashed
             # iteration from finding valid files left by the previous iteration
             # on the same process (output_dir is reused across iterations).
             self._clear_stale_outputs(self.output_dir)
+            self._clear_stale_outputs(self.forcing_mesh_path)
+            self._clear_stale_outputs(self.forcing_mesh_path / 'results')
+            validate_frozen_soil(self.forcing_mesh_path)
 
+            from symfluence.models.mesh.preprocessing.spatial_units import prepare_spatial_baseflow
+            prepare_spatial_baseflow(self.forcing_mesh_path)
+            if self._get_config_value(
+                lambda: self.config.model.mesh.spatial_diagnostics,
+                dict_key='MESH_SPATIAL_DIAGNOSTICS',
+            ):
+                from symfluence.models.mesh.preprocessing.spatial_units import prepare_spatial_diagnostics
+                prepare_spatial_diagnostics(self.forcing_mesh_path, cryosphere_endpoints=self._get_config_value(
+                    lambda: self.config.model.mesh.cryosphere_constraints,
+                    dict_key='MESH_CRYOSPHERE_CONSTRAINTS',
+                ))
             # Create run command
+            finite_ice = check_finite_runtime(
+                Path(self.mesh_exe), self.forcing_mesh_path,
+                self._get_config_value(lambda: self.config.model.mesh.glacier_mode, dict_key='MESH_GLACIER_MODE'),
+            )
             cmd = self._create_run_command()
 
             # Set up logging
             log_dir = self.get_log_path()
+            self._prune_run_logs(log_dir)
             current_time = datetime.now().strftime("%Y%m%d_%H%M%S")
             log_file = log_dir / f'mesh_run_{current_time}.log'
 
@@ -151,13 +215,39 @@ class MESHRunner(BaseModelRunner):  # type: ignore[misc]
                 success_log_level=logging.DEBUG,
             )
 
-            outputs_ok = self._verify_outputs()
-            # Check execution success (accept non-zero if outputs are valid)
-            if outputs_ok:
+            if finite_ice:
                 if not result.success:
+                    raise ModelExecutionError('Finite glacier run failed; partial output cannot be scored')
+                check_finite_output(self.forcing_mesh_path)
+            from symfluence.models.mesh.preprocessing.spatial_units import check_spatial_output
+            check_spatial_output(self.forcing_mesh_path)
+            routing_kernel = self._get_config_value(
+                lambda: self.config.model.mesh.spatial_routing_kernel,
+                default=None, dict_key='MESH_SPATIAL_ROUTING_KERNEL',
+            )
+            if routing_kernel:
+                from symfluence.models.mesh.spatial_routing import route_spatial_runoff
+                route_spatial_runoff(self.forcing_mesh_path, routing_kernel)
+            outputs_ok = self._verify_outputs()
+            # A non-zero exit is a failure even when output files exist (they
+            # can be partial). The only accepted exception is a run whose log
+            # reached MESH's normal-termination banner -- i.e. the simulation
+            # finished and the non-zero code came from teardown (e.g. an MPI
+            # finalize / runtime exit-time fault); MESH itself exits 1 via
+            # program_abort() on every model error.
+            if outputs_ok and not result.success:
+                if self._log_reports_normal_termination(log_file):
                     self.logger.warning(
-                        f"MESH exited with code {result.return_code} but required outputs were found; treating as success."
+                        f"MESH exited with code {result.return_code} after logging "
+                        f"'{MESH_NORMAL_TERMINATION}'; treating as success."
                     )
+                else:
+                    self.logger.error(
+                        f"MESH exited with code {result.return_code} without reaching "
+                        f"normal termination; existing outputs are not trusted"
+                    )
+                    outputs_ok = False
+            if outputs_ok:
                 # Copy outputs from forcing directory to output directory
                 self._copy_outputs()
 
@@ -179,7 +269,7 @@ class MESHRunner(BaseModelRunner):  # type: ignore[misc]
                          self.logger.debug("Last 20 lines of model log:")
                          for line in last_lines:
                              self.logger.debug(f"  {line.strip()}")
-                return None
+                raise ModelExecutionError(reason or 'MESH produced no complete usable output')
 
     def _create_run_command(self) -> List[str]:
         """
@@ -194,7 +284,7 @@ class MESHRunner(BaseModelRunner):  # type: ignore[misc]
         """
         # Copy mesh executable to forcing path (only if missing or outdated)
         mesh_exe_dest = self.forcing_mesh_path / self.mesh_exe.name
-        if not mesh_exe_dest.exists() or (
+        if (self.forcing_mesh_path / 'MESH_glacier_storage.ini').exists() or not mesh_exe_dest.exists() or (
             self.mesh_exe.stat().st_mtime > mesh_exe_dest.stat().st_mtime
         ):
             shutil.copy2(self.mesh_exe, mesh_exe_dest)
@@ -280,11 +370,20 @@ class MESHRunner(BaseModelRunner):  # type: ignore[misc]
                 'MESH_output_streamflow.csv',
             ]
         else:
-            # Accept any routed streamflow output supported by extractor/postprocessor.
+            # Routed (multi-cell) mode. Prefer a per-gauge routed streamflow
+            # file when MESH writes one, but also accept the basin-average water
+            # balance: it is always produced (BASINAVGWBFILEFLAG) and, with the
+            # routing-aware extractor, its RFF is the total routed runoff
+            # (OVRFLW + LATFLW + LKG) at the basin outlet — a valid daily
+            # streamflow. MESH's per-gauge CSV requires the gauge to resolve to
+            # a grid cell, which is fragile on subbasin ('nc_subbasin') domains,
+            # so it must not be the sole accepted output.
             output_candidates = [
                 'MESH_output_streamflow.csv',
                 'MESH_output_streamflow_ts.csv',
                 'MESH_streamflow_Gauge_*.txt',
+                'Basin_average_water_balance.csv',
+                'GRU_water_balance.csv',
             ]
 
         # Check in output directory (may be process-specific during parallel calibration)
@@ -351,45 +450,31 @@ class MESHRunner(BaseModelRunner):  # type: ignore[misc]
 
         return True
 
+    @staticmethod
+    def _log_reports_normal_termination(log_file: Path) -> bool:
+        """True when the MESH run log contains the normal-termination banner."""
+        try:
+            with open(log_file, 'r', encoding='utf-8', errors='replace') as f:
+                return any(MESH_NORMAL_TERMINATION in line for line in f)
+        except OSError:
+            return False
+
     def _get_expected_days(self) -> Optional[int]:
         """Infer expected simulation length from run options."""
         run_options = self.forcing_mesh_path / 'MESH_input_run_options.ini'
         if not run_options.exists():
             return None
-
         try:
-            with open(run_options, 'r', encoding='utf-8') as f:
-                lines = f.readlines()
-        except OSError:
-            return None
-
-        date_lines = []
-        for line in lines:
-            parts = line.strip().split()
-            if len(parts) == 4 and all(p.isdigit() for p in parts):
-                year = int(parts[0])
-                jday = int(parts[1])
-                hour = int(parts[2])
-                minute = int(parts[3])
-                if 1 <= jday <= 366 and 0 <= hour <= 23 and minute in (0, 30):
-                    date_lines.append((year, jday, hour, minute))
-
-        if len(date_lines) < 2:
-            return None
-
-        start = date_lines[-2]
-        end = date_lines[-1]
-        try:
-            from datetime import timedelta
-            start_dt = datetime(start[0], 1, 1) + timedelta(days=start[1] - 1)
-            end_dt = datetime(end[0], 1, 1) + timedelta(days=end[1] - 1)
-        except ValueError:
+            start_dt, end_dt = parse_run_options_dates(run_options)
+        except ConfigurationError:
             return None
 
         if end_dt < start_dt:
             return None
 
-        return (end_dt - start_dt).days + 1
+        # MESH's native stop is exclusive; midnight is not another output day.
+        import math
+        return math.ceil((end_dt - start_dt).total_seconds() / 86400)
 
     def _count_csv_rows(self, path: Path) -> int:
         """Count data rows in a CSV file (excluding header)."""
@@ -438,7 +523,15 @@ class MESHRunner(BaseModelRunner):  # type: ignore[misc]
             # Lumped mode water balance outputs
             'Basin_average_water_balance.csv',
             'GRU_water_balance.csv',  # Hourly GRU water balance with ROF
+            'MESH_glacier_ledger.csv',
+            'MESH_glacier_storage.ini',
+            'glacier_manifest.json',
+            'MESH_spatial_streamflow.csv', 'MESH_routing_tail.csv', 'MESH_routing_balance.json',
         ]
+        if (self.forcing_mesh_path / 'spatial_diagnostics.json').exists():
+            from symfluence.models.mesh.preprocessing.spatial_units import SPATIAL_DIAGNOSTIC_FIELDS
+            outputs_to_copy += ['spatial_units.json', 'spatial_diagnostics.json', 'SNO_H.csv', 'LQWSSNO_H.csv']
+            outputs_to_copy += [f'{variable}_D.csv' for variable in SPATIAL_DIAGNOSTIC_FIELDS]
 
         for out_file in outputs_to_copy:
             # Check both forcing directory and results subdirectory
@@ -447,6 +540,18 @@ class MESHRunner(BaseModelRunner):  # type: ignore[misc]
                 src = self.forcing_mesh_path / 'results' / out_file
             if src.exists():
                 shutil.copy2(src, self.output_dir / out_file)
+
+    @staticmethod
+    def _prune_run_logs(log_dir: Path, keep: int = 2) -> None:
+        """Delete all but the newest ``keep`` MESH stdout logs in ``log_dir``.
+
+        MESH echoes every output timestep to stdout (~50 MB per multi-year run),
+        and calibration workers reuse one log directory, so unpruned logs filled
+        the disk after ~350 trials.
+        """
+        logs = sorted(log_dir.glob('mesh_run_*.log'))
+        for old in logs[:max(len(logs) - keep, 0)]:
+            old.unlink(missing_ok=True)
 
     def _clear_stale_outputs(self, directory: Path) -> None:
         """Clear stale MESH output files from a directory.
@@ -463,10 +568,16 @@ class MESHRunner(BaseModelRunner):  # type: ignore[misc]
             return
 
         stale_patterns = [
+            'MESH_glacier_ledger.csv', 'MESH_glacier_depletion.txt',
+            'SNO_H.csv', 'LQWSSNO_H.csv', 'cryosphere_metrics.json',
+            'MESH_spatial_streamflow.csv', 'MESH_routing_tail.csv', 'MESH_routing_balance.json',
             'MESH_output_*.csv', 'MESH_output_*.txt',
+            'MESH_streamflow_Gauge_*.txt',
             'Basin_average_water_balance.csv',
             'GRU_water_balance.csv',
         ]
+        from symfluence.models.mesh.preprocessing.spatial_units import SPATIAL_DIAGNOSTIC_FIELDS
+        stale_patterns += [f'{variable}_D.csv' for variable in SPATIAL_DIAGNOSTIC_FIELDS]
         for pattern in stale_patterns:
             for stale_file in directory.glob(pattern):
                 stale_file.unlink()

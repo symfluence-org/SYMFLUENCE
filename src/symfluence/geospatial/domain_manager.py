@@ -302,8 +302,22 @@ class DomainManager(ConfigurableMixin):
         result, artifacts = self.domain_delineator.define_domain()
         self.delineation_artifacts = artifacts
 
-        if result:
-            self.logger.info(f"Domain definition completed using method: {domain_method}")
+        if not result:
+            # The delineator returned no domain (e.g. TauDEM watershed
+            # delineation produced nothing). Fail loudly here instead of
+            # silently marking define_domain complete and letting the next
+            # step (discretize_domain) die with a confusing "no such file"
+            # for the river-basins shapefile that was never created.
+            raise GeospatialError(
+                f"Domain definition failed for method '{domain_method}': the "
+                f"delineator produced no domain boundary. For watershed, lumped, "
+                f"or semi-distributed domains this usually means TauDEM is not "
+                f"installed or failed to run — install it with "
+                f"'symfluence binary install taudem' (then 'symfluence binary "
+                f"doctor') and review the delineation errors logged above."
+            )
+
+        self.logger.info(f"Domain definition completed using method: {domain_method}")
 
         # Generate diagnostic plots if enabled
         if self.reporting_manager and artifacts.river_basins_path:
@@ -486,12 +500,12 @@ class DomainManager(ConfigurableMixin):
         # Validate subset configuration
         subset_from_geofabric = self._get_config_value(
             lambda: self.config.domain.subset_from_geofabric,
-            default=False
+            dict_key='SUBSET_FROM_GEOFABRIC',
         )
         if subset_from_geofabric:
             geofabric_type = self._get_config_value(
                 lambda: self.config.domain.delineation.geofabric_type,
-                default='na'
+                dict_key='GEOFABRIC_TYPE',
             )
             ok = geofabric_type not in ('na', '', None)
             if not ok:
@@ -506,10 +520,7 @@ class DomainManager(ConfigurableMixin):
             lambda: self.config.domain.definition_method
         )
         if domain_method == 'distributed':
-            grid_source = self._get_config_value(
-                lambda: self.config.domain.grid_source,
-                default='generate'
-            )
+            grid_source = self._get_config_value(lambda: self.config.domain.grid_source, dict_key='GRID_SOURCE')
             valid_grid_sources = ['generate', 'native']
             ok = grid_source in valid_grid_sources
             if not ok:

@@ -18,14 +18,17 @@ from typing import Any, Dict, Optional
 
 import pandas as pd
 
-from symfluence.core.constants import ModelDefaults
+from symfluence.core.calibration.workers.base_worker import run_worker_task
+from symfluence.core.calibration.workers.streamflow_worker import StreamflowWorker
+from symfluence.core.exceptions import ModelExecutionError
+from symfluence.core.mixins.config import resolve_config_value
+from symfluence.core.path_resolver import resolve_install_dir
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.evaluation.utilities import StreamflowMetrics
-from symfluence.optimization.workers.base_worker import BaseWorker, WorkerTask
 
 
 @R.workers.add('PIHM')
-class PIHMWorker(BaseWorker):
+class PIHMWorker(StreamflowWorker):
     """
     Worker for PIHM model calibration.
 
@@ -40,7 +43,6 @@ class PIHMWorker(BaseWorker):
     ):
         super().__init__(config, logger)
 
-    _streamflow_metrics = StreamflowMetrics()
 
     def apply_parameters(
         self,
@@ -100,12 +102,15 @@ class PIHMWorker(BaseWorker):
                     shutil.copy2(src, input_dir / src.name)
 
             # Get executable
-            install_path = config.get('PIHM_INSTALL_PATH', 'default')
-            if install_path == 'default':
-                data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-                install_path = str(data_dir / 'installs' / 'pihm')
+            install_path = resolve_config_value(
+                config,
+                lambda: config.model.pihm.install_path,
+                dict_key='PIHM_INSTALL_PATH',
+            )
+            data_dir = resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR')
+            install_path = str(resolve_install_dir(install_path, data_dir, 'installs/pihm'))
 
-            exe_name = config.get('PIHM_EXE', 'flux-pihm')
+            exe_name = resolve_config_value(config, lambda: config.model.pihm.exe, dict_key='PIHM_EXE')
             # Search order: bin/<exe>, <exe>, bin/pihm, pihm
             pihm_exe = None
             for candidate in [
@@ -139,12 +144,12 @@ class PIHMWorker(BaseWorker):
             if epc_src.is_dir() and not epc_dst.exists():
                 shutil.copytree(epc_src, epc_dst)
 
-            timeout = int(config.get('PIHM_TIMEOUT', 3600))
+            timeout = int(resolve_config_value(config, lambda: config.model.pihm.timeout, dict_key='PIHM_TIMEOUT'))
 
             # Run PIHM: pihm -o <project_name> <project_name>
             # PIHM internally prepends "output/" to the -o argument
             env = os.environ.copy()
-            result = subprocess.run(
+            result = run_subprocess(
                 [str(pihm_exe), "-o", project_name, project_name],
                 cwd=str(output_dir),
                 env=env,
@@ -178,68 +183,40 @@ class PIHMWorker(BaseWorker):
             self.logger.error(f"PIHM execution error: {e}", exc_info=True)
             return False
 
-    def calculate_metrics(
+    def read_simulated_streamflow(
         self,
         output_dir: Path,
-        config: Dict,
-        **kwargs,
-    ) -> Dict:
-        """Calculate streamflow metrics from PIHM output."""
-        try:
-            output_dir = Path(output_dir)
+        config: Dict[str, Any],
+        **kwargs
+    ) -> Optional[pd.Series]:
+        """Daily outlet discharge (m3/s) from this trial's PIHM river flux."""
+        output_dir = Path(output_dir)
 
-            # MM-PIHM output is in output/<project_name>/ subdirectory
-            pihm_output = output_dir / "output" / "pihm_lumped"
-            if not pihm_output.exists():
-                pihm_output = output_dir  # fallback
+        # MM-PIHM output is in output/<project_name>/ subdirectory
+        pihm_output = output_dir / "output" / "pihm_lumped"
+        if not pihm_output.exists():
+            pihm_output = output_dir  # fallback
 
-            from symfluence.models.pihm.extractor import PIHMResultExtractor
-            extractor = PIHMResultExtractor()
+        from symfluence.models.pihm.extractor import PIHMResultExtractor
+        extractor = PIHMResultExtractor()
 
-            river_flux = extractor.extract_variable(
-                pihm_output, 'river_flux',
-            )
+        river_flux = extractor.extract_variable(
+            pihm_output, 'river_flux',
+            outlet_segment=int(resolve_config_value(config, lambda: config.model.pihm.outlet_segment, dict_key='PIHM_OUTLET_SEGMENT')),
+        )
 
-            if river_flux.empty:
-                return {'kge': self.penalty_score, 'error': 'No PIHM output'}
+        if river_flux.empty:
+            raise ModelExecutionError('No PIHM output')
 
-            sim_series = river_flux
-
-            # Load observations
-            domain_name = config.get('DOMAIN_NAME')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-            project_dir = data_dir / f'domain_{domain_name}'
-
-            obs_values, obs_index = self._streamflow_metrics.load_observations(
-                config, project_dir, domain_name, resample_freq='D'
-            )
-            if obs_values is None:
-                return {'kge': self.penalty_score, 'error': 'No observations'}
-
-            obs_series = pd.Series(obs_values, index=obs_index)
-
-            # Filter to calibration period if defined
-            cal_period = config.get('CALIBRATION_PERIOD')
-            if cal_period:
-                parts = str(cal_period).split(',')
-                if len(parts) == 2:
-                    cal_start = pd.Timestamp(parts[0].strip())
-                    cal_end = pd.Timestamp(parts[1].strip())
-                    sim_series = sim_series[cal_start:cal_end]
-                    obs_series = obs_series[cal_start:cal_end]
-
-            obs_aligned, sim_aligned = self._streamflow_metrics.align_timeseries(
-                sim_series, obs_series
-            )
-
-            results = self._streamflow_metrics.calculate_metrics(
-                obs_aligned, sim_aligned, metrics=['kge', 'nse']
-            )
-            return results
-
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error calculating PIHM metrics: {e}", exc_info=True)
-            return {'kge': self.penalty_score, 'error': str(e)}
+        if (river_flux < 0).any():
+            raise ModelExecutionError('Negative PIHM outlet discharge')
+        interval = river_flux.index.to_series().diff().dropna().iloc[0]
+        samples_per_day = pd.Timedelta(days=1) / interval
+        if (samples_per_day != int(samples_per_day) or
+                not (river_flux.resample('D').count() == int(samples_per_day)).all()):
+            raise ModelExecutionError('Partial PIHM output day')
+        sim_series = river_flux.resample('D').mean()
+        return sim_series
 
     @staticmethod
     def evaluate_worker_function(task_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -248,19 +225,10 @@ class PIHMWorker(BaseWorker):
 
 
 def _evaluate_pihm_parameters_worker(task_data: Dict[str, Any]) -> Dict[str, Any]:
-    """Module-level worker function for MPI/ProcessPool execution."""
-    import traceback
-
-    try:
-        worker = PIHMWorker(config=task_data.get('config'))
-        task = WorkerTask.from_legacy_dict(task_data)
-        result = worker.evaluate(task)
-        return result.to_legacy_dict()
-    except Exception as e:  # noqa: BLE001 — calibration resilience
-        return {
-            'individual_id': task_data.get('individual_id', -1),
-            'params': task_data.get('params', {}),
-            'score': ModelDefaults.PENALTY_SCORE,
-            'error': f'PIHM worker exception: {str(e)}\n{traceback.format_exc()}',
-            'proc_id': task_data.get('proc_id', -1),
-        }
+    """Module-level worker function for MPI/ProcessPool execution (delegates to ``run_worker_task``)."""
+    return run_worker_task(
+        PIHMWorker,
+        task_data,
+        model_name='PIHM',
+        isolate=False,
+    )

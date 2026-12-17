@@ -9,9 +9,9 @@ from typing import Optional
 
 import pandas as pd
 
+from symfluence.core.modeling.base import StandardModelPostProcessor
+from symfluence.core.modeling.utilities.periods import to_pydatetime
 from symfluence.core.registries import R
-
-from ..base import StandardModelPostProcessor
 
 
 @R.postprocessors.add("LISFLOOD")
@@ -31,13 +31,13 @@ class LisfloodPostProcessor(StandardModelPostProcessor):
         return "LISFLOOD"
 
     def _setup_model_specific_paths(self) -> None:
-        self.lisflood_output_dir = self.project_dir / "simulations" / self.experiment_id / "LISFLOOD"
+        self.lisflood_output_dir = self.get_simulation_dir('LISFLOOD')
         catchment_file = self._get_catchment_file_path()
         self.catchment_path = catchment_file.parent
         self.catchment_name = catchment_file.name
 
     def _get_output_dir(self) -> Path:
-        return self.project_dir / "simulations" / self.experiment_id / "LISFLOOD"
+        return self.get_simulation_dir('LISFLOOD')
 
     def extract_streamflow(self) -> Optional[Path]:
         self.logger.info("Extracting streamflow from LISFLOOD outputs")
@@ -104,36 +104,23 @@ class LisfloodPostProcessor(StandardModelPostProcessor):
         return None
 
     def _read_tss_file(self, tss_path: Path) -> pd.Series:
-        """Read LISFLOOD TSS (time series) format.
+        """Read LISFLOOD TSS (time series) output as a dated series.
 
-        TSS files have a header with column count and station numbers, then
-        whitespace-delimited rows of timestep + values.
+        Uses the shared reader (``extractor.read_tss_series``) with the
+        model step the preprocessor writes as DtSec
+        (LISFLOOD_FORCING_TIMESTEP, default 86400 s) -- the same rule the
+        calibration worker uses.
         """
-        lines = tss_path.read_text().strip().split("\n")
-        header_lines = 0
-        for i, line in enumerate(lines):
-            line = line.strip()
-            if line and not line.replace(".", "").replace("-", "").replace(" ", "").isdigit():
-                header_lines = i + 1
-            else:
-                break
-        data_lines = lines[header_lines:]
-        records = []
-        for line in data_lines:
-            parts = line.split()
-            if len(parts) >= 2:
-                records.append(float(parts[-1]))
+        from .extractor import DEFAULT_LISFLOOD_TIMESTEP_SECONDS, read_tss_series
 
-        # Reconstruct time index from settings
-        start_date, end_date = self._get_simulation_dates()
-        timestep_secs = self._get_config_value(
-            lambda: self.config.data.forcing_time_step_size, default=86400, dict_key="FORCING_TIME_STEP_SIZE"
-        )
-        freq = f"{timestep_secs}s"
-        time_index = pd.date_range(start=start_date, periods=len(records), freq=freq)
-        return pd.Series(records, index=time_index, name="LISFLOOD_discharge_cms")
+        start_date, _ = self._get_simulation_dates()
+        timestep_secs = int(self._get_config_value(
+            lambda: self.config.model.lisflood.forcing_timestep,
+            default=DEFAULT_LISFLOOD_TIMESTEP_SECONDS, dict_key="LISFLOOD_FORCING_TIMESTEP",
+        ))
+        return read_tss_series(tss_path, start_date, timestep_secs).rename("LISFLOOD_discharge_cms")
 
     def _get_simulation_dates(self):
-        start_str = self._get_config_value(lambda: self.config.domain.time_start)
-        end_str = self._get_config_value(lambda: self.config.domain.time_end)
-        return pd.to_datetime(start_str).to_pydatetime(), pd.to_datetime(end_str).to_pydatetime()
+        start = self._get_config_value(lambda: self.config.domain.time_start)
+        end = self._get_config_value(lambda: self.config.domain.time_end)
+        return to_pydatetime(start), to_pydatetime(end)

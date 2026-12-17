@@ -9,8 +9,9 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
+from symfluence.core.modeling.base import BaseModelRunner
+from symfluence.core.path_resolver import resolve_install_dir
 from symfluence.core.registries import R
-from symfluence.models.base import BaseModelRunner
 from symfluence.models.lisflood.runner import _find_pcraster_site_packages
 
 
@@ -31,27 +32,21 @@ class PCRGLOBWBRunner(BaseModelRunner):
 
         install_path = self._get_config_value(
             lambda: self.config.model.pcrglobwb.install_path,
-            default='default',
+            dict_key='PCRGLOBWB_INSTALL_PATH',
         )
-        if install_path == 'default' or install_path is None:
-            data_dir = self._get_config_value(
-                lambda: self.config.system.data_dir,
-                default='.', dict_key='SYMFLUENCE_DATA_DIR',
-            )
-            self.pcrglobwb_dir = Path(data_dir) / 'installs' / 'pcrglobwb'
-        else:
-            self.pcrglobwb_dir = Path(install_path)
+        data_dir = self._get_config_value(
+            lambda: self.config.system.data_dir,
+            default='.', dict_key='SYMFLUENCE_DATA_DIR',
+        )
+        self.pcrglobwb_dir = resolve_install_dir(install_path, data_dir, 'installs/pcrglobwb')
 
-        exe_name = self._get_config_value(
-            lambda: self.config.model.pcrglobwb.exe,
-            default='deterministic_runner.py',
-        )
+        exe_name = self._get_config_value(lambda: self.config.model.pcrglobwb.exe, dict_key='PCRGLOBWB_EXE')
         self.runner_script = self.pcrglobwb_dir / exe_name
 
     def run(self, **kwargs) -> Optional[Path]:
         config_file = self._get_config_value(
             lambda: self.config.model.pcrglobwb.config_file,
-            default='setup.ini',
+            dict_key='PCRGLOBWB_CONFIG_FILE',
         )
         ini_path = self.settings_dir / config_file
         if not ini_path.exists():
@@ -76,15 +71,9 @@ class PCRGLOBWBRunner(BaseModelRunner):
 
         cmd = [sys.executable, str(self.runner_script), str(ini_path)]
 
-        timeout = self._get_config_value(
-            lambda: self.config.model.pcrglobwb.timeout,
-            default=14400,
-        )
+        timeout = self._get_config_value(lambda: self.config.model.pcrglobwb.timeout, dict_key='PCRGLOBWB_TIMEOUT')
 
-        log_dir = (
-            self.project_dir / "simulations"
-            / self._get_experiment_id() / "PCRGLOBWB" / "logs"
-        )
+        log_dir = self.get_simulation_dir('PCRGLOBWB', self._get_experiment_id()) / 'logs'
         log_dir.mkdir(parents=True, exist_ok=True)
 
         self.logger.info(f"Running PCRGLOBWB for domain: {self.domain_name}")
@@ -98,10 +87,7 @@ class PCRGLOBWBRunner(BaseModelRunner):
         if not result.success:
             self.logger.error(f"PCRGLOBWB simulation failed (rc={result.returncode})")
 
-        output_dir = (
-            self.project_dir / "simulations"
-            / self._get_experiment_id() / "PCRGLOBWB"
-        )
+        output_dir = self.get_simulation_dir('PCRGLOBWB', self._get_experiment_id())
         return output_dir if result.success else None
 
     def _get_experiment_id(self) -> str:

@@ -11,8 +11,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import List, Optional
 
+from symfluence.core.modeling.base import BaseModelRunner
 from symfluence.core.registries import R
-from symfluence.models.base import BaseModelRunner
 
 
 @R.runners.add('GSFLOW')
@@ -31,6 +31,7 @@ class GSFLOWRunner(BaseModelRunner):
         self.gsflow_exe = self.get_model_executable(
             install_path_key='GSFLOW_INSTALL_PATH',
             default_install_subpath='installs/gsflow/bin',
+            exe_name_key='GSFLOW_EXE',
             default_exe_name='gsflow',
             typed_exe_accessor=lambda: (
                 self.config.model.gsflow.exe
@@ -44,7 +45,6 @@ class GSFLOWRunner(BaseModelRunner):
         """Build GSFLOW execution command."""
         control_file = self._get_config_value(
             lambda: self.config.model.gsflow.control_file,
-            default='control.dat',
             dict_key='GSFLOW_CONTROL_FILE',
         )
         control_path = self.setup_dir / control_file
@@ -60,8 +60,4 @@ class GSFLOWRunner(BaseModelRunner):
 
     def _get_run_timeout(self) -> int:
         """GSFLOW timeout from config."""
-        return self._get_config_value(
-            lambda: self.config.model.gsflow.timeout,
-            default=7200,
-            dict_key='GSFLOW_TIMEOUT',
-        )
+        return self._get_config_value(lambda: self.config.model.gsflow.timeout, dict_key='GSFLOW_TIMEOUT')

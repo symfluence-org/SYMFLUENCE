@@ -13,7 +13,6 @@ registry pattern used by all other model parameter managers.
 from __future__ import annotations
 
 import logging
-import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -21,10 +20,28 @@ import netCDF4 as nc
 import numpy as np
 import xarray as xr
 
+from symfluence.core.calibration.parameters.base_parameter_manager import BaseParameterManager
+from symfluence.core.calibration.parameters.parameter_bounds_registry import get_depth_bounds, get_mizuroute_bounds
 from symfluence.core.profiling import ProfilerContext
 from symfluence.core.registries import R
-from symfluence.optimization.core.base_parameter_manager import BaseParameterManager
-from symfluence.optimization.core.parameter_bounds_registry import get_depth_bounds, get_mizuroute_bounds
+
+from .forcing_scaling import (
+    FORCING_PARAM_BOUNDS,
+    FORCING_PARAM_DEFAULTS,
+    PRECIP_GRAD_PARAM,
+    PRECIP_MULT_PARAM,
+    apply_precip_multiplier,
+    split_forcing_params,
+)
+from .parameter_files import (
+    SummaSettingsFiles,
+    calculate_soil_depths,
+    resolve_settings_file_names,
+    select_trial_params,
+    update_mizuroute_params,
+    update_soil_depths,
+    write_trial_params,
+)
 
 
 @R.parameter_managers.add('SUMMA')
@@ -71,7 +88,10 @@ class SUMMAParameterManager(BaseParameterManager):
         self._profiler_ctx = ProfilerContext("summa_parameter_manager")
 
         # Parse parameter lists from config
-        local_params_raw = self._get_config_value(lambda: self.config.model.summa.params_to_calibrate, default='', dict_key='PARAMS_TO_CALIBRATE') or ''
+        local_params_raw = self._get_config_value(
+            lambda: self.config.model.summa.params_to_calibrate,
+            dict_key='PARAMS_TO_CALIBRATE',
+        ) or ''
         basin_params_raw = self._get_config_value(lambda: None, default='', dict_key='BASIN_PARAMS_TO_CALIBRATE') or ''
         self.local_params = [p.strip() for p in str(local_params_raw).split(',') if p.strip()]
         self.basin_params = [p.strip() for p in str(basin_params_raw).split(',') if p.strip()]
@@ -85,6 +105,9 @@ class SUMMAParameterManager(BaseParameterManager):
         if 'total_soil_depth_multiplier' in self.local_params:
             self.depth_params.append('total_soil_depth_multiplier')
             self.local_params.remove('total_soil_depth_multiplier')
+
+        # Forcing pseudo-parameters (precip_mult) rescale forcing, not trialParams
+        self.local_params, self.forcing_params = split_forcing_params(self.local_params)
 
         # Parse mizuRoute parameters
         self.mizuroute_params = []
@@ -100,12 +123,12 @@ class SUMMAParameterManager(BaseParameterManager):
             self.original_depths = self._load_original_depths()
 
         # Get attribute file path
-        self.attr_file_path = self.settings_dir / self._get_config_value(lambda: self.config.model.summa.attributes, default='attributes.nc', dict_key='SETTINGS_SUMMA_ATTRIBUTES')
+        self.attr_file_path = self.settings_dir / self._settings_files().attributes
 
         # Regionalization setup
         self._regionalization_method = self._get_config_value(
             lambda: self.config.model.summa.parameter_regionalization,
-            default='lumped', dict_key='PARAMETER_REGIONALIZATION'
+            dict_key='PARAMETER_REGIONALIZATION',
         )
         self._regionalization = None  # Lazy-initialized in _init_regionalization()
         self._regionalization_initialized = False
@@ -172,7 +195,7 @@ class SUMMAParameterManager(BaseParameterManager):
         # Build extra_config for factory options (b_bounds, etc.)
         extra_config: Dict[str, Any] = {}
         b_bounds = self._get_config_value(
-            lambda: self.config.model.summa.transfer_function_b_bounds,
+            lambda: self.config.optimization.transfer_function_b_bounds,
             default=None, dict_key='TRANSFER_FUNCTION_B_BOUNDS'
         )
         if b_bounds:
@@ -243,7 +266,16 @@ class SUMMAParameterManager(BaseParameterManager):
         4. critSoilTranspire > critSoilWilting
         5. fieldCapacity > critSoilWilting (min gap 0.01)
         5b. critSoilWilting > theta_res (min gap 0.01)
+        5c. critSoilWilting, critSoilTranspire and fieldCapacity inside the
+            porosity envelope [theta_res, theta_sat]
         6. albedoMax >= albedoMinWinter
+        7. k_macropore >= k_soil
+
+        Constraint 5c mirrors ``summa_paramSetup/paramCheck``, which aborts the
+        whole simulation with a FATAL ERROR when it is violated. It runs last,
+        as a repair of what the other rules leave behind. Anything it cannot
+        repair is reported by :meth:`_report_paramcheck_violations` rather than
+        left to come back as an unattributed penalty score.
         """
         validated = params.copy()
 
@@ -255,6 +287,20 @@ class SUMMAParameterManager(BaseParameterManager):
                 # Handle scalar wrapped in array or full HRU array (assume homogeneous for check)
                 return float(val.flatten()[0])
             return float(val)
+
+        # Element-wise view of a parameter, so per-HRU spatial variation
+        # produced by regionalization survives the envelope clamp below.
+        def get_array(name, p_dict):
+            if name not in p_dict: return None
+            return np.atleast_1d(np.asarray(p_dict[name], dtype=float))
+
+        def store_array(name, values):
+            """Write values back to ``validated`` preserving the per-HRU shape."""
+            current = validated.get(name)
+            if isinstance(current, np.ndarray) and current.shape == values.shape:
+                validated[name] = values
+            else:
+                validated[name] = self._format_parameter_value(name, float(values.ravel()[0]))
 
         # Load defaults for context if not cached
         if not hasattr(self, '_cached_defaults'):
@@ -340,6 +386,54 @@ class SUMMAParameterManager(BaseParameterManager):
                     new_val = theta_res + 0.01
                     validated['critSoilWilting'] = self._format_parameter_value('critSoilWilting', new_val)
 
+        # 4c. Last-resort repair of summa_paramSetup/paramCheck, which aborts
+        #     the whole simulation when critSoilWilting, critSoilTranspire or
+        #     fieldCapacity falls outside [theta_res, theta_sat] or when
+        #     critSoilTranspire drops below critSoilWilting.
+        #
+        #     localParamInfo.txt advertises a nominal [0, 1] range for the two
+        #     stress thresholds while theta_sat tops out near 0.65, so drawing
+        #     them independently puts them above porosity most of the time —
+        #     and rule 3 above, which raises critSoilTranspire to clear the
+        #     wilting point, can push it over on its own. Every such draw used
+        #     to be spent on a run that died in setup and scored as a penalty.
+        #
+        #     This runs last, after the rules above have had their say, so it
+        #     only moves parameter sets SUMMA was going to reject outright.
+        min_gap = 0.01
+        merged = {**full_params, **validated}
+        theta_res_arr = get_array('theta_res', merged)
+        theta_sat_arr = get_array('theta_sat', merged)
+
+        if theta_res_arr is not None and theta_sat_arr is not None:
+            for name in self._PARAMCHECK_ENVELOPE_PARAMS:
+                if name not in validated:
+                    continue
+                current = get_array(name, validated)
+                # paramCheck uses strict inequalities, so the envelope
+                # endpoints themselves are legal landing spots.
+                clamped = np.clip(current, theta_res_arr, theta_sat_arr)
+                if not np.array_equal(clamped, current):
+                    store_array(name, clamped)
+
+        merged = {**full_params, **validated}
+        crit_trans = get_array('critSoilTranspire', merged)
+        crit_wilt = get_array('critSoilWilting', merged)
+
+        if crit_trans is not None and crit_wilt is not None:
+            # Cap the nudge at theta_sat so restoring the ordering cannot
+            # re-break the envelope clamp just applied.
+            target = crit_wilt + min_gap
+            if theta_sat_arr is not None:
+                target = np.minimum(target, theta_sat_arr)
+            if np.any(crit_trans < target):
+                if 'critSoilTranspire' in validated:
+                    store_array('critSoilTranspire', np.maximum(crit_trans, target))
+                elif 'critSoilWilting' in validated:
+                    lowered = np.maximum(np.minimum(crit_wilt, crit_trans - min_gap), theta_res_arr
+                                         if theta_res_arr is not None else 0.0)
+                    store_array('critSoilWilting', lowered)
+
         # 5. albedoMax >= albedoMinWinter — minimum winter albedo cannot
         #    exceed the maximum albedo or SUMMA snow calculations fail
         albedo_max = get_scalar('albedoMax', full_params)
@@ -365,7 +459,75 @@ class SUMMAParameterManager(BaseParameterManager):
                 elif 'k_soil' in validated:
                     validated['k_soil'] = self._format_parameter_value('k_soil', k_macro_val)
 
+        self._report_paramcheck_violations({**full_params, **validated})
+
         return validated
+
+    # SUMMA aborts the whole simulation when any of these fail — see
+    # summa_paramSetup/paramCheck in paramCheck.f90.
+    _PARAMCHECK_ENVELOPE_PARAMS = ('critSoilWilting', 'critSoilTranspire', 'fieldCapacity')
+
+    def _report_paramcheck_violations(self, params: Dict[str, Any]) -> List[str]:
+        """Name any SUMMA ``paramCheck`` soil relation still violated.
+
+        :meth:`_enforce_parameter_constraints` can only repair a relation when
+        at least one of the parameters involved is under calibration. When it
+        cannot, SUMMA aborts with ``FATAL ERROR ... parameter is out of range``
+        and the evaluation comes back as a penalty score that is
+        indistinguishable from a genuinely poor parameter set. Log the specific
+        relation and the values so the loss is attributable in the run log
+        instead of silently degrading the population.
+
+        Args:
+            params: Merged view of defaults plus the constrained values.
+
+        Returns:
+            List of human-readable violation descriptions (empty when clean).
+        """
+        def scalar(name: str) -> Optional[float]:
+            if name not in params:
+                return None
+            return float(np.atleast_1d(np.asarray(params[name], dtype=float)).ravel()[0])
+
+        theta_res = scalar('theta_res')
+        theta_sat = scalar('theta_sat')
+        violations: List[str] = []
+
+        if theta_res is not None and theta_sat is not None:
+            if theta_sat < theta_res:
+                violations.append(f"theta_sat ({theta_sat:.4g}) < theta_res ({theta_res:.4g})")
+
+            for name in self._PARAMCHECK_ENVELOPE_PARAMS:
+                value = scalar(name)
+                if value is None:
+                    continue
+                if value > theta_sat or value < theta_res:
+                    violations.append(
+                        f"{name} ({value:.4g}) outside "
+                        f"[theta_res={theta_res:.4g}, theta_sat={theta_sat:.4g}]"
+                    )
+
+        crit_wilt = scalar('critSoilWilting')
+        crit_trans = scalar('critSoilTranspire')
+        if crit_wilt is not None and crit_trans is not None and crit_trans < crit_wilt:
+            violations.append(
+                f"critSoilTranspire ({crit_trans:.4g}) < critSoilWilting ({crit_wilt:.4g})"
+            )
+
+        if violations:
+            uncalibrated = [
+                name for name in (*self._PARAMCHECK_ENVELOPE_PARAMS, 'theta_res', 'theta_sat')
+                if name in params and name not in self.local_params
+            ]
+            self.logger.warning(
+                "SUMMA paramCheck will reject this parameter set (the evaluation "
+                "will score as a penalty, not as a poor fit): %s. Not under "
+                "calibration, so unable to adjust: %s",
+                "; ".join(violations),
+                ", ".join(uncalibrated) or "none",
+            )
+
+        return violations
 
     # ========================================================================
     # IMPLEMENT ABSTRACT METHODS FROM BASE CLASS
@@ -380,8 +542,8 @@ class SUMMAParameterManager(BaseParameterManager):
         if self._use_regionalization:
             self._init_regionalization()
             coeff_names = list(self._regionalization.get_calibration_parameters().keys())
-            return coeff_names + self.basin_params + self.depth_params + self.mizuroute_params
-        return self.local_params + self.basin_params + self.depth_params + self.mizuroute_params
+            return coeff_names + self.basin_params + self.depth_params + self.mizuroute_params + self.forcing_params
+        return self.local_params + self.basin_params + self.depth_params + self.mizuroute_params + self.forcing_params
 
     def _load_parameter_bounds(self) -> Dict[str, Dict[str, Any]]:
         """Parse SUMMA parameter bounds from localParamInfo.txt, etc.
@@ -423,13 +585,35 @@ class SUMMAParameterManager(BaseParameterManager):
         if self._use_regionalization:
             params = self._expand_regionalized_params(params)
 
-        success = True
-        success = success and self._generate_trial_params_file(params)
-        if self.depth_params:
-            success = success and self._update_soil_depths(params)
-        if self.mizuroute_params:
-            success = success and self._update_mizuroute_parameters(params)
-        return success
+        forcing_values = {k: params[k] for k in self.forcing_params if k in params}
+
+        try:
+            success = True
+            success = success and self._generate_trial_params_file(params)
+            if success and forcing_values:
+                from .tributary import apply_group_multipliers
+                success = apply_group_multipliers(self.settings_dir, forcing_values, self.logger)
+            if PRECIP_MULT_PARAM in forcing_values or PRECIP_GRAD_PARAM in forcing_values:
+                file_manager = self._get_config_value(
+                    lambda: self.config.model.summa.filemanager,
+                    default='fileManager.txt',
+                    dict_key='SETTINGS_SUMMA_FILEMANAGER',
+                )
+                success = success and apply_precip_multiplier(
+                    self.settings_dir,
+                    forcing_values.get(PRECIP_MULT_PARAM, 1.0),
+                    self.logger,
+                    file_manager,
+                    elev_grad=forcing_values.get(PRECIP_GRAD_PARAM, 0.0),
+                )
+            if self.depth_params:
+                success = success and self._update_soil_depths(params)
+            if self.mizuroute_params:
+                success = success and self._update_mizuroute_parameters(params)
+            return success
+        except (KeyError, TypeError, RuntimeError) as e:
+            self.logger.error(f"Error updating SUMMA model files: {e}", exc_info=True)
+            return False
 
     def get_initial_parameters(self) -> Optional[Dict[str, np.ndarray]]:
         """Get initial parameter values from existing files or defaults."""
@@ -460,7 +644,7 @@ class SUMMAParameterManager(BaseParameterManager):
         # Regionalization coefficients are scalar — don't expand
         if self._use_regionalization and (param_name.endswith('_a') or param_name.endswith('_b')):
             return value
-        if param_name in self.depth_params:
+        if param_name in self.depth_params or param_name in self.forcing_params:
             return np.array([value])
         elif param_name in self.mizuroute_params:
             return value  # mizuRoute uses scalars
@@ -493,6 +677,9 @@ class SUMMAParameterManager(BaseParameterManager):
             for param in self.mizuroute_params:
                 if param in mizuroute_bounds:
                     bounds[param] = mizuroute_bounds[param]
+
+        for param in self.forcing_params:
+            bounds[param] = dict(FORCING_PARAM_BOUNDS[param])
 
         return bounds
 
@@ -563,6 +750,9 @@ class SUMMAParameterManager(BaseParameterManager):
                     bounds[param] = mizuroute_bounds[param]
                 else:
                     self.logger.warning(f"Unknown mizuRoute parameter: {param}")
+
+        for param in self.forcing_params:
+            bounds[param] = dict(FORCING_PARAM_BOUNDS[param])
 
         # Config-level overrides (highest priority)
         config_bounds = self._get_config_value(lambda: None, default={}, dict_key='PARAMETER_BOUNDS')
@@ -646,15 +836,22 @@ class SUMMAParameterManager(BaseParameterManager):
             )
             defaults.update(basin_defaults)
 
-        # Add depth parameters
-        if self.depth_params:
-            defaults['total_mult'] = np.array([1.0])
-            defaults['shape_factor'] = np.array([1.0])
+        # Add depth parameters: every one being calibrated starts neutral (1.0).
+        # This used to seed total_mult / shape_factor whichever depth
+        # parameters were calibrated, so a run calibrating only
+        # total_soil_depth_multiplier got two defaults for parameters it does
+        # not have and none for the one it has -- which then started at
+        # mid-range (2.55x the soil depth) instead of 1.0.
+        for param in self.depth_params:
+            defaults[param] = np.array([1.0])
 
         # Add mizuRoute parameters
         if self.mizuroute_params:
             for param in self.mizuroute_params:
                 defaults[param] = self._get_default_mizuroute_value(param)
+
+        for param in self.forcing_params:
+            defaults[param] = np.array([FORCING_PARAM_DEFAULTS[param]])
 
         # Expand to HRU count
         return self._expand_defaults_to_hru_count(defaults)
@@ -712,7 +909,7 @@ class SUMMAParameterManager(BaseParameterManager):
             for param_name, values in defaults.items():
                 if param_name in self.basin_params or param_name in routing_params:
                     expanded_defaults[param_name] = values
-                elif param_name in self.depth_params or param_name in self.mizuroute_params:
+                elif param_name in self.depth_params or param_name in self.mizuroute_params or param_name in self.forcing_params:
                     expanded_defaults[param_name] = values
                 else:
                     expanded_defaults[param_name] = np.full(num_hrus, values[0])
@@ -740,7 +937,7 @@ class SUMMAParameterManager(BaseParameterManager):
     def _load_original_depths(self) -> Optional[np.ndarray]:
         """Load original soil depths from coldState.nc."""
         try:
-            coldstate_path = self.settings_dir / self._get_config_value(lambda: self.config.model.summa.coldstate, default='coldState.nc', dict_key='SETTINGS_SUMMA_COLDSTATE')
+            coldstate_path = self._coldstate_path()
 
             if not coldstate_path.exists():
                 return None
@@ -754,189 +951,60 @@ class SUMMAParameterManager(BaseParameterManager):
 
         return None
 
+    def _coldstate_path(self) -> Path:
+        return self.settings_dir / self._settings_files().coldstate
+
+    def _settings_files(self) -> SummaSettingsFiles:
+        """Names of the files SUMMA reads: from the file manager, else config."""
+        return resolve_settings_file_names(self.config, self.settings_dir)
+
     def _update_soil_depths(self, params: Dict[str, np.ndarray]) -> bool:
-        """Update soil depths in coldState.nc."""
+        """Rescale the soil layers in the coldState file (shared with the worker)."""
         if self.original_depths is None:
+            self.logger.error(
+                "Soil-depth calibration is enabled but the original layer depths could not be "
+                f"read from {self._coldstate_path()}")
             return False
 
-        try:
-            total_mult = params['total_mult'][0] if isinstance(params['total_mult'], np.ndarray) else params['total_mult']
-            shape_factor = params['shape_factor'][0] if isinstance(params['shape_factor'], np.ndarray) else params['shape_factor']
-
-            # Calculate new depths using shape method
-            new_depths = self._calculate_new_depths(total_mult, shape_factor)
-            if new_depths is None:
-                return False
-
-            # Calculate layer heights
-            heights = np.zeros(len(new_depths) + 1)
-            for i in range(len(new_depths)):
-                heights[i + 1] = heights[i] + new_depths[i]
-
-            # Update coldState.nc
-            coldstate_path = self.settings_dir / self._get_config_value(lambda: self.config.model.summa.coldstate, default='coldState.nc', dict_key='SETTINGS_SUMMA_COLDSTATE')
-
-            # Track NetCDF read-modify-write operation (secondary IOPS bottleneck)
-            with self._profiler_ctx.track_netcdf_write(str(coldstate_path)):
-                with nc.Dataset(coldstate_path, 'r+') as ds:
-                    if 'mLayerDepth' not in ds.variables or 'iLayerHeight' not in ds.variables:
-                        return False
-
-                    num_hrus = ds.dimensions['hru'].size
-                    for h in range(num_hrus):
-                        ds.variables['mLayerDepth'][:, h] = new_depths
-                        ds.variables['iLayerHeight'][:, h] = heights
-
-            return True
-
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error updating soil depths: {str(e)}", exc_info=True)
-            return False
+        return update_soil_depths(
+            self._coldstate_path(), self.original_depths, params, self.logger,
+            component=self._profiler_ctx.component_name)
 
     def _calculate_new_depths(self, total_mult: float, shape_factor: float) -> Optional[np.ndarray]:
-        """Calculate new soil depths using shape method."""
+        """Calculate new soil depths using the shape method."""
         if self.original_depths is None:
             return None
-
-        arr = self.original_depths.copy()
-        n = len(arr)
-        idx = np.arange(n)
-
-        # Calculate shape weights
-        if shape_factor > 1:
-            w = np.exp(idx / (n - 1) * np.log(shape_factor))
-        elif shape_factor < 1:
-            w = np.exp((n - 1 - idx) / (n - 1) * np.log(1 / shape_factor))
-        else:
-            w = np.ones(n)
-
-        # Normalize weights
-        w /= w.mean()
-
-        # Apply multipliers
-        new_depths = arr * w * total_mult
-
-        return new_depths
+        return calculate_soil_depths(self.original_depths, total_mult, shape_factor)
 
     # ========================================================================
     # MIZUROUTE PARAMETER HANDLING
     # ========================================================================
 
     def _update_mizuroute_parameters(self, params: Dict) -> bool:
-        """Update mizuRoute parameters in param.nml.default."""
-        try:
-            mizuroute_settings_dir = self.settings_dir.parent / "mizuRoute"
-            param_file = mizuroute_settings_dir / "param.nml.default"
-
-            if not param_file.exists():
-                return True  # Skip if file doesn't exist
-
-            # Track file read operation
-            with self._profiler_ctx.track_file_read(str(param_file)):
-                with open(param_file, 'r', encoding='utf-8') as f:
-                    content = f.read()
-
-            # Update parameters
-            updated_content = content
-            for param_name in self.mizuroute_params:
-                if param_name in params:
-                    param_value = params[param_name]
-                    pattern = rf'(\s+{param_name}\s*=\s*)[0-9.-]+'
-
-                    if param_name in ['tscale']:
-                        replacement = rf'\g<1>{int(param_value)}'
-                    else:
-                        replacement = rf'\g<1>{param_value:.6f}'
-
-                    updated_content = re.sub(pattern, replacement, updated_content)
-
-            # Track file write operation
-            with self._profiler_ctx.track_file_write(str(param_file), size_bytes=len(updated_content)):
-                with open(param_file, 'w', encoding='utf-8') as f:
-                    f.write(updated_content)
-
-            return True
-
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error updating mizuRoute parameters: {str(e)}", exc_info=True)
-            return False
+        """Update mizuRoute parameters in param.nml.default (shared with the worker)."""
+        param_file = self.settings_dir.parent / "mizuRoute" / "param.nml.default"
+        return update_mizuroute_params(
+            param_file, self.mizuroute_params, params, self.logger,
+            component=self._profiler_ctx.component_name)
 
     # ========================================================================
     # TRIAL PARAMETERS FILE GENERATION
     # ========================================================================
 
     def _generate_trial_params_file(self, params: Dict[str, np.ndarray]) -> bool:
-        """Generate trialParams.nc file with proper dimensions."""
-        try:
-            trial_params_path = self.settings_dir / self._get_config_value(lambda: self.config.model.summa.trialparams, default='trialParams.nc', dict_key='SETTINGS_SUMMA_TRIALPARAMS')
+        """Write the trialParams file (shared with the worker).
 
-            # Get HRU and GRU counts from attributes
-            with self._profiler_ctx.track_file_read(str(self.attr_file_path)):
-                with xr.open_dataset(self.attr_file_path) as ds:
-                    num_hrus = ds.sizes.get('hru', 1)
-                    num_grus = ds.sizes.get('gru', 1)
-
-                    # Get original hruId values
-                    if 'hruId' in ds.variables:
-                        original_hru_ids = ds.variables['hruId'][:].copy()
-                    else:
-                        original_hru_ids = np.arange(1, num_hrus + 1)
-                        self.logger.warning(f"hruId not found in attributes.nc, using sequential IDs 1 to {num_hrus}")
-
-                    # Get original gruId values
-                    if 'gruId' in ds.variables:
-                        original_gru_ids = ds.variables['gruId'][:].copy()
-                    else:
-                        original_gru_ids = np.arange(1, num_grus + 1)
-                        self.logger.warning(f"gruId not found in attributes.nc, using sequential IDs 1 to {num_grus}")
-
-            # Define parameter levels
-            routing_params = ['routingGammaShape', 'routingGammaScale']
-
-            # Track NetCDF write operation (primary IOPS bottleneck)
-            with self._profiler_ctx.track_netcdf_write(str(trial_params_path)):
-                with nc.Dataset(trial_params_path, 'w', format='NETCDF4') as output_ds:
-                    # Create dimensions
-                    output_ds.createDimension('hru', num_hrus)
-                    output_ds.createDimension('gru', num_grus)
-
-                    # Create coordinate variables with ORIGINAL ID values
-                    hru_var = output_ds.createVariable('hruId', 'i4', ('hru',), fill_value=-9999)
-                    hru_var[:] = original_hru_ids
-
-                    gru_var = output_ds.createVariable('gruId', 'i4', ('gru',), fill_value=-9999)
-                    gru_var[:] = original_gru_ids
-
-                    # Add parameters
-                    for param_name, param_values in params.items():
-                        param_values_array = np.atleast_1d(np.asarray(param_values))
-
-                        if param_name in routing_params or param_name in self.basin_params:
-                            # GRU-level parameters
-                            param_var = output_ds.createVariable(param_name, 'f8', ('gru',), fill_value=np.nan)
-                            param_var.long_name = f"Trial value for {param_name}"
-
-                            if len(param_values_array) == 1:
-                                param_var[:] = param_values_array[0]
-                            else:
-                                param_var[:] = param_values_array[:num_grus]
-                        else:
-                            # HRU-level parameters
-                            param_var = output_ds.createVariable(param_name, 'f8', ('hru',), fill_value=np.nan)
-                            param_var.long_name = f"Trial value for {param_name}"
-
-                            if len(param_values_array) == num_hrus:
-                                param_var[:] = param_values_array
-                            elif len(param_values_array) == 1:
-                                param_var[:] = param_values_array[0]
-                            else:
-                                param_var[:] = param_values_array[:num_hrus]
-
-            return True
-
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error generating trial params file: {str(e)}", exc_info=True)
-            return False
+        Soil-depth, mizuRoute and forcing pseudo-parameters are applied to
+        other files and are left out here.
+        """
+        trial_params_path = self.settings_dir / self._settings_files().trialparams
+        trial_params = select_trial_params(
+            {k: v for k, v in params.items() if k not in self.depth_params},
+            self.mizuroute_params)
+        return write_trial_params(
+            trial_params_path, self.attr_file_path, trial_params, self.logger,
+            gru_level_params=self.basin_params,
+            component=self._profiler_ctx.component_name)
 
 
 # Backward compatibility alias

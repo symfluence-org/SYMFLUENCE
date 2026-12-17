@@ -15,7 +15,7 @@ physical models to data-driven machine learning approaches.
 
       Physically-based models with detailed process representation.
 
-      **SUMMA** · **MESH** · **HYPE** · **RHESSys**
+      **SUMMA** · **MESH** · **HYPE** · **RHESSys** · **ParFlow-CLM**
 
    .. grid-item-card:: Conceptual Models
       :link: conceptual
@@ -57,6 +57,9 @@ Models with explicit representation of physical processes.
    model_mesh
    model_hype
    model_rhessys
+   model_cwatm
+   model_clmparflow
+   model_noahmp
 
 ----
 
@@ -73,6 +76,7 @@ Simplified representations using storage-based approaches.
    model_fuse
    model_gr
    model_hbv
+   model_raven
    model_sacsma_cryosphere
 
 ----

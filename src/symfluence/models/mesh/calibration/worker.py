@@ -15,12 +15,15 @@ from typing import Any, Dict, Optional
 import numpy as np
 import pandas as pd
 
+from symfluence.core.calibration.workers.base_worker import BaseWorker, run_worker_task
+from symfluence.core.metrics import StreamflowMetrics, kge, nse
+from symfluence.core.mixins.config import resolve_config_value
 from symfluence.core.mixins.project import resolve_data_subdir
+from symfluence.core.modeling.utilities.periods import parse_period
 from symfluence.core.registries import R
-from symfluence.evaluation.metrics import kge, nse
-from symfluence.evaluation.utilities import StreamflowMetrics
 from symfluence.models.mesh.runner import MESHRunner
-from symfluence.optimization.workers.base_worker import BaseWorker, WorkerTask
+
+from ..errors import MESHConfigurationError
 
 
 @R.workers.add('MESH')
@@ -38,6 +41,51 @@ class MESHWorker(BaseWorker):
     ):
         """Initialize MESH worker."""
         super().__init__(config, logger)
+
+    def _extract_primary_score(self, metrics, config):
+        """Never fall back to discharge-only scoring when constraints are enabled."""
+        if isinstance(config, dict):
+            mesh = config.get('model', {}).get('mesh', {})
+            enabled = config.get('MESH_CRYOSPHERE_CONSTRAINTS', mesh.get('cryosphere_constraints', False))
+            ceilings = {
+                'snow_rmse': config.get('MESH_SNOW_COVER_MAX_RMSE', mesh.get('snow_cover_max_rmse')),
+                'glacier_mb_rmse': config.get('MESH_GLACIER_MB_MAX_RMSE', mesh.get('glacier_mb_max_rmse')),
+            }
+            optimization = config.get('optimization', {})
+            normalized = dict(config)
+            normalized.setdefault('OPTIMIZATION_METRIC', optimization.get('metric', 'KGE'))
+            normalized.setdefault('COMPOSITE_METRIC', optimization.get('composite_metric'))
+        else:
+            enabled = config.model.mesh.cryosphere_constraints
+            ceilings = {
+                'snow_rmse': config.model.mesh.snow_cover_max_rmse,
+                'glacier_mb_rmse': config.model.mesh.glacier_mb_max_rmse,
+            }
+            normalized = config
+        # Hard limits must not be traded against a higher discharge score.
+        for name, ceiling in ceilings.items():
+            if ceiling is None:
+                continue
+            if not enabled:
+                return self.penalty_score
+            try:
+                limit = float(ceiling)
+                value = float(metrics[name])
+            except (KeyError, TypeError, ValueError):
+                return self.penalty_score
+            if not np.isfinite(limit) or limit < 0 or not np.isfinite(value) or value < 0 or value > limit:
+                return self.penalty_score
+        if enabled:
+            weights = (normalized.get('COMPOSITE_METRIC') if isinstance(normalized, dict)
+                       else normalized.optimization.composite_metric)
+            if not weights or set(weights) != {'kge', 'snow_score', 'glacier_score'}:
+                return self.penalty_score
+            if any(not np.isfinite(v) or v <= 0 for v in weights.values()):
+                return self.penalty_score
+            if any(k not in metrics or not np.isfinite(metrics[k]) for k in weights) or 'error' in metrics:
+                return self.penalty_score
+            return self._extract_composite_score(metrics, weights)
+        return super()._extract_primary_score(metrics, normalized)
 
     def apply_parameters(
         self,
@@ -135,7 +183,7 @@ class MESHWorker(BaseWorker):
             else:
                 # Fallback to standard paths
                 # Handle both flat (DOMAIN_NAME) and nested (domain.name) config formats
-                domain_name = config.get('DOMAIN_NAME')
+                domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
                 if domain_name is None and 'domain' in config:
                     domain_name = config['domain'].get('name')
 
@@ -184,9 +232,13 @@ class MESHWorker(BaseWorker):
         Returns:
             Dictionary of metric names to values
         """
-        from datetime import datetime
 
         from symfluence.models.mesh.extractor import MESHResultExtractor
+
+        # Final evaluation passes the typed config; trial tasks pass dictionaries.
+        # Normalize once so explicit observation paths survive both entry points.
+        if not isinstance(config, dict):
+            config = config.to_dict()
 
         try:
             # MESH output file for streamflow or runoff.
@@ -203,6 +255,10 @@ class MESHWorker(BaseWorker):
                 output_dir / 'results' / 'MESH_output_streamflow.csv',
                 output_dir / 'streamflow.csv',
             ]
+            mesh_config = config.get('model', {}).get('mesh', {})
+            if resolve_config_value(config, lambda: config.model.mesh.spatial_routing_kernel, None, 'MESH_SPATIAL_ROUTING_KERNEL') or mesh_config.get('spatial_routing_kernel'):
+                # Never silently score unrouted runoff if requested routing failed.
+                sim_file_candidates = [output_dir / 'MESH_spatial_streamflow.csv']
 
             sim_file = None
             for candidate in sim_file_candidates:
@@ -233,11 +289,9 @@ class MESHWorker(BaseWorker):
                 start_date = kwargs.get('start_date')
                 if start_date is None:
                     # Try to parse from run options if available
-                    run_opts = output_dir / 'MESH_input_run_options.ini'
-                    if run_opts.exists():
-                        start_date = self._parse_start_date_from_run_options(run_opts)
-                    else:
-                        start_date = datetime(2001, 1, 1)
+                    start_date = self._parse_start_date_from_run_options(
+                        output_dir / 'MESH_input_run_options.ini'
+                    )
 
                 # Extract daily runoff using extractor
                 sim_series = extractor.extract_variable(
@@ -299,7 +353,7 @@ class MESHWorker(BaseWorker):
                 return {'kge': self.penalty_score, 'error': 'Runoff column not found'}
 
             # Load observations
-            domain_name = config.get('DOMAIN_NAME')
+            domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
             if domain_name is None and 'domain' in config:
                 domain_name = config['domain'].get('name')
 
@@ -309,8 +363,12 @@ class MESHWorker(BaseWorker):
 
             data_dir = Path(data_dir)
             project_dir = data_dir / f'domain_{domain_name}'
+            observation_config = dict(config)
+            if not observation_config.get('OBSERVATIONS_PATH'):
+                observation_config['OBSERVATIONS_PATH'] = config.get('paths', {}).get(
+                    'observations_path', 'default')
             obs_values, obs_index = StreamflowMetrics().load_observations(
-                config, project_dir, domain_name, resample_freq=None,
+                observation_config, project_dir, domain_name, resample_freq=None,
             )
             if obs_values is None or obs_index is None:
                 self.logger.error("Observations not found (store or preprocessed CSV)")
@@ -336,7 +394,7 @@ class MESHWorker(BaseWorker):
             # sub-daily (e.g., hourly). Detect and resample so each daily MESH
             # value is compared against the daily-mean observation, not just a
             # single sub-daily timestamp.
-            if is_basin_wb or is_gru_wb:
+            if is_basin_wb or is_gru_wb or sim_file.name == 'MESH_spatial_streamflow.csv':
                 # Check if obs are sub-daily (more records than unique days)
                 n_obs_days = len(obs_df.index.normalize().unique())
                 if len(obs_df) > n_obs_days * 1.5:
@@ -359,7 +417,7 @@ class MESHWorker(BaseWorker):
             if run_opts.exists():
                 actual_spinup = self._parse_spinup_from_run_options(run_opts)
             warmup_days = actual_spinup if actual_spinup > 0 else int(
-                config.get('MESH_SPINUP_DAYS', 365)
+                config.get('MESH_SPINUP_DAYS', mesh_config.get('spinup_days', 365))
             )
             if not sim_df.empty:
                 sim_start = sim_df.index.min()
@@ -386,12 +444,12 @@ class MESHWorker(BaseWorker):
             # back to CALIBRATION_PERIOD from the config dict.
             period = kwargs.get('period', '')
             if not period:
-                period = config.get('CALIBRATION_PERIOD', '')
-            if period and ',' in str(period):
+                period = resolve_config_value(config, lambda: config.domain.calibration_period, None, 'CALIBRATION_PERIOD') or config.get('domain', {}).get('calibration_period', '')
+            if period and ',' not in str(period):
+                return {'kge': self.penalty_score, 'error': 'Invalid scoring period'}
+            if period:
                 try:
-                    start_str, end_str = [s.strip() for s in str(period).split(',')]
-                    period_start = pd.Timestamp(start_str)
-                    period_end = pd.Timestamp(end_str)
+                    period_start, period_end = parse_period(period, strict=True)
                     sim_df = sim_df.loc[
                         (sim_df.index >= period_start) & (sim_df.index <= period_end)
                     ]
@@ -403,7 +461,8 @@ class MESHWorker(BaseWorker):
                         f"sim={len(sim_df)} obs={len(obs_daily)} rows"
                     )
                 except (ValueError, TypeError) as e:
-                    self.logger.warning(f"Could not parse period '{period}': {e}")
+                    self.logger.error(f"Could not parse period '{period}': {e}")
+                    return {'kge': self.penalty_score, 'error': 'Invalid scoring period'}
 
             # Align simulation and observations
             common_idx = sim_df.index.intersection(obs_daily.index)
@@ -445,7 +504,7 @@ class MESHWorker(BaseWorker):
                 f"NSE={nse_val:.4f}, KGE_log={kge_log_val:.4f}"
             )
 
-            return {
+            metrics = {
                 'kge': float(kge_result['KGE']),  # type: ignore[index]
                 'nse': float(nse_val),
                 'r': float(kge_result['r']),  # type: ignore[index]
@@ -453,6 +512,18 @@ class MESHWorker(BaseWorker):
                 'beta': float(kge_result['beta']),  # type: ignore[index]
                 'kge_log': kge_log_val,
             }
+            # Configured objective beyond these (LOGLIK_BC_AR1, signatures, ...)
+            metrics.update(self._objective_extras(obs_aligned, sim_aligned, metrics, config))
+            if config.get('MESH_CRYOSPHERE_CONSTRAINTS', mesh_config.get('cryosphere_constraints', False)):
+                from symfluence.models.mesh.cryosphere import calculate_constraints
+                observation_dir = resolve_config_value(config, lambda: config.model.mesh.cryosphere_observations, None, 'MESH_CRYOSPHERE_OBSERVATIONS') or mesh_config.get('cryosphere_observations')
+                if not observation_dir:
+                    raise MESHConfigurationError('Cryosphere observations directory is required')
+                metrics.update(calculate_constraints(
+                    output_dir, observation_dir, period,
+                    config.get('MESH_SNOW_COVER_ERROR_SCALE', mesh_config.get('snow_cover_error_scale', .2)),
+                    config.get('MESH_GLACIER_MB_ERROR_SCALE', mesh_config.get('glacier_mb_error_scale', 1.))))
+            return metrics
 
         except FileNotFoundError as e:
             self.logger.error(f"Output or observation file not found: {e}")
@@ -467,26 +538,14 @@ class MESHWorker(BaseWorker):
             return {'kge': self.penalty_score}
 
     def _parse_start_date_from_run_options(self, run_opts_path: Path):
-        """Parse simulation start date from MESH run options file."""
-        from datetime import datetime
+        """Simulation start date from the MESH run options file.
 
-        try:
-            with open(run_opts_path, 'r', encoding='utf-8') as f:
-                content = f.read()
-
-            # Look for simulation start line (format: YYYY JJJ HH MM)
-            import re
-            # The start date line typically looks like: 2001 001   1   0
-            match = re.search(r'(\d{4})\s+(\d{1,3})\s+\d+\s+\d+\s*$', content, re.MULTILINE)
-            if match:
-                year = int(match.group(1))
-                jday = int(match.group(2))
-                from datetime import timedelta
-                return datetime(year, 1, 1) + timedelta(days=jday - 1)
-        except (IOError, ValueError):
-            pass
-
-        return datetime(2001, 1, 1)  # Default
+        Uses the runner's strict parser (last two ``YYYY JJJ HH MM`` lines)
+        and raises ConfigurationError rather than assuming a start date.
+        """
+        from symfluence.models.mesh.runner import parse_run_options_dates
+        start, _ = parse_run_options_dates(run_opts_path)
+        return start
 
     def _parse_spinup_from_run_options(self, run_opts_path: Path) -> int:
         """Parse actual METRICSSPINUP days from MESH run options file.
@@ -524,7 +583,7 @@ class MESHWorker(BaseWorker):
         ]
 
         # Also try forcing directory from config
-        domain_name = config.get('DOMAIN_NAME')
+        domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
         if domain_name is None and 'domain' in config:
             domain_name = config['domain'].get('name')
 
@@ -576,16 +635,11 @@ class MESHWorker(BaseWorker):
 
 
 def _evaluate_mesh_parameters_worker(task_data: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Module-level worker function for MPI/ProcessPool execution.
-
-    Args:
-        task_data: Task dictionary
-
-    Returns:
-        Result dictionary
-    """
-    worker = MESHWorker()
-    task = WorkerTask.from_legacy_dict(task_data)
-    result = worker.evaluate(task)
-    return result.to_legacy_dict()
+    """Module-level worker function for MPI/ProcessPool execution (delegates to ``run_worker_task``)."""
+    return run_worker_task(
+        MESHWorker,
+        task_data,
+        isolate=False,
+        catch_exceptions=False,
+        pass_config=False,
+    )

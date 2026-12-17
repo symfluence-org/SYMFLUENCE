@@ -18,7 +18,9 @@ import numpy as np
 import pandas as pd
 
 from symfluence.core.constants import UnitConversion
-from symfluence.evaluation.utilities import StreamflowMetrics
+from symfluence.core.metrics import StreamflowMetrics
+from symfluence.core.mixins.config import resolve_config_value
+from symfluence.core.modeling.utilities.periods import parse_period
 from symfluence.models.fuse.calibration.file_manager import resolve_fuse_id
 
 logger = logging.getLogger(__name__)
@@ -45,7 +47,7 @@ def load_observations(
     CSV — keeping FUSE consistent with the other models' calibration loaders.
     """
     log = log or logger
-    domain_name = config.get('DOMAIN_NAME')
+    domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
 
     values, index = StreamflowMetrics().load_observations(
         config, project_dir, domain_name, resample_freq='D',
@@ -80,7 +82,7 @@ def find_simulation_output(
         Tuple of (sim_file_path, use_routed_output)
     """
     log = log or logger
-    experiment_id = config.get('EXPERIMENT_ID')
+    experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, None, 'EXPERIMENT_ID')
 
     # Check for routed output first
     if mizuroute_dir and Path(mizuroute_dir).exists():
@@ -137,8 +139,8 @@ def _find_fuse_output(
     log: logging.Logger
 ) -> Optional[Path]:
     """Find FUSE output file."""
-    domain_name = config.get('DOMAIN_NAME')
-    experiment_id = config.get('EXPERIMENT_ID')
+    domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
+    experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, None, 'EXPERIMENT_ID')
     fuse_id = resolve_fuse_id(config, experiment_id)
     fuse_output_dir = Path(sim_dir) if sim_dir else output_dir
 
@@ -188,28 +190,24 @@ def read_routed_streamflow(
         return None
 
     with ds:
-        sim_reach_id = config.get('SIM_REACH_ID')
-        seg_idx = 0
-
-        if sim_reach_id is not None and sim_reach_id != 'default':
-            if 'reachID' in ds.variables:
-                reach_ids = ds['reachID'].values
-                matches = np.where(reach_ids == int(sim_reach_id))[0]
-                if len(matches) > 0:
-                    seg_idx = int(matches[0])
-                    log.debug(f"Using segment index {seg_idx} for reach ID {sim_reach_id}")
-                else:
-                    log.warning(f"Reach ID {sim_reach_id} not found, using segment 0")
-            else:
-                log.warning("No reachID variable in mizuRoute output, using segment 0")
-
-        if 'IRFroutedRunoff' in ds.variables:
-            simulated = ds['IRFroutedRunoff'].isel(seg=seg_idx)
-        elif 'dlayRunoff' in ds.variables:
-            simulated = ds['dlayRunoff'].isel(seg=seg_idx)
-        else:
+        from symfluence.core.modeling.utilities.reach_selection import (
+            select_outlet_index,
+            sim_reach_id_from_config,
+            topology_candidates_from_config,
+        )
+        var_name = next((v for v in ('IRFroutedRunoff', 'dlayRunoff', 'KWTroutedRunoff')
+                         if v in ds.variables), None)
+        if var_name is None:
             log.error(f"No routed runoff variable. Variables: {list(ds.variables.keys())}")
             return None
+        var = ds[var_name]
+        # Shared reach rule (SIM_REACH_ID, else topology outlet, else highest mean)
+        idx = select_outlet_index(
+            ds, var, sim_reach_id_from_config(config),
+            topology_candidates_from_config(config, near=sim_file_path), log,
+        )
+        reach_dim = next((d for d in ('seg', 'reachID') if d in var.dims), None)
+        simulated = var if idx is None else var.isel({reach_dim: idx})
 
         simulated_streamflow = simulated.to_series()
 
@@ -244,7 +242,7 @@ def read_fuse_streamflow(
     import xarray as xr
 
     log = log or logger
-    domain_name = config.get('DOMAIN_NAME')
+    domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
 
     try:
         ds = xr.open_dataset(sim_file_path, decode_times=True, decode_timedelta=True)
@@ -257,8 +255,16 @@ def read_fuse_streamflow(
         return None
 
     with ds:
-        spatial_mode = config.get('FUSE_SPATIAL_MODE', 'lumped')
-        subcatchment_dim = config.get('FUSE_SUBCATCHMENT_DIM', 'latitude')
+        spatial_mode = resolve_config_value(
+            config,
+            lambda: config.model.fuse.spatial_mode,
+            dict_key='FUSE_SPATIAL_MODE',
+        )
+        subcatchment_dim = resolve_config_value(
+            config,
+            lambda: config.model.fuse.subcatchment_dim,
+            dict_key='FUSE_SUBCATCHMENT_DIM',
+        )
 
         # Select runoff variable
         if 'q_routed' in ds.variables:
@@ -414,12 +420,10 @@ def align_and_filter(
     sim_aligned = simulated.loc[common_index].dropna()
 
     # Filter to calibration period
-    calib_period = config.get('CALIBRATION_PERIOD', '')
+    calib_period = resolve_config_value(config, lambda: config.domain.calibration_period, '', 'CALIBRATION_PERIOD')
     if calib_period and ',' in str(calib_period):
         try:
-            calib_start, calib_end = [s.strip() for s in str(calib_period).split(',')]
-            calib_start = pd.Timestamp(calib_start)
-            calib_end = pd.Timestamp(calib_end)
+            calib_start, calib_end = parse_period(calib_period, strict=True)
 
             mask_obs = (obs_aligned.index >= calib_start) & (obs_aligned.index <= calib_end)
             mask_sim = (sim_aligned.index >= calib_start) & (sim_aligned.index <= calib_end)
@@ -459,8 +463,17 @@ def compute_metrics(
 
     metric_list = ['kge', 'nse', 'rmse', 'mae']
 
+    # Add the configured single objective metric (e.g. KGE_LOG, KGE_BOX_COX)
+    calibration_metric = config.get(
+        'OPTIMIZATION_METRIC', config.get('CALIBRATION_METRIC', '')
+    )
+    if isinstance(calibration_metric, str):
+        metric_lower = calibration_metric.lower()
+        if metric_lower and metric_lower != 'composite' and metric_lower not in metric_list:
+            metric_list.append(metric_lower)
+
     # Add composite metric components if configured
-    composite_config = config.get('COMPOSITE_METRIC')
+    composite_config = resolve_config_value(config, lambda: config.optimization.composite_metric, None, 'COMPOSITE_METRIC')
     if composite_config and isinstance(composite_config, dict):
         for metric_name in composite_config.keys():
             metric_lower = metric_name.lower()

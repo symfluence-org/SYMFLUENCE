@@ -23,6 +23,19 @@ Build Configuration:
 """
 from __future__ import annotations
 
+from symfluence.core.build.build_snippets import (
+    get_all_snippets,
+    get_bison_detection_and_build,
+    get_common_build_environment,
+    get_flex_detection_and_build,
+    get_geos_proj_detection,
+    get_hdf5_detection,
+    get_netcdf_detection,
+    get_netcdf_lib_detection,
+    get_safe_build_path,
+    get_udunits2_detection_and_build,
+)
+
 from .base import BaseService
 
 # Build configuration
@@ -32,17 +45,6 @@ from .build_schema import (
     VerifyInstallSchema,
     validate_all_instructions,
     validate_build_instructions,
-)
-from .build_snippets import (
-    get_all_snippets,
-    get_bison_detection_and_build,
-    get_common_build_environment,
-    get_flex_detection_and_build,
-    get_geos_proj_detection,
-    get_hdf5_detection,
-    get_netcdf_detection,
-    get_netcdf_lib_detection,
-    get_udunits2_detection_and_build,
 )
 
 # Project management services
@@ -77,6 +79,7 @@ __all__ = [
     'get_netcdf_detection',
     'get_hdf5_detection',
     'get_netcdf_lib_detection',
+    'get_safe_build_path',
     'get_geos_proj_detection',
     'get_udunits2_detection_and_build',
     'get_bison_detection_and_build',

@@ -15,15 +15,34 @@ name: SYMFLUENCE - ARM64 Source Build & Validate
 # x86_64-linux-gnu. The x86_64-only release-tarball/relocatability steps are out
 # of scope here and stay in install-validate.yml.
 #
-# Tiered (like install-validate.yml): on demand, weekly, and on develop/main —
-# NOT on every PR (a full ARM source build is slow and the unit gate is in ci.yml).
+# Tiered: nightly, on demand, and on develop/main pushes that touch
+# install-relevant paths (see on.push.paths) — NOT on every PR or every merge (a full ARM source build is slow and the unit gate is in ci.yml).
 
 on:
   push:
     branches: [ main, develop ]
+    # Only when something that affects installation changed; everything else
+    # is covered nightly. (Running on every develop push added ~13 jobs and the
+    # 2 h ARM build to each merge regardless of what changed.)
+    paths:
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'pixi.toml'
+      - 'pixi.lock'
+      - 'MANIFEST.in'
+      - 'scripts/**'
+      - 'npm/**'
+      - 'src/symfluence/cli/services/**'
+      - 'src/symfluence/core/build/**'
+      - 'src/symfluence/models/**/build_instructions*.py'
+      - 'src/symfluence/models/**/patches/**'
+      - '.github/workflows/install-validate-arm.yml'
   workflow_dispatch:
   schedule:
-    - cron: '0 3 * * 0'  # weekly, Sundays 03:00 UTC (offset from the x86_64 job)
+    - cron: '30 3 * * *'  # nightly 03:30 UTC (offset from cross-platform at 03:00)
+
+permissions:
+  contents: read
 
 defaults:
   run:
@@ -43,7 +62,6 @@ jobs:
       TZ: UTC
       CI: "1"
       NONINTERACTIVE: "1"
-      SYMFLUENCE_SKIP_PIXI: "1"
       SYMFLUENCE_CODE: ${{ github.workspace }}
       SYMFLUENCE_DATA: ${{ github.workspace }}/symfluence_data
       SYMFLUENCE_DATA_DIR: ${{ github.workspace }}/symfluence_data
@@ -71,13 +89,13 @@ jobs:
           fi
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
           cache: 'pip'
@@ -203,11 +221,12 @@ jobs:
           pip install -e ".[test]"
           # Force wheel-based h5py/netCDF4 (bootstrap may rebuild from source
           # against system libnetcdf w/ PnetCDF dispatch -> import-time failures).
-          # Pin h5py<3.16: 3.16.0 bundles HDF5 2.0.0, but netCDF4 1.7.4 still
-          # bundles 1.14.6. Loading both into one process dual-loads two libhdf5
-          # builds and corrupts netCDF4's HDF5 state. h5py 3.15.x bundles 1.14.6,
-          # matching netCDF4. Lift this cap once netCDF4 wheels also ship HDF5 2.0.
-          pip install --force-reinstall --only-binary :all: 'h5py<3.16' netCDF4
+          # Pin both to wheels that bundle HDF5 1.14.6: h5py 3.16.0 bundles
+          # HDF5 2.0.0 and netCDF4 1.7.5 bundles 2.2.0. Loading two libhdf5
+          # builds into one process corrupts netCDF4's HDF5 state (the smoke
+          # check below asserts they match). Lift both caps together once a
+          # pair of wheels ships the same HDF5 again.
+          pip install --force-reinstall --only-binary :all: 'h5py<3.16' 'netCDF4<1.7.5'
 
       - name: Activate venv for subsequent steps
         run: |
@@ -280,11 +299,11 @@ jobs:
           set -e
           unset HDF5_ROOT HDF5_LIBDIR HDF5_INCLUDE_DIR
           # Lean smoke level — the build itself is the expensive part under test.
-          pytest -v --tb=short -m "smoke" tests/ || pytest -v --tb=short -m "unit" -q tests/unit/cli/
+          pytest --timeout=300 -v --tb=short -m "smoke" tests/ || pytest --timeout=300 -v --tb=short -m "unit" -q tests/unit/cli/
 
       - name: Upload logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arm-build-logs
           path: |

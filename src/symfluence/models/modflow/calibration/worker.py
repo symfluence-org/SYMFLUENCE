@@ -25,8 +25,9 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from symfluence.core.calibration.workers.base_worker import BaseWorker, run_worker_task
+from symfluence.core.mixins.config import resolve_config_value
 from symfluence.core.registries import R
-from symfluence.optimization.workers.base_worker import BaseWorker
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +70,8 @@ class CoupledGWWorker(BaseWorker):
     def land_model_name(self) -> str:
         """Get land surface model name from config."""
         if self._land_model_name is None:
-            config = self.config or {}
-            self._land_model_name = config.get('LAND_SURFACE_MODEL', 'SUMMA').upper()
+            from symfluence.models.modflow.land_adapters import resolve_land_model
+            self._land_model_name = resolve_land_model(self.config or {})
         assert self._land_model_name is not None
         return self._land_model_name
 
@@ -90,14 +91,14 @@ class CoupledGWWorker(BaseWorker):
 
     def _use_dcoupler(self, config: Dict[str, Any]) -> bool:
         """Determine if dCoupler should be used for coupling."""
-        mode = config.get('COUPLING_MODE', 'auto')
+        mode = resolve_config_value(config, lambda: config.model.coupling_mode, dict_key='COUPLING_MODE')
         if mode == 'dcoupler':
             return True
         if mode == 'sequential':
             return False
         # Auto-detect
         try:
-            from symfluence.coupling import is_dcoupler_available
+            from symfluence.core.modeling.coupling import is_dcoupler_available
             return is_dcoupler_available()
         except ImportError:
             return False
@@ -113,7 +114,11 @@ class CoupledGWWorker(BaseWorker):
 
         config = kwargs.get('config', self.config or {})
         modflow_param_names = set(MODFLOW_DEFAULT_BOUNDS.keys())
-        modflow_params_str = config.get('MODFLOW_PARAMS_TO_CALIBRATE', '')
+        modflow_params_str = resolve_config_value(
+            config,
+            lambda: config.model.modflow.params_to_calibrate,
+            dict_key='MODFLOW_PARAMS_TO_CALIBRATE',
+        )
         if modflow_params_str:
             modflow_param_names.update(
                 p.strip() for p in str(modflow_params_str).split(',') if p.strip()
@@ -129,7 +134,7 @@ class CoupledGWWorker(BaseWorker):
             land_settings = self._resolve_land_settings(settings_dir)
             # Resilience: if settings were deleted by a concurrent cleanup,
             # regenerate them from the project-level settings.
-            if not (land_settings / 'attributes.nc').exists():
+            if not self._land_settings_present(land_settings):
                 self._regenerate_settings(settings_dir, config)
                 land_settings = self._resolve_land_settings(settings_dir)
             try:
@@ -162,6 +167,11 @@ class CoupledGWWorker(BaseWorker):
 
         return success
 
+    def _land_settings_present(self, land_settings: Path) -> bool:
+        if self.land_model_name == 'SUMMA':
+            return (land_settings / 'attributes.nc').exists()
+        return land_settings.is_dir() and any(land_settings.iterdir())
+
     def _write_modflow_params(
         self,
         params: Dict[str, float],
@@ -169,6 +179,10 @@ class CoupledGWWorker(BaseWorker):
         config: Dict[str, Any],
     ) -> bool:
         """Write MODFLOW parameter files directly (NPF, STO, DRN)."""
+        from symfluence.models.modflow.basin_model import apply_basin_parameters, params_from_flat
+        if apply_basin_parameters(modflow_dir, params, params_from_flat(config)):
+            return True
+
         if 'K' in params:
             k = float(params['K'])
             (modflow_dir / "gwf.npf").write_text(
@@ -179,7 +193,7 @@ class CoupledGWWorker(BaseWorker):
 
         if 'SY' in params:
             sy = float(params['SY'])
-            ss = float(config.get('MODFLOW_SS', 1e-5))
+            ss = float(resolve_config_value(config, lambda: config.model.modflow.ss, dict_key='MODFLOW_SS'))
             (modflow_dir / "gwf.sto").write_text(
                 "BEGIN OPTIONS\n  SAVE_FLOWS\nEND OPTIONS\n\n"
                 "BEGIN GRIDDATA\n  ICONVERT\n    CONSTANT 1\n"
@@ -188,10 +202,10 @@ class CoupledGWWorker(BaseWorker):
             )
 
         if 'DRAIN_CONDUCTANCE' in params:
-            drain_elev = config.get('MODFLOW_DRAIN_ELEVATION')
+            drain_elev = resolve_config_value(config, lambda: config.model.modflow.drain_elevation, None, 'MODFLOW_DRAIN_ELEVATION')
             if drain_elev is None:
-                top = float(config.get('MODFLOW_TOP', 1500.0))
-                bot = float(config.get('MODFLOW_BOT', 1400.0))
+                top = float(resolve_config_value(config, lambda: config.model.modflow.top, dict_key='MODFLOW_TOP'))
+                bot = float(resolve_config_value(config, lambda: config.model.modflow.bot, dict_key='MODFLOW_BOT'))
                 drain_elev = (top + bot) / 2.0
             else:
                 drain_elev = float(drain_elev)
@@ -228,9 +242,7 @@ class CoupledGWWorker(BaseWorker):
     ) -> bool:
         """Run coupled models via dCoupler CouplingGraph."""
         try:
-            from symfluence.coupling.graph_builder import CouplingGraphBuilder
-
-            builder = CouplingGraphBuilder()
+            from symfluence.core.modeling.coupling import build_coupling_graph
             # Graph builder reads HYDROLOGICAL_MODEL for the land component,
             # so override it with the actual land surface model name.
             # Also remove ROUTING_MODEL if set to 'none' so the graph builder
@@ -241,7 +253,7 @@ class CoupledGWWorker(BaseWorker):
             routing = str(graph_config.get('ROUTING_MODEL', '')).upper()
             if routing in ('NONE', 'N/A', ''):
                 graph_config.pop('ROUTING_MODEL', None)
-            graph = builder.build(graph_config)
+            graph = build_coupling_graph(graph_config)
 
             outputs = graph.forward(
                 external_inputs={},
@@ -290,7 +302,14 @@ class CoupledGWWorker(BaseWorker):
                 shutil.rmtree(d, ignore_errors=True)
             d.mkdir(parents=True, exist_ok=True)
 
-        # Step 1: Run land surface model
+        # Step 1: Run land surface model (writing into land_output)
+        from symfluence.models.modflow.land_adapters import adapter_options, get_land_adapter
+        adapter = get_land_adapter(self.land_model_name, adapter_options(config))
+        adapter.set_output_dir(land_settings, land_output)
+        lake_to_land = resolve_config_value(config, lambda: config.model.modflow.lake_to_land_id,
+                                            None, 'MODFLOW_LAKE_TO_LAND_ID')
+        if lake_to_land is not None:
+            adapter.clear_lake_flux(land_settings)   # the first pass makes recharge only
         self.logger.debug(f"Running {self.land_model_name} (land surface)...")
         # Filter kwargs to avoid duplicate keyword arguments when delegating
         land_kwargs = {
@@ -325,6 +344,21 @@ class CoupledGWWorker(BaseWorker):
             self.logger.error(f"MODFLOW execution failed: {e}", exc_info=True)
             return False
 
+        # Step 3 (MODFLOW_LAKE_TO_LAND_ID): the lake boundary flux goes back to the land model, which routes it
+        # through its lake; rerun it with the flux (its recharge does not depend on it, so MODFLOW is not rerun).
+        if lake_to_land is not None:
+            from symfluence.models.modflow.basin_model import mark_lake_to_land, read_lake_flux
+            try:
+                adapter.route_lake_flux(land_settings, int(lake_to_land), read_lake_flux(modflow_output))
+                if not self.land_worker.run_model(config, land_settings, land_output,
+                                                  sim_dir=land_output, **land_kwargs):
+                    self.logger.error(f"{self.land_model_name} rerun with the lake flux failed")
+                    return False
+                mark_lake_to_land(modflow_output, int(lake_to_land))
+            except Exception as e:  # noqa: BLE001 — calibration resilience
+                self.logger.error(f"Routing the lake flux to {self.land_model_name} failed: {e}", exc_info=True)
+                return False
+
         self.logger.debug(
             f"Coupled {self.land_model_name}-MODFLOW run completed successfully"
         )
@@ -340,8 +374,8 @@ class CoupledGWWorker(BaseWorker):
         try:
             from .targets import CoupledGWStreamflowTarget
 
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-            domain_name = config.get('DOMAIN_NAME')
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
+            domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
             project_dir = data_dir / f"domain_{domain_name}"
 
             target = CoupledGWStreamflowTarget(config, project_dir, self.logger)
@@ -379,14 +413,14 @@ class CoupledGWWorker(BaseWorker):
     ) -> None:
         """Regenerate settings from project-level source if deleted by concurrent cleanup."""
         import shutil
-        data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-        domain_name = config.get('DOMAIN_NAME')
+        data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
+        domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
         project_dir = data_dir / f"domain_{domain_name}"
 
         # Regenerate land surface settings
         land_dest = settings_dir / self.land_model_name
         land_source = project_dir / 'settings' / self.land_model_name
-        if land_source.exists() and not (land_dest / 'attributes.nc').exists():
+        if land_source.exists() and not self._land_settings_present(land_dest):
             land_dest.mkdir(parents=True, exist_ok=True)
             for item in land_source.iterdir():
                 if item.is_file():
@@ -412,9 +446,10 @@ class CoupledGWWorker(BaseWorker):
 
 
 def _evaluate_coupled_gw_worker(task_data: Dict[str, Any]) -> Dict[str, Any]:
-    """Module-level worker function for MPI/ProcessPool execution."""
-    from symfluence.optimization.workers.base_worker import WorkerTask
-    worker = CoupledGWWorker(config=task_data.get('config'))
-    task = WorkerTask.from_legacy_dict(task_data)
-    result = worker.evaluate(task)
-    return result.to_legacy_dict()
+    """Module-level worker function for MPI/ProcessPool execution (delegates to ``run_worker_task``)."""
+    return run_worker_task(
+        CoupledGWWorker,
+        task_data,
+        isolate=False,
+        catch_exceptions=False,
+    )

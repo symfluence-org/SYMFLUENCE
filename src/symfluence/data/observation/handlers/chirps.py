@@ -50,17 +50,14 @@ class CHIRPSHandler(BaseObservationHandler):
         Returns:
             Path to directory containing CHIRPS NetCDF files
         """
-        data_access = self._get_config_value(
-            lambda: self.config.domain.data_access,
-            default='local'
-        )
+        data_access = self._get_config_value(lambda: self.config.domain.data_access, dict_key='DATA_ACCESS')
         if isinstance(data_access, str):
             data_access = data_access.lower()
 
         # Determine data directory
         chirps_path = self._get_config_value(
-            lambda: self.config.evaluation.chirps.path,
-            default='default'
+            lambda: None,
+            default='default', dict_key='CHIRPS_PATH'
         )
         if isinstance(chirps_path, str) and chirps_path.lower() == 'default':
             chirps_dir = self.project_observations_dir / "precipitation" / "chirps"
@@ -70,10 +67,7 @@ class CHIRPSHandler(BaseObservationHandler):
         chirps_dir.mkdir(parents=True, exist_ok=True)
 
         # Check for existing files
-        force_download = self._get_config_value(
-            lambda: self.config.data.force_download,
-            default=False
-        )
+        force_download = self._get_config_value(lambda: self.config.data.force_download, dict_key='FORCE_DOWNLOAD')
 
         existing_files = list(chirps_dir.glob("*.nc"))
         if existing_files and not force_download:

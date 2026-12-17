@@ -158,7 +158,7 @@ class SummaConfigManager(PathResolverMixin):
             base_settings_path = self._get_base_settings_source_dir_callback()
         else:
             # Fallback to direct resource loading if no callback provided
-            from symfluence.resources import get_base_settings_dir
+            from symfluence.core.modeling.base_settings import get_base_settings_dir
             base_settings_path = get_base_settings_dir('SUMMA')
 
         settings_path = self._get_default_path('SETTINGS_SUMMA_PATH', 'settings/SUMMA')
@@ -172,9 +172,23 @@ class SummaConfigManager(PathResolverMixin):
                 copyfile(source_file, dest_file)
                 self.logger.debug(f"Copied {source_file} to {dest_file}")
 
+            additional_outputs = self._get_config_value(
+                lambda: self.config.model.summa.additional_outputs, default={},
+                dict_key='SUMMA_ADDITIONAL_OUTPUTS')
+            if additional_outputs:
+                output_path = settings_path / self._get_config_value(
+                    lambda: self.config.model.summa.output,
+                    dict_key='SETTINGS_SUMMA_OUTPUT',
+                )
+                lines = output_path.read_text().splitlines()
+                # Replace configured variables, retaining the rest of the template.
+                lines = [line for line in lines if line.split('|')[0].strip() not in additional_outputs]
+                lines.extend(f'{name} | {frequency}' for name, frequency in additional_outputs.items())
+                output_path.write_text('\n'.join(lines) + '\n')
+
             # Ensure TWS variables are in outputControl if doing TWS optimization
             # Check both primary and secondary targets for multi-objective calibration
-            target = (self._get_config_value(lambda: self.config.optimization.target, default='', dict_key='OPTIMIZATION_TARGET') or '').lower()
+            target = (self._get_config_value(lambda: self.config.optimization.target, dict_key='OPTIMIZATION_TARGET') or '').lower()
             target2 = (self._get_config_value(lambda: self.config.optimization.nsga2.secondary_target, default='', dict_key='OPTIMIZATION_TARGET2') or '').lower()
             tws_targets = ['tws', 'grace', 'grace_tws', 'total_storage', 'stor_grace']
             if target in tws_targets or target2 in tws_targets:
@@ -185,7 +199,10 @@ class SummaConfigManager(PathResolverMixin):
 
                     required_vars = ['scalarSWE', 'scalarCanopyWat', 'scalarTotalSoilWat', 'scalarAquiferStorage']
                     # Get from config if specified
-                    storage_str = self._get_config_value(lambda: self.config.evaluation.tws.storage_components, default='', dict_key='TWS_STORAGE_COMPONENTS')
+                    storage_str = self._get_config_value(
+                        lambda: self.config.evaluation.tws.storage_components,
+                        dict_key='TWS_STORAGE_COMPONENTS',
+                    )
                     if storage_str:
                         required_vars = [v.strip() for v in storage_str.split(',') if v.strip()]
 
@@ -375,7 +392,8 @@ class SummaConfigManager(PathResolverMixin):
         self.logger.info("Creating initial conditions (cold state) file")
 
         # Find a forcing file to use as a template for hruId order
-        forcing_files = list(self.forcing_summa_path.glob('*.nc'))
+        # SUMMA_input is shared by every experiment on the domain (#339).
+        forcing_files = self._select_run_forcing(sorted(self.forcing_summa_path.glob('*.nc')))
         if not forcing_files:
             self.logger.error("No forcing files found in the SUMMA input directory")
             return
@@ -404,7 +422,10 @@ class SummaConfigManager(PathResolverMixin):
             },
         }
 
-        choice = self._get_config_value(lambda: self.config.model.summa.soilprofile, default='FA', dict_key='SETTINGS_SUMMA_SOILPROFILE')
+        choice = self._get_config_value(
+            lambda: self.config.model.summa.soilprofile,
+            dict_key='SETTINGS_SUMMA_SOILPROFILE',
+        )
         mLayerDepth  = soil_setups[choice]["mLayerDepth"]
         iLayerHeight = soil_setups[choice]["iLayerHeight"]
 
@@ -412,7 +433,10 @@ class SummaConfigManager(PathResolverMixin):
         ifcToto = len(iLayerHeight)
         midSoil = midToto
         nSoil   = midToto
-        MatricHead = self._get_config_value(lambda: self.config.model.summa.init_matric_head, default=-1.0, dict_key='SUMMA_INIT_MATRIC_HEAD')
+        MatricHead = self._get_config_value(
+            lambda: self.config.model.summa.init_matric_head,
+            dict_key='SUMMA_INIT_MATRIC_HEAD',
+        )
 
         # States
         states = {
@@ -496,7 +520,8 @@ class SummaConfigManager(PathResolverMixin):
         self.logger.info("Creating trial parameters file")
 
         # Find a forcing file to use as a template for hruId order
-        forcing_files = list(self.forcing_summa_path.glob('*.nc'))
+        # SUMMA_input is shared by every experiment on the domain (#339).
+        forcing_files = self._select_run_forcing(sorted(self.forcing_summa_path.glob('*.nc')))
         if not forcing_files:
             self.logger.error("No forcing files found in the SUMMA input directory")
             return
@@ -560,7 +585,10 @@ class SummaConfigManager(PathResolverMixin):
             gru_var[:] = gru_ids
 
             # Create variables for specified trial parameters
-            if self._get_config_value(lambda: self.config.model.summa.trialparam_n, default=0, dict_key='SETTINGS_SUMMA_TRIALPARAM_N') != 0:
+            if self._get_config_value(
+                lambda: self.config.model.summa.trialparam_n,
+                dict_key='SETTINGS_SUMMA_TRIALPARAM_N',
+            ) != 0:
                 for var_name, val in all_tp.items():
                     tp_var = tp.createVariable(var_name, 'f8', 'hru', fill_value=False)
                     tp_var[:] = val

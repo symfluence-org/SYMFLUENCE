@@ -17,7 +17,7 @@ Overview
 The CLI follows a two-level hierarchical structure:
 
 - **Level 1**: Command categories (workflow, project, binary, config, job, example, agent,
-  gui, tui, data, fews, list) plus the top-level ``doctor`` command
+  gui, tui, data, fews, list) plus the top-level ``doctor`` and ``ensemble`` commands
 - **Level 2**: Specific actions within each category
 
 Basic usage:
@@ -29,7 +29,8 @@ Basic usage:
 Global Options
 ==============
 
-These options are available to all commands:
+These options may be written before the category or after the action. Options
+that affect only supported operations are explicitly identified below.
 
 .. list-table::
    :header-rows: 1
@@ -38,21 +39,36 @@ These options are available to all commands:
    * - Option
      - Description
    * - ``--config PATH``
-     - Path to configuration file (default: ./config.yaml)
+     - Path to configuration file (default: ./config.yaml;
+       override with SYMFLUENCE_DEFAULT_CONFIG)
    * - ``--debug``
-     - Enable debug output and stack traces
+     - Enable debug output and stack traces (console shows DEBUG-level detail)
+   * - ``--quiet, -q``
+     - Suppress console INFO output; warnings and errors are still shown, and
+       the file log is unaffected. Console verbosity is three-state:
+       quiet (WARNING+), normal (INFO+), debug (DEBUG+)
    * - ``--visualise / --visualize``
-     - Enable visualization during execution
+     - Enable visualization during workflow execution
+   * - ``--diagnostic``
+     - Enable diagnostic plots during workflow execution
    * - ``--dry-run``
-     - Show what would be executed without running
+     - Preview without making changes. Supported by ``workflow run/step/steps/resume/status/clean``
+       (lists the steps and their completion state), ``binary install`` and
+       ``binary install-sysdeps``, ``data download`` and ``job submit``; read-only
+       commands run as usual. Every other command refuses to run under ``--dry-run``
+       (exit code 2) instead of executing for real.
    * - ``--profile``
-     - Enable I/O profiling
+     - Enable I/O profiling for workflow execution
    * - ``--profile-output PATH``
-     - Path for profiling report (default: profile_report.json)
+     - Path for workflow profiling report (default: profile_report.json)
    * - ``--profile-stacks``
-     - Capture stack traces in profiling
+     - Capture stack traces in workflow profiling
    * - ``--version``
      - Display SYMFLUENCE version
+
+For bundled-binary pass-through, global options may precede ``binary``. Every
+argument after the tool name is forwarded unchanged; for example,
+``symfluence --debug binary summa --version`` forwards ``--version`` to SUMMA.
 
 Workflow Commands
 =================
@@ -66,12 +82,15 @@ Execute the complete workflow from start to finish.
 
 .. code-block:: bash
 
-   symfluence workflow run [--config CONFIG] [--force-rerun] [--continue-on-error]
+   symfluence workflow run [--config CONFIG] [--force-rerun] [--continue-on-error] [--resume]
 
 **Options:**
 
 - ``--force-rerun``: Force rerun of all steps (skip caching)
 - ``--continue-on-error``: Continue executing steps on errors
+- ``--resume``: Continue an interrupted calibration from its checkpoint
+  (sets ``CALIBRATION_RESUME``; see :ref:`calibration` > Checkpoint and Resume).
+  Also accepted by ``workflow step``, ``workflow steps`` and ``workflow resume``.
 
 **Example:**
 
@@ -86,7 +105,7 @@ Execute a single workflow step.
 
 .. code-block:: bash
 
-   symfluence workflow step STEP_NAME [--config CONFIG] [--force-rerun]
+   symfluence workflow step STEP_NAME [--config CONFIG] [--force-rerun] [--resume]
 
 **Available Steps:**
 
@@ -125,7 +144,7 @@ Execute multiple workflow steps in sequence.
 
 .. code-block:: bash
 
-   symfluence workflow steps STEP1 STEP2 ... [--config CONFIG] [--force-rerun]
+   symfluence workflow steps STEP1 STEP2 ... [--config CONFIG] [--force-rerun] [--resume]
 
 **Example:**
 
@@ -167,13 +186,17 @@ Resume workflow from a specific step.
 
 .. code-block:: bash
 
-   symfluence workflow resume STEP_NAME [--config CONFIG] [--force-rerun]
+   symfluence workflow resume STEP_NAME [--config CONFIG] [--force-rerun] [--resume]
+
+``workflow resume`` restarts the *workflow* at a step; the step itself starts
+from scratch. To continue an interrupted *calibration* from its last
+checkpoint, add ``--resume``.
 
 **Example:**
 
 .. code-block:: bash
 
-   symfluence workflow resume calibrate_model --config config.yaml
+   symfluence workflow resume calibrate_model --config config.yaml --resume
 
 workflow clean
 --------------
@@ -194,6 +217,15 @@ Clean intermediate or output files.
 .. code-block:: bash
 
    symfluence workflow clean --level all --dry-run
+
+workflow diagnose
+-----------------
+
+Run diagnostic plots on existing workflow outputs.
+
+.. code-block:: bash
+
+   symfluence workflow diagnose [--config CONFIG]
 
 Project Commands
 ================
@@ -299,7 +331,36 @@ Install external tools.
 
    symfluence binary install [TOOL1 TOOL2 ...] [--force]
 
-**Available Tools:**
+Without tool names the *default* tools are installed (those registered without
+``optional``); optional tools are installed only when named. ``symfluence binary
+install --help`` prints both lists for the installed model packages. Tools required
+by a named tool (e.g. ``sundials`` for ``summa``) are added automatically;
+``--force``, ``--branch`` and ``--git-hash`` apply to the named tools only. An
+unknown tool name, or any tool that fails, gives a non-zero exit code.
+
+**Pinned upstream sources.** Each tool is built from an exact upstream commit,
+not the tip of a branch. The pins live in ``src/symfluence/cli/binary_pins.json``
+(repository, the branch or tag the pin was resolved from, and the 40-hex
+commit); a recipe can also hold its own ``git_hash`` (e.g. a commit a SYMFLUENCE
+patch was written against), which takes precedence. ``--git-hash SHA`` builds
+another commit; ``--branch NAME`` builds the current tip of that branch,
+unpinned. Each install writes ``<install_dir>/.symfluence_source.json``
+(repository, ref, pinned commit, the commit actually built, whether tracked
+files were changed by a patch); ``installs/toolchain.json`` and each run's
+``run_manifest.json`` (``executables.<MODEL>.source``) carry the same record.
+
+To see or bump the pins (maintainers):
+
+.. code-block:: bash
+
+   python scripts/update_binary_pins.py            # pinned vs upstream table
+   python scripts/update_binary_pins.py --check    # drift report (CI; never fails on drift)
+   python scripts/update_binary_pins.py --write summa fuse   # move these pins to upstream
+
+A bump changes what the next release builds, so rebuild and rerun the affected
+model tests in the PR that bumps it.
+
+**Commonly used tools:**
 
 - ``summa`` - SUMMA hydrological model
 - ``mizuroute`` - mizuRoute routing model
@@ -337,6 +398,20 @@ Run comprehensive system diagnostics.
 .. code-block:: bash
 
    symfluence binary doctor
+
+binary install-sysdeps
+----------------------
+
+Install system dependencies (compilers, libraries) for the current platform.
+
+.. code-block:: bash
+
+   symfluence binary install-sysdeps [--tool TOOL] [--dry-run]
+
+**Options:**
+
+- ``--tool``: Install deps for a specific tool only (e.g. summa, fuse)
+- ``--dry-run``: Show install commands without executing them
 
 binary info
 -----------
@@ -428,10 +503,14 @@ Submit workflow as SLURM job.
 - ``--memory MEM``: Memory requirement (default: 50G)
 - ``--account ACCOUNT``: Account to charge
 - ``--partition PARTITION``: Partition/queue name
-- ``--modules MODULES``: Module to restore (default: symfluence_modules)
-- ``--conda-env ENV``: Conda environment (default: symfluence)
-- ``--wait``: Monitor job until completion
-- ``--template PATH``: Custom SLURM template
+- ``--modules MODULES``: Saved module collection to ``module restore`` in the job
+  (default: none; the job inherits the submitting environment)
+- ``--conda-env ENV``: Conda environment to activate in the job (default: none)
+- ``--wait``: Monitor the job until it ends; exits non-zero unless the job finishes
+  in state ``COMPLETED`` (checked with ``sacct``)
+- ``--template PATH``: Batch script used instead of the generated ``#SBATCH`` header
+  and environment setup; the SYMFLUENCE command block replaces the placeholder
+  ``{{SYMFLUENCE_COMMAND}}`` or is appended when the template has none
 
 **Examples:**
 
@@ -478,37 +557,96 @@ List available example notebooks.
 Agent Commands
 ==============
 
-Hand off to an installed coding-agent CLI (Claude Code, Codex, Gemini, ...) primed
-with the SYMFLUENCE skills. SYMFLUENCE does not ship its own language model — it
-detects an installed agent CLI, exposes the SYMFLUENCE skills to it, and replaces
-itself with that agent. See :doc:`agent_guide` for the full walkthrough.
+Launch an installed coding-agent CLI (Claude Code, Codex, Gemini, ...) primed as
+the *SYMFLUENCE agent*, in one of two modes: ``agent model`` (drive experiments
+conversationally) or ``agent code`` (extend the platform). SYMFLUENCE does not
+ship its own language model — it detects an installed agent CLI, primes it with
+that mode's profile (skills, identity with live project context, the SYMFLUENCE
+MCP server, subagents), and replaces itself with that agent. Bare
+``symfluence agent`` opens the TUI agent screen to pick a mode. See
+:doc:`agent_guide` for the full walkthrough.
 
-agent launch
-------------
+agent model
+-----------
 
-Launch the agent. With no prompt it starts an interactive session; with a prompt
-it runs once and exits (handy in scripts).
+Start a **modelling session**: configs, runs, calibrations, and results, driven
+conversationally through the workflow tools. Primed with the operational skills
+(``explore-platform``, ``run-workflow-locally``, ``debug-calibration``) and the
+MCP tools; its house rules forbid editing platform source code. Inside the TUI
+this opens the native chat screen when Claude Code is the runtime (headless
+stream-JSON driving); other runtimes get the suspend round-trip with modelling
+priming.
 
 .. code-block:: bash
 
-   # Interactive session (run from your project directory)
-   symfluence agent launch
+   # Interactive modelling session (run from your project directory)
+   symfluence agent model
+
+   # One-shot prompt (runs once and exits — handy in scripts)
+   symfluence agent model "validate my config and run the next step"
+
+agent code
+----------
+
+Start a **coding session** in the host coding-agent CLI, primed with every
+packaged skill and subagent. Interactive sessions open the TUI agent screen
+first; the handoff always happens after the TUI exits and restores the
+terminal. A one-shot ``PROMPT``, ``--direct``, a missing TTY, or a missing TUI
+extra (``textual``) hands off immediately.
+
+.. code-block:: bash
+
+   # Interactive coding session (opens the TUI agent screen first)
+   symfluence agent code
+
+   # Hand off to the agent CLI immediately
+   symfluence agent code --direct
 
    # One-shot prompt
-   symfluence agent launch "add an MSWEP forcing data handler"
+   symfluence agent code "add an MSWEP forcing data handler"
+
+   # Pick a specific CLI, or launch it bare (no SYMFLUENCE priming)
+   symfluence agent code --cli codex
+   symfluence agent code --no-skills
 
    # Forward extra flags to the underlying CLI after --
-   symfluence agent launch -- --model claude-sonnet-4-6
+   symfluence agent code -- --model claude-sonnet-4-6
 
-CLI selection and skill exposure are controlled by environment variables
+CLI selection and priming can also be controlled by environment variables
 (``SYMFLUENCE_AGENT_CLI``, ``SYMFLUENCE_NO_SKILLS``); see :doc:`agent_guide`.
+The Agent screen is also available inside ``symfluence tui launch`` (key ``7``).
+
+agent doctor
+------------
+
+Diagnose the agent setup: detected runtimes (and which is active), API keys,
+per-mode priming, packaged skills and subagents, cache directory, MCP server,
+and detected project context. ``--json`` emits the diagnosis machine-readably.
+
+.. code-block:: bash
+
+   symfluence agent doctor
+   symfluence agent doctor --json
+
+agent mcp
+---------
+
+Serve the SYMFLUENCE MCP server on stdio. The session verbs wire this into the
+host CLI automatically where supported; it can also be registered manually in
+any MCP-capable tool. ``--mode`` restricts the tool set to one agent mode's
+profile.
+
+.. code-block:: bash
+
+   symfluence agent mcp
+   symfluence agent mcp --mode model
 
 Deprecated aliases
 ~~~~~~~~~~~~~~~~~~~
 
-``symfluence agent start`` and ``symfluence agent run PROMPT`` are deprecated aliases
-for ``agent launch`` (interactive and one-shot respectively) and will be removed in a
-future release. Their ``--config`` / ``--verbose`` flags are deprecated and ignored.
+``symfluence agent launch`` is a deprecated alias for ``agent code`` and will be
+removed in a future release. The former ``start``, ``run``, ``list``, and
+``skills`` verbs have been removed (``doctor`` covers the last two).
 
 GUI Commands
 ============
@@ -522,11 +660,15 @@ Start the SYMFLUENCE web interface.
 
 .. code-block:: bash
 
-   symfluence gui launch [--port PORT] [--no-browser] [--demo NAME] [--config CONFIG]
+   symfluence gui launch [--port PORT] [--address HOST] [--allow-origin HOST:PORT] [--no-browser] [--demo NAME] [--config CONFIG]
 
 **Options:**
 
 - ``--port PORT``: Server port (default: 5006)
+- ``--address HOST``: Interface to bind (default: 127.0.0.1, local only). The GUI has
+  no authentication; a non-loopback bind exposes it to the network.
+- ``--allow-origin HOST:PORT``: Origin browsers use to reach the GUI (repeatable);
+  required when ``--address`` is not loopback
 - ``--no-browser``: Do not auto-open a browser tab
 - ``--demo NAME``: Load a built-in demo (e.g., "bow" for Bow at Banff)
 
@@ -667,11 +809,28 @@ scoped to installed binaries).
 
    symfluence doctor
 
+Ensemble Command
+================
+
+Combine and compare multi-model members: equal-weight, skill-weighted (weights
+fitted on the calibration period only), median and vote-weighted combinations,
+scored with every member on the calibration/evaluation/test periods, plus a
+per-member comparison-conditions table. See :ref:`multi_model_comparison`.
+
+.. code-block:: bash
+
+   symfluence ensemble --manifest ensemble.yaml [-o DIR]
+   symfluence ensemble --member NAME=PATH --member NAME=PATH --obs PATH \
+       --calibration-period "START, END" [--evaluation-period ...] [--test-period ...] \
+       [--period-config CONFIG] [--weighting {kge,inverse_mse}] [--median] [--resample D] [-o DIR]
+
 FEWS Commands
 =============
 
-Delft-FEWS General Adapter operations — run pre/post processing and launch
-openFEWS with SYMFLUENCE adapter support.
+Delft-FEWS General Adapter operations — run pre/post processing and launch an
+existing Delft-FEWS installation. Delft-FEWS itself is obtained from Deltares;
+``symfluence binary install openfews`` only generates the General Adapter
+configuration template.
 
 fews pre
 --------
@@ -694,20 +853,28 @@ Run the FEWS post-adapter (export results, write diagnostics).
 fews run
 --------
 
-Run the full FEWS adapter cycle (pre -> model -> post).
+Run the full FEWS adapter cycle (pre -> model -> post). ``--config`` is required:
+the workflow is run with the run file's period (and ``DOMAIN_NAME`` /
+``EXPERIMENT_ID`` / ``HYDROLOGICAL_MODEL`` properties) applied on top of it, and the
+post-adapter exports the workflow's results (``results/<experiment_id>_results.csv``).
+Exported variables need an explicit ID-map entry (for example ``fews_id: Q.sim``,
+``symfluence_id: discharge``, ``direction: export``). The forcing FEWS supplies is
+translated but not injected into the model run, which uses the forcing of the
+SYMFLUENCE configuration.
 
 .. code-block:: bash
 
-   symfluence fews run --run-info run_info.xml [--format {pi-xml,netcdf-cf}] [--id-map PATH] [--config CONFIG]
+   symfluence fews run --run-info run_info.xml --config CONFIG [--format {pi-xml,netcdf-cf}] [--id-map PATH]
 
 fews launch
 -----------
 
-Launch openFEWS with SYMFLUENCE adapter support.
+Launch an existing Delft-FEWS installation (``FEWS_HOME``) with SYMFLUENCE on its
+environment. Fails when no Delft-FEWS installation is found.
 
 .. code-block:: bash
 
-   symfluence fews launch [--port PORT] [--no-browser] [--config CONFIG]
+   symfluence fews launch [--config CONFIG]
 
 **Options (pre/post/run):**
 

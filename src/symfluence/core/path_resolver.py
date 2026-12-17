@@ -10,8 +10,9 @@ code duplication across model preprocessors, managers, and utilities.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from symfluence.core.mixins.project import resolve_data_subdir
 
@@ -62,9 +63,16 @@ def resolve_path(
         Path('/custom/forcing/path')
     """
     path_value = config.get(config_key)
+    if isinstance(path_value, str):
+        path_value = path_value.strip()
+        # '', 'default' (any case) mean "unset" -> use the default location.
+        if path_value == '' or path_value.lower() == 'default':
+            path_value = None
+        else:
+            path_value = os.path.expandvars(os.path.expanduser(path_value))
 
-    # Handle 'default' or None values -> use default path relative to project_dir
-    if path_value == 'default' or path_value is None:
+    # Handle unset values -> use default path relative to project_dir
+    if path_value is None:
         # Check if default_subpath starts with a migrated data subdirectory
         parts = default_subpath.split('/', 1)
         if parts[0] in _DATA_SUBDIRS:
@@ -162,6 +170,65 @@ def resolve_file_path(
         )
 
     return file_path
+
+
+# Values of ``<MODEL>_INSTALL_PATH`` that select the default install location.
+_INSTALL_DEFAULT_VALUES = ('default', '')
+
+
+def _is_default_install(install_path: Any) -> bool:
+    return install_path is None or (
+        isinstance(install_path, str) and install_path in _INSTALL_DEFAULT_VALUES
+    )
+
+
+def resolve_install_dir(
+    install_path: Any,
+    data_dir: Union[str, Path],
+    default_subpath: str,
+) -> Path:
+    """Resolve a model install directory from a ``<MODEL>_INSTALL_PATH`` value.
+
+    A standalone (no-``self``) companion to ``BaseModelRunner.get_install_path``
+    for calibration workers and other code that reads the setting itself (via
+    ``resolve_config_value`` / ``self._get_config_value``) and passes it in.
+
+    * ``'default'``, ``None`` or ``''`` -> ``data_dir / default_subpath``
+      (no code_dir / sibling-data fallback search; that is runner-only).
+    * any other value -> ``Path(install_path)`` unchanged: an absolute path is
+      used as-is and a relative path stays relative to the CWD, exactly as
+      ``get_install_path`` treats it.
+
+    Args:
+        install_path: The configured ``<MODEL>_INSTALL_PATH`` value.
+        data_dir: SYMFLUENCE data directory the default is relative to.
+        default_subpath: Default location under ``data_dir``, e.g. ``'installs/vic/bin'``.
+    """
+    if _is_default_install(install_path):
+        return Path(data_dir) / default_subpath
+    return Path(install_path)
+
+
+def resolve_install_executable(
+    install_path: Any,
+    data_dir: Union[str, Path],
+    default_subpath: str,
+    exe_name: str,
+) -> Path:
+    """Resolve a model executable from a ``<MODEL>_INSTALL_PATH`` value and exe name.
+
+    * default install path -> ``data_dir / default_subpath / exe_name``
+    * override naming an existing directory -> ``override / exe_name``
+    * any other override (a file, or a path that does not exist) -> the
+      override itself, taken as the full executable path.
+
+    Callers whose override is always a directory should use
+    ``resolve_install_dir(...) / exe_name`` instead.
+    """
+    if _is_default_install(install_path):
+        return Path(data_dir) / default_subpath / exe_name
+    path = Path(install_path)
+    return path / exe_name if path.is_dir() else path
 
 
 def find_basin_shapefile(
@@ -476,8 +543,7 @@ class PathResolverMixin(ConfigurableMixin):
         if catchment_name is None or catchment_name == 'default':
             catchment_name = self._get_config_value(
                 lambda: self.config.paths.catchment_name,
-                default='default',
-                dict_key='CATCHMENT_SHP_NAME'
+                dict_key='CATCHMENT_SHP_NAME',
             )
 
         if catchment_name is None or catchment_name == 'default':
@@ -501,6 +567,21 @@ class PathResolverMixin(ConfigurableMixin):
         )
         return new_path
 
+    def _select_run_forcing(self, forcing_files, pattern: str = '*.nc') -> List[Path]:
+        """Select the remapped forcing for THIS run's HRU set (issue #339).
+
+        *forcing_files* is a directory (globbed with *pattern*) or a file list.
+        Selection uses the run's discretization and a content hash of its
+        catchment shapefile; see
+        :func:`symfluence.core.modeling.forcing_naming.select_forcing_files`.
+        """
+        from symfluence.core.modeling.forcing_naming import resolve_forcing_files
+
+        hru_field = self._get_config_value(lambda: self.config.paths.catchment_hruid, dict_key='CATCHMENT_SHP_HRUID')
+        catchment = self._get_catchment_file_path()
+        return resolve_forcing_files(
+            forcing_files, self.domain_discretization, catchment, hru_field, pattern)
+
     def _find_basin_shapefile(
         self,
         required: bool = False,
@@ -514,11 +595,10 @@ class PathResolverMixin(ConfigurableMixin):
         back to the river_basins outline. Returns None when not found unless
         ``required``. See :func:`find_basin_shapefile`.
         """
-        explicit_path = self._get_config_value(
-            lambda: self.config.paths.catchment_path, default='default', dict_key='CATCHMENT_PATH'
-        )
+        explicit_path = self._get_config_value(lambda: self.config.paths.catchment_path, dict_key='CATCHMENT_PATH')
         explicit_name = self._get_config_value(
-            lambda: self.config.paths.catchment_name, default='default', dict_key='CATCHMENT_SHP_NAME'
+            lambda: self.config.paths.catchment_name,
+            dict_key='CATCHMENT_SHP_NAME',
         )
         return find_basin_shapefile(
             self.project_dir / "shapefiles",

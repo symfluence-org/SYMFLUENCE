@@ -17,9 +17,11 @@ import numpy as np
 import xarray as xr
 from shapely.geometry import Polygon
 
+from symfluence.core.exceptions import DataAcquisitionError
 from symfluence.core.registries import R
 
 from ...utils import VariableStandardizer
+from ..resampling.grid_geometry import curvilinear_cell_polygons
 from .base_dataset import BaseDatasetHandler
 
 
@@ -218,13 +220,26 @@ class HRRRHandler(BaseDatasetHandler):
             ds["wind_speed"] = windspd
 
         # Precipitation rate
-        # NOTE: HRRR analysis fields do not contain valid precipitation data
-        # Create zero-precipitation fallback if missing
+        # NOTE: HRRR analysis fields do not contain valid precipitation data.
+        # A silent all-zero precipitation forcing produces a model run that
+        # looks fine but has no water input, so refuse unless the user opts in
+        # explicitly (e.g. because precipitation is merged from MRMS/Stage IV
+        # downstream).
         if "precipitation_flux" not in ds:
+            allow_zero = self._get_config_value(
+                lambda: None, default=False, dict_key='HRRR_ALLOW_ZERO_PRECIP')
+            if str(allow_zero).strip().lower() not in ('true', '1', 'yes'):
+                raise DataAcquisitionError(
+                    "HRRR analysis fields contain no precipitation, so HRRR alone "
+                    "cannot force a hydrological model. Use a forcing dataset with "
+                    "precipitation (e.g. AORC, CONUS404), or set "
+                    "HRRR_ALLOW_ZERO_PRECIP: true if you supply precipitation "
+                    "from another source and accept a zero placeholder here."
+                )
             self.logger.warning(
                 "HRRR analysis fields do not contain precipitation data. "
-                "Creating zero-precipitation fallback. "
-                "Users should supplement with MRMS, Stage IV, or HRRR forecast fields."
+                "HRRR_ALLOW_ZERO_PRECIP is set: writing a zero-precipitation "
+                "placeholder. Supplement with MRMS, Stage IV, or HRRR forecast fields."
             )
             # Create zero precipitation with same dimensions as other variables
             template_var = ds["air_temperature"] if "air_temperature" in ds else list(ds.data_vars.values())[0]
@@ -543,22 +558,11 @@ class HRRRHandler(BaseDatasetHandler):
 
             cell_count = 0
             total_cells = (i_max - i_min + 1) * (j_max - j_min + 1)
+            # Footprints centred on each cell, using real neighbours outside the window.
+            cells = curvilinear_cell_polygons(lon, lat, rows=(i_min, i_max + 1), cols=(j_min, j_max + 1), nominal_step=0.027)
             for i in range(i_min, i_max + 1):
                 for j in range(j_min, j_max + 1):
-                    lat_corners = [
-                        lat[i, j],
-                        lat[i, j + 1] if j + 1 < nx else lat[i, j],
-                        lat[i + 1, j + 1] if i + 1 < ny and j + 1 < nx else lat[i, j],
-                        lat[i + 1, j] if i + 1 < ny else lat[i, j],
-                    ]
-                    lon_corners = [
-                        lon[i, j],
-                        lon[i, j + 1] if j + 1 < nx else lon[i, j],
-                        lon[i + 1, j + 1] if i + 1 < ny and j + 1 < nx else lon[i, j],
-                        lon[i + 1, j] if i + 1 < ny else lon[i, j],
-                    ]
-
-                    geometries.append(Polygon(zip(lon_corners, lat_corners)))
+                    geometries.append(cells[i - i_min, j - j_min])
                     ids.append(i * nx + j)
                     lats.append(float(lat[i, j]))
                     lons.append(float(lon[i, j]))
@@ -571,8 +575,8 @@ class HRRRHandler(BaseDatasetHandler):
             {
                 "geometry": geometries,
                 "ID": ids,
-                self._get_config_value(lambda: self.config.forcing.shape_lat_name, default='lat'): lats,
-                self._get_config_value(lambda: self.config.forcing.shape_lon_name, default='lon'): lons,
+                self._get_config_value(lambda: self.config.forcing.shape_lat_name, dict_key='FORCING_SHAPE_LAT_NAME'): lats,
+                self._get_config_value(lambda: self.config.forcing.shape_lon_name, dict_key='FORCING_SHAPE_LON_NAME'): lons,
             },
             crs="EPSG:4326",
         )

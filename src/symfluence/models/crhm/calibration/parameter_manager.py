@@ -13,8 +13,8 @@ import logging
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from symfluence.core.calibration.parameters.base_parameter_manager import BaseParameterManager
 from symfluence.core.registries import R
-from symfluence.optimization.core.base_parameter_manager import BaseParameterManager
 
 
 @R.parameter_managers.add('CRHM')
@@ -96,7 +96,9 @@ class CRHMParameterManager(BaseParameterManager):
         crhm_bounds = dict(PARAM_BOUNDS)
 
         # Check for config overrides (preserves transform metadata from registry)
-        config_bounds = self._get_config_value(lambda: None, default={}, dict_key='CRHM_PARAM_BOUNDS')
+        config_bounds = self._get_config_value(
+            lambda: self.config.model.crhm.param_bounds,
+            default={}, dict_key='CRHM_PARAM_BOUNDS')
         if config_bounds:
             self._apply_config_bounds_override(crhm_bounds, config_bounds)
 

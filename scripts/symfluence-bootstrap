@@ -579,9 +579,12 @@ verify_netcdf4_import() {
         return 0
     fi
 
-    local import_output
-    import_output=$(python -c "import netCDF4; print(f'netCDF4 {netCDF4.__version__}')" 2>&1)
-    local rc=$?
+    # The script runs under `set -e`, and a failing command substitution in a
+    # plain assignment aborts it — silently, before any diagnostic below is
+    # printed. Capture the status explicitly so a broken import is reported
+    # and the install continues, as documented above.
+    local import_output rc=0
+    import_output=$(python -c "import netCDF4; print(f'netCDF4 {netCDF4.__version__}')" 2>&1) || rc=$?
 
     if [[ $rc -eq 0 ]]; then
         print_success "Verified: $import_output"
@@ -700,6 +703,109 @@ rebuild_hdf5_packages() {
     return 0
 }
 
+# Build dependencies the model binaries need from the system.
+#
+# The conda path (setup_2i2c_environment) pulls these from conda-forge, but the
+# venv path relies on the system providing them. When they are missing the
+# failure surfaces only after cloning and compiling for the better part of an
+# hour, as a wall of "nf-config: not found" / "Python.h: No such file" deep in a
+# build log — so check up front and report every missing piece at once with the
+# command that installs them.
+check_system_build_deps() {
+    local strict="${1:-false}"
+    local missing=()
+
+    _need_cmd() {
+        command -v "$1" >/dev/null 2>&1 || missing+=("$2 ($1)")
+    }
+
+    _need_cmd gcc         "C compiler"
+    _need_cmd g++         "C++ compiler"
+    _need_cmd gfortran    "Fortran compiler"
+    _need_cmd cmake       "CMake"
+    _need_cmd make        "Make"
+    _need_cmd nc-config   "netCDF-C"
+    _need_cmd nf-config   "netCDF-Fortran"
+    _need_cmd gdal-config "GDAL"
+    _need_cmd geos-config "GEOS"
+    _need_cmd proj        "PROJ"
+    _need_cmd mpicc       "MPI"
+
+    # Python development headers. Needed to build any C extension (the GDAL
+    # bindings, mpi4py). Without them pip fails with a bare
+    # "Python.h: No such file or directory" that reads like a compiler bug.
+    #
+    # Resolve the interpreter rather than assuming a bare `python`: on a stock
+    # Debian/Ubuntu only `python3` exists, and probing the wrong name reports
+    # the headers missing when they are simply unreachable.
+    local py_bin="${python_cmd:-}"
+    if [[ -z "$py_bin" ]] || ! command -v "$py_bin" >/dev/null 2>&1; then
+        if command -v python >/dev/null 2>&1; then
+            py_bin="python"
+        elif command -v python3 >/dev/null 2>&1; then
+            py_bin="python3"
+        else
+            py_bin=""
+        fi
+    fi
+
+    if [[ -z "$py_bin" ]]; then
+        missing+=("Python interpreter (python/python3)")
+    else
+        local py_inc
+        py_inc=$("$py_bin" -c 'import sysconfig; print(sysconfig.get_paths()["include"])' 2>/dev/null || true)
+        if [[ -z "$py_inc" || ! -f "${py_inc}/Python.h" ]]; then
+            missing+=("Python development headers (Python.h)")
+        fi
+    fi
+
+    if [[ ${#missing[@]} -eq 0 ]]; then
+        print_success "System build dependencies present"
+        return 0
+    fi
+
+    print_error "Missing system build dependencies:"
+    local item
+    for item in "${missing[@]}"; do
+        echo "     - $item" >&2
+    done
+    echo "" >&2
+
+    print_info "Install them with:"
+    case "$PLATFORM" in
+        macos)
+            echo "     brew install gcc cmake netcdf netcdf-fortran gdal proj geos open-mpi openblas udunits" >&2
+            ;;
+        linux|unix)
+            if command -v apt-get >/dev/null 2>&1; then
+                echo "     sudo apt-get install -y build-essential gfortran cmake python3-dev \\" >&2
+                echo "         libnetcdf-dev libnetcdff-dev libgdal-dev libproj-dev proj-bin \\" >&2
+                echo "         libgeos-dev libopenmpi-dev openmpi-bin libopenblas-dev libudunits2-dev" >&2
+            elif command -v dnf >/dev/null 2>&1; then
+                echo "     sudo dnf install -y gcc gcc-c++ gcc-gfortran cmake python3-devel \\" >&2
+                echo "         netcdf-devel netcdf-fortran-devel gdal-devel proj-devel geos-devel \\" >&2
+                echo "         openmpi-devel openblas-devel udunits2-devel" >&2
+            else
+                echo "     (install the packages above using your distribution's package manager)" >&2
+            fi
+            ;;
+        *)
+            echo "     (install the packages above using your platform's package manager)" >&2
+            ;;
+    esac
+    echo "" >&2
+
+    if [[ "$strict" == "true" ]]; then
+        # --paper-repro is all-or-nothing: every one of the 13 binaries has to
+        # build, so stop before spending an hour discovering that in a log.
+        print_error "Cannot build the paper binaries without these. Install them and re-run."
+        return 1
+    fi
+
+    print_warning "Some model binaries will fail to build without these."
+    return 0
+}
+
 install_gdal_python() {
     # Check if GDAL Python bindings are already installed
     if python -c "from osgeo import gdal" >/dev/null 2>&1; then
@@ -755,19 +861,37 @@ install_gdal_python() {
         fi
     fi
 
+    # Build against the interpreter's own numpy so gdal_array (the raster <->
+    # numpy bridge) is compiled in. Under pip's default build isolation the
+    # build env has no numpy, GDAL prints only "WARNING: numpy not available!",
+    # and the install *succeeds* without array support — which then fails at
+    # runtime, far from the cause. --no-build-isolation needs the build backend
+    # present in the venv itself.
+    python -m pip install -q setuptools wheel 2>&1 || true
+
+    # Errors are logged rather than discarded: the common failure here is a
+    # missing Python.h, which is actionable, and silencing stderr turned it
+    # into an unexplained "Failed to install".
+    local gdal_log
+    gdal_log=$(mktemp -t symfluence-gdal.XXXXXX)
+
     # Try exact version first
-    if python -m pip install "GDAL==$v" 2>/dev/null; then
+    if python -m pip install --no-build-isolation "GDAL==$v" >"$gdal_log" 2>&1; then
         # Restore setuptools
         [[ "$needs_old_setuptools" == "true" ]] && python -m pip install --upgrade setuptools -q 2>&1
         print_success "Installed GDAL Python bindings $v"
+        rm -f "$gdal_log"
         return 0
     fi
 
     # Try version range that allows same patch + post-releases, but not next patch
     print_info "Trying GDAL>=${GDAL_MAJOR}.${GDAL_MINOR}.${GDAL_PATCH},<${GDAL_MAJOR}.${GDAL_MINOR}.${NEXT_PATCH}..."
-    if python -m pip install "GDAL>=${GDAL_MAJOR}.${GDAL_MINOR}.${GDAL_PATCH},<${GDAL_MAJOR}.${GDAL_MINOR}.${NEXT_PATCH}" 2>/dev/null; then
+    if python -m pip install --no-build-isolation \
+        "GDAL>=${GDAL_MAJOR}.${GDAL_MINOR}.${GDAL_PATCH},<${GDAL_MAJOR}.${GDAL_MINOR}.${NEXT_PATCH}" \
+        >>"$gdal_log" 2>&1; then
         [[ "$needs_old_setuptools" == "true" ]] && python -m pip install --upgrade setuptools -q 2>&1
         print_success "Installed GDAL Python bindings compatible with $v"
+        rm -f "$gdal_log"
         return 0
     fi
 
@@ -775,6 +899,12 @@ install_gdal_python() {
     [[ "$needs_old_setuptools" == "true" ]] && python -m pip install --upgrade setuptools -q 2>&1
 
     print_error "Failed to install GDAL Python bindings. You may try: python -m pip install GDAL==$v"
+    print_info "Last lines of the build log (full log: ${gdal_log}):"
+    tail -n 15 "$gdal_log" | sed 's/^/    /' >&2
+    if grep -q "Python.h" "$gdal_log" 2>/dev/null; then
+        print_info "Python.h is missing - install the Python development headers"
+        print_info "  (Debian/Ubuntu: sudo apt-get install python3-dev)"
+    fi
     return 1
 }
 
@@ -1260,6 +1390,9 @@ Wrapper-only options:
   --wrapper-info     Show wrapper and environment information
   --wrapper-debug    Run wrapper in debug mode
   --install          Set up Python environment and install external tools
+  --paper-repro      As --install, but scoped to the Paper 3 case studies:
+                     adds the JAX model plugins and builds only the 13
+                     binaries those experiments use (RHESSys patched)
 
 All other options are passed to the symfluence CLI (see 'symfluence --help').
 EOF
@@ -1416,6 +1549,10 @@ main() {
             return 0
         fi
         [[ "$arg" == "--install" ]] && run_install=true
+        if [[ "$arg" == "--paper-repro" ]]; then
+            run_install=true
+            export SYMFLUENCE_PAPER_REPRO=1
+        fi
     done
 
     # Set sane defaults for SYMFLUENCE_* based on working dir
@@ -1441,8 +1578,14 @@ main() {
     # Find Python interpreter
     local python_cmd
     if ! python_cmd=$(find_python); then
-        print_error "Python ${MIN_PYTHON_VERSION}+ not found"
-        print_info  "Please install or load Python ${MIN_PYTHON_VERSION} or later"
+        print_error "No Python 3.11–3.13 interpreter found (3.14+ is not supported yet)"
+        print_info  "Geospatial dependencies (GDAL, rasterio, Fiona) lack 3.14 wheels."
+        print_info  "Ubuntu 26.04 ships only Python 3.14 and has no older python3.x in apt."
+        print_info  "Either use Ubuntu 24.04 (on Windows: wsl --install -d Ubuntu-24.04), or"
+        print_info  "install a supported interpreter with uv and point bootstrap at it:"
+        print_info  "  curl -LsSf https://astral.sh/uv/install.sh | sh"
+        print_info  "  uv python install 3.12"
+        print_info  "  SYMFLUENCE_PYTHON=\$(uv python find 3.12) ./scripts/symfluence-bootstrap --install"
         exit 1
     fi
 
@@ -1529,7 +1672,10 @@ main() {
             # Make clearing persistent for future activations (pip venv only)
             if ! grep -q "Clear PYTHONPATH" "${venv_path}/${VENV_ACTIVATE}" 2>/dev/null; then
                 if [[ -w "${venv_path}/${VENV_ACTIVATE}" ]]; then
-                    cat >> "${venv_path}/${VENV_ACTIVATE}" << 'EOF'
+                    # Rewrite instead of `cat >>`: on Windows (MSYS/Cygwin over
+                    # NTFS) O_APPEND has been observed writing at offset 0,
+                    # clobbering the start of the activate script.
+                    { cat "${venv_path}/${VENV_ACTIVATE}"; cat << 'EOF'
 
 # Clear PYTHONPATH to prevent system package conflicts
 if [ -n "$PYTHONPATH" ]; then
@@ -1537,6 +1683,8 @@ if [ -n "$PYTHONPATH" ]; then
     unset PYTHONPATH
 fi
 EOF
+                    } > "${venv_path}/${VENV_ACTIVATE}.new" && \
+                        mv "${venv_path}/${VENV_ACTIVATE}.new" "${venv_path}/${VENV_ACTIVATE}"
                 else
                     print_warning "Cannot modify activate script (read-only), PYTHONPATH cleared for this session only"
                 fi
@@ -1578,7 +1726,11 @@ NCEOF
                 fi
             fi
 
-            resolve_python_scripts_path "$python_cmd" "$venv_path"
+            # Resolve against the *active* interpreter, not $python_cmd:
+            # when SYMFLUENCE_PYTHON pins an absolute base-interpreter path,
+            # $python_cmd bypasses the venv and sysconfig reports the base
+            # Scripts dir — where the just-installed CLI does not exist.
+            resolve_python_scripts_path "python" "$venv_path"
         fi
 
         print_header "Dependencies"
@@ -1595,14 +1747,30 @@ NCEOF
         setup_r_environment || print_warning "R setup had issues; GR will be unavailable until R is installed (other models continue to work)"
         setup_netcdf_environment || true
 
+        # Check the system build dependencies before anything is cloned or
+        # compiled. Under --paper-repro this is fatal: all 13 binaries are
+        # required, so it is better to stop here than to fail an hour into the
+        # build. Otherwise it warns and continues — a partial toolset is still
+        # useful when the user only wants the Python side.
+        if [[ "${SYMFLUENCE_PAPER_REPRO:-}" == "1" ]]; then
+            check_system_build_deps true || exit 1
+        else
+            check_system_build_deps false || true
+        fi
+
         # Generate requirements.txt from pyproject.toml (source of truth)
         local req_file="${symfluence_dir}/requirements.txt"
         local pyproj_path="${symfluence_dir}/pyproject.toml"
+        # Path handed to the inline Python below; must be a native path on
+        # Windows because it is embedded in a Python string and bypasses
+        # MSYS argument conversion.
+        local req_file_py="$req_file"
         if [[ "$PLATFORM" == "windows" ]]; then
             # Use cygpath -m (mixed mode) for forward slashes that Python handles safely.
             # cygpath -w produces backslashes that Python interprets as escape sequences
             # (e.g. \a → bell char, \n → newline).
             pyproj_path=$(cygpath -m "$pyproj_path")
+            req_file_py=$(cygpath -m "$req_file")
         fi
 
         if [[ -f "${symfluence_dir}/pyproject.toml" ]]; then
@@ -1620,7 +1788,7 @@ deps = data.get('project', {}).get('dependencies', [])
 if deps:
     lines = ['# Auto-generated from pyproject.toml', '']
     lines.extend(deps)
-    with open('${req_file}', 'w') as out:
+    with open('${req_file_py}', 'w') as out:
         out.write('\n'.join(lines) + '\n')
     print(f'Generated {len(deps)} dependencies')
 else:
@@ -1685,14 +1853,78 @@ else:
         python -m pip install "rich>=13.0.0" --quiet || true
         print_success "SYMFLUENCE package installed"
 
+        # JupyterLab + ipykernel (the [notebook] extra) so that
+        # `symfluence example launch` works straight after bootstrap, as
+        # examples/README.md promises. Install only the extra's own packages:
+        # `pip install -e ".[notebook]"` would re-resolve the core deps that
+        # requirements.txt has already pinned.
+        print_info "Installing JupyterLab for the example notebooks..."
+        local -a notebook_reqs=()
+        local req
+        while IFS= read -r req; do
+            req=${req%$'\r'}
+            [[ -n "$req" ]] && notebook_reqs+=("$req")
+        done < <(python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml', 'rb'))['project']['optional-dependencies']['notebook']))" 2>/dev/null || true)
+        if (( ${#notebook_reqs[@]} )) && python -m pip install "${notebook_reqs[@]}" --quiet; then
+            print_success "JupyterLab installed"
+        else
+            print_warning "JupyterLab install failed; 'symfluence example launch' needs it."
+            print_info  "  Retry with: python -m pip install -e \".[notebook]\""
+        fi
+
+        # The paper ensemble needs the optional model stacks: the JAX
+        # re-implementations (HBV*, SACSMA*, XAJ*, HECHMS*, TOPMODEL*) and the
+        # differentiable-calibration experiments come from [jax], the LSTM
+        # member from [ml]. These are extras, so the editable --no-deps install
+        # above does not bring them in and the failure only shows up as a
+        # ModuleNotFoundError partway through an experiment.
+        if [[ "${SYMFLUENCE_PAPER_REPRO:-}" == "1" ]]; then
+            print_info "Installing paper model stacks (jax + ml extras)..."
+            local extras_constraints
+            extras_constraints=$(mktemp -t symfluence-extras-constraints.XXXXXX)
+            cat > "$extras_constraints" << 'EOF'
+pandas>=2.0.0,<3.0.0
+pint-pandas<0.8
+EOF
+            python -m pip install -c "$extras_constraints" -e ".[jax,ml]" || {
+                rm -f "$extras_constraints"
+                print_error "Failed to install the [jax,ml] extras the paper experiments need"
+                exit 1
+            }
+            rm -f "$extras_constraints"
+            print_success "Paper model stacks installed"
+        fi
+
         # MESH model support: hydrant (CH-Earth) + meshflow.
         # hydrant must be installed BEFORE meshflow to prevent pip resolving
         # "hydrant" to the wrong PyPI package (an unrelated Kinesis Firehose tool).
+        # Output goes to a log so a failure is diagnosable, not swallowed.
         print_info "Installing MESH model dependencies (hydrant + meshflow)..."
-        $python_cmd -m pip install "hydrant @ git+https://github.com/kasra-keshavarz/hydrant.git" --quiet 2>/dev/null && \
-        $python_cmd -m pip install "meshflow @ git+https://github.com/CH-Earth/meshflow.git@main" --quiet 2>/dev/null && \
-            print_success "MESH dependencies installed" || \
+        local mesh_log
+        mesh_log=$(mktemp -t symfluence-mesh-deps.XXXXXX)
+        # meshflow declares an unbounded pandas>=1.4.0 and pint-pandas>=0.7.1.
+        # pint-pandas 0.8 requires pandas>=3, so an unconstrained install pulls
+        # pandas 3 and breaks SYMFLUENCE's own pandas>=2.0,<3.0 pin — quietly,
+        # because it is a separate pip invocation that never re-checks the
+        # already-installed package. Constrain both explicitly.
+        local mesh_constraints
+        mesh_constraints=$(mktemp -t symfluence-mesh-constraints.XXXXXX)
+        cat > "$mesh_constraints" << 'EOF'
+pandas>=2.0.0,<3.0.0
+pint-pandas<0.8
+EOF
+        # Use the *active* interpreter (venv/conda), not $python_cmd — an
+        # absolute SYMFLUENCE_PYTHON would install these into the base Python.
+        if python -m pip install -c "$mesh_constraints" "hydrant @ git+https://github.com/kasra-keshavarz/hydrant.git" >"$mesh_log" 2>&1 && \
+           python -m pip install -c "$mesh_constraints" "meshflow @ git+https://github.com/CH-Earth/meshflow.git@main" >>"$mesh_log" 2>&1; then
+            print_success "MESH dependencies installed"
+            rm -f "$mesh_log" "$mesh_constraints"
+        else
+            rm -f "$mesh_constraints"
             print_warning "MESH dependency installation failed (MESH model will be unavailable)"
+            print_info "Last lines of the install log (full log: ${mesh_log}):"
+            tail -n 15 "$mesh_log" | sed 's/^/    /'
+        fi
 
         fi  # end of non-pixi (venv/conda) path
 
@@ -1787,15 +2019,39 @@ else:
             _lock_hpc_compilers
         fi
 
-        print_info "Installing external tools..."
-        "$venv_cli" binary install || {
-            print_error "External tools installation failed"
-            exit 1
-        }
+        if [[ "${SYMFLUENCE_PAPER_REPRO:-}" == "1" ]]; then
+            print_info "Installing the Paper 3 binaries (13 tools, RHESSys patched)..."
+            "$venv_cli" binary install --paper-repro || {
+                print_error "External tools installation failed"
+                exit 1
+            }
+        else
+            # Not all-or-nothing: a single tool failing to compile must not
+            # discard an otherwise complete environment. (--paper-repro above
+            # stays strict — a reproducibility bundle is all-or-nothing.)
+            print_info "Installing external tools..."
+            if ! "$venv_cli" binary install; then
+                print_warning "Some external tools failed to build."
+                print_info "The Python environment is installed and usable. Inspect and retry with:"
+                print_info "  symfluence binary doctor"
+                print_info "  symfluence binary install <tool>"
+            fi
+        fi
         print_info "Validating installation..."
-        "$venv_cli" binary validate || {
-            print_error "Binary validation failed"
-            exit 1
+        # Under --paper-repro pass the flag through: several of the 13 paper
+        # tools are marked optional, and a plain validate skips optional tools
+        # that are missing — which would let a partial bundle validate clean.
+        local validate_args=()
+        if [[ "${SYMFLUENCE_PAPER_REPRO:-}" == "1" ]]; then
+            validate_args+=(--paper-repro)
+        fi
+        "$venv_cli" binary validate "${validate_args[@]}" || {
+            if [[ "${SYMFLUENCE_PAPER_REPRO:-}" == "1" ]]; then
+                # A reproducibility bundle must validate completely.
+                print_error "Binary validation failed"
+                exit 1
+            fi
+            print_warning "Some binaries failed validation; retry individually with: symfluence binary install <tool>"
         }
 
         print_header "Done"
@@ -1816,12 +2072,11 @@ else:
     local symfluence_cli=""
 
     if symfluence_cli=$(find_cli_candidate "${symfluence_dir}/venv/${VENV_BIN}/symfluence"); then
-        print_info "Using venv CLI: ${symfluence_cli}"
+        :
     elif symfluence_cli=$(find_cli_candidate "${symfluence_dir}/.venv/${VENV_BIN}/symfluence"); then
-        print_info "Using .venv CLI: ${symfluence_cli}"
+        :
     elif command -v symfluence >/dev/null 2>&1; then
         symfluence_cli="$(command -v symfluence)"
-        print_info "Using system CLI: ${symfluence_cli}"
     fi
 
     if [[ -z "$symfluence_cli" ]]; then
@@ -1830,22 +2085,9 @@ else:
         exit 1
     fi
 
-    # Change to SYMFLUENCE directory
-    if [[ "$symfluence_dir" != "." && -d "$symfluence_dir" ]]; then
-        cd "$symfluence_dir" || {
-            print_error "Failed to change to directory: $symfluence_dir"
-            exit 1
-        }
-        print_info "Changed directory to: $(pwd)"
-    fi
-
-    # Debug output
-    print_info "Launching SYMFLUENCE..."
-    print_info "  CLI: ${symfluence_cli}"
-    print_info "  Args: $*"
-    print_info "  Working dir: $(pwd)"
-
-    # Execute (replace current process with CLI)
+    # Launch from the caller's working directory: relative paths (e.g.
+    # `--config ./my.yaml`) must resolve where the user ran the command,
+    # not against the repo root. A clean launch is silent, like any binary.
     exec "$symfluence_cli" "$@"
 }
 

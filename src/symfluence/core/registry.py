@@ -16,6 +16,9 @@ Design choices
 * **Always stores classes** — the caller instantiates.
 * **Metadata per entry** — handles ``runner_method`` and future extensibility.
 * **Lazy imports** — native ``add_lazy`` for the BMI-registry pattern.
+* **Declared side-effect modules** — ``add_module()`` records a module whose
+  *import* performs the registration (decorator-style), so a package can
+  declare "my presets live here" without the framework globbing a source tree.
 * **Aliases** — native ``alias()`` for the delineation-registry pattern.
 * **Advisory protocol validation** — ``warnings.warn`` on registration when
   a class doesn't match the declared protocol; never blocks.
@@ -35,6 +38,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Sequence,
     Tuple,
     Type,
     TypeVar,
@@ -64,18 +68,20 @@ class _LazyEntry:
             # Fall back to importing the full dotted path as a module.
             attr = importlib.import_module(self.import_path)
 
-        # If the resolved attribute is a sub-module (e.g. build_instructions_module
-        # pointed to "pkg.build_instructions" rather than "pkg.build_instructions.func"),
-        # search inside it for a single callable provider and invoke it.
         if isinstance(attr, types.ModuleType):
-            for obj in vars(attr).values():
-                if callable(obj) and not isinstance(obj, type):
-                    try:
-                        result = obj()
-                        if isinstance(result, dict):
-                            return result
-                    except Exception:  # noqa: BLE001
-                        continue
+            # A module is not a registry value. This used to fall back to
+            # calling every module-level callable with no arguments, swallowing
+            # exceptions, and returning the first result that happened to be a
+            # dict -- so an unrelated helper returning a dict would silently
+            # become the registered entry, and a module with no such callable
+            # was cached as the value itself. Modules whose *import* performs
+            # the registration belong in add_module()/load_modules(), which is
+            # what build_instructions (the only user of that fallback) now uses.
+            raise TypeError(
+                f"{self.import_path!r} resolves to a module, not a registry "
+                f"value. If importing it performs the registration, declare it "
+                f"with add_module() instead of add_lazy()."
+            )
         return attr
 
 
@@ -112,6 +118,9 @@ class Registry(Generic[T]):
         self._meta: Dict[str, Dict[str, Any]] = {}  # key -> metadata dict
         self._aliases: Dict[str, str] = {}        # alias_key -> canonical_key
         self._frozen = False
+        self._seeder: Optional[Callable[[], None]] = None  # deferred population hook
+        self._modules: List[str] = []             # declared side-effect modules
+        self._loaded_modules: set[str] = set()    # already imported by load_modules()
 
     # ------------------------------------------------------------------
     # Registration
@@ -163,6 +172,51 @@ class Registry(Generic[T]):
         if meta:
             self._meta[nkey] = meta
 
+    def add_module(self, module_path: str) -> None:
+        """Declare a module whose *import* registers entries in this registry.
+
+        Some components register themselves as a decorator side effect when a
+        per-package submodule is imported (``@R.presets.add('fuse-basic')`` in
+        ``<pkg>.init_preset``).  The registry cannot see them until something
+        imports that module, and the framework must not go looking for it on
+        disk — that is a filesystem dependency on a package that may live in a
+        separate distribution (or not be installed at all).
+
+        Instead the owning package *declares* the module here, and the
+        consumer drains the declarations with :meth:`load_modules`.
+
+        Declarations are idempotent; importing happens at most once per
+        module path.
+        """
+        self._check_frozen()
+        if module_path not in self._modules:
+            self._modules.append(module_path)
+
+    def declared_modules(self) -> Tuple[str, ...]:
+        """Return the module paths declared via :meth:`add_module`."""
+        return tuple(self._modules)
+
+    def load_modules(self) -> None:
+        """Import every declared module not yet imported, for its side effects.
+
+        Deliberately *not* wired into read access (``get``/``keys``/...): a
+        consumer opts in by calling this, which keeps the set of entries a
+        plain registry read returns exactly what it returns today.  Modules
+        that cannot be imported are skipped with a debug log, matching the
+        tolerance the per-consumer import loops had.
+        """
+        self._ensure_seeded()
+        for module_path in list(self._modules):
+            if module_path in self._loaded_modules:
+                continue
+            self._loaded_modules.add(module_path)
+            try:
+                importlib.import_module(module_path)
+            except ImportError:
+                logger.debug(
+                    "%s: declared module %r is not importable", self._name, module_path
+                )
+
     def alias(self, alias_key: str, canonical_key: str) -> None:
         """Create *alias_key* as an alias for *canonical_key*.
 
@@ -178,8 +232,26 @@ class Registry(Generic[T]):
     # Lookup
     # ------------------------------------------------------------------
 
+    def set_seeder(self, seeder: Callable[[], None]) -> None:
+        """Install a deferred population hook, invoked on first read access.
+
+        Lets startup code declare *how* to populate a registry without paying
+        the import cost until something actually reads it (e.g. the metrics
+        registry pulls the evaluation stack, which ``--version`` never needs).
+        """
+        self._check_frozen()
+        self._seeder = seeder
+
+    def _ensure_seeded(self) -> None:
+        if self._seeder is not None:
+            # Clear before running so a seeder that reads the registry
+            # cannot recurse.
+            seeder, self._seeder = self._seeder, None
+            seeder()
+
     def get(self, key: str, default: Optional[T] = None) -> Optional[T]:
         """Return the registered value for *key*, or *default* on miss."""
+        self._ensure_seeded()
         nkey = self._resolve_alias(self._normalize(key))
         entry = self._entries.get(nkey)
         if entry is None:
@@ -188,6 +260,7 @@ class Registry(Generic[T]):
 
     def __getitem__(self, key: str) -> T:
         """Return the registered value for *key*; raise ``KeyError`` on miss."""
+        self._ensure_seeded()
         nkey = self._resolve_alias(self._normalize(key))
         entry = self._entries.get(nkey)
         if entry is None:
@@ -198,12 +271,14 @@ class Registry(Generic[T]):
             )
         return self._unwrap(nkey, entry)
 
-    def __contains__(self, key: str) -> bool:  # noqa: D105
+    def __contains__(self, key: str) -> bool:
+        self._ensure_seeded()
         nkey = self._resolve_alias(self._normalize(key))
         return nkey in self._entries
 
     def meta(self, key: str) -> Dict[str, Any]:
         """Return the metadata dict for *key* (empty dict if none)."""
+        self._ensure_seeded()
         nkey = self._resolve_alias(self._normalize(key))
         return self._meta.get(nkey, {})
 
@@ -213,22 +288,26 @@ class Registry(Generic[T]):
 
     def keys(self) -> List[str]:
         """Return sorted list of canonical (non-alias) keys."""
+        self._ensure_seeded()
         return sorted(self._entries.keys())
 
     def items(self) -> List[Tuple[str, T]]:
         """Return sorted list of ``(key, value)`` pairs, resolving lazy entries."""
+        self._ensure_seeded()
         return [(k, self._unwrap(k, v)) for k, v in sorted(self._entries.items())]
 
-    def __len__(self) -> int:  # noqa: D105
+    def __len__(self) -> int:
+        self._ensure_seeded()
         return len(self._entries)
 
-    def __iter__(self) -> Iterator[str]:  # noqa: D105
+    def __iter__(self) -> Iterator[str]:
+        self._ensure_seeded()
         return iter(sorted(self._entries.keys()))
 
-    def __repr__(self) -> str:  # noqa: D105
+    def __repr__(self) -> str:
         return f"<Registry {self._name!r} ({len(self)} entries)>"
 
-    def __bool__(self) -> bool:  # noqa: D105
+    def __bool__(self) -> bool:
         return True  # a Registry instance is always truthy
 
     def summary(self) -> Dict[str, Any]:
@@ -254,6 +333,9 @@ class Registry(Generic[T]):
 
     def freeze(self) -> None:
         """Prevent further mutations (advisory; for post-bootstrap safety)."""
+        # Run any pending seeder first — a frozen registry can no longer
+        # accept the seeder's registrations.
+        self._ensure_seeded()
         self._frozen = True
 
     def remove(self, key: str) -> None:
@@ -276,7 +358,13 @@ class Registry(Generic[T]):
             self._meta[nkey] = meta
 
     def _resolve_alias(self, nkey: str) -> str:
-        """Follow one level of aliasing."""
+        """Follow one level of aliasing.
+
+        A real registration always wins over an alias of the same name,
+        whichever was declared first.
+        """
+        if nkey in self._entries:
+            return nkey
         return self._aliases.get(nkey, nkey)
 
     def _unwrap(self, nkey: str, entry: Any) -> T:
@@ -338,6 +426,21 @@ class Registry(Generic[T]):
 # model_manifest() — declarative per-model registration
 # ======================================================================
 
+#: Models whose calibration is internal training rather than an external
+#: parameter search, declared via ``model_manifest(self_training=True)``.
+#: Owned by the declaring package: core cannot know which models an installed
+#: plugin trains internally, and the hardcoded list this replaced could only
+#: ever describe the in-tree suite.
+_SELF_TRAINING_MODELS: set[str] = set()
+
+
+def self_training_models() -> frozenset[str]:
+    """Canonical keys of models that train internally during the run step."""
+    from symfluence.core._bootstrap import ensure_plugins_loaded
+
+    ensure_plugins_loaded()
+    return frozenset(_SELF_TRAINING_MODELS)
+
 
 def model_manifest(
     model_name: str,
@@ -361,7 +464,11 @@ def model_manifest(
     koopman_analyzer: Optional[Type] = None,
     plotter: Optional[Type] = None,
     forcing_adapter: Optional[Type] = None,
+    forcing_adapter_module: Optional[str] = None,
+    init_preset_module: Optional[str] = None,
     build_instructions_module: Optional[str] = None,
+    aliases: Optional[Sequence[str]] = None,
+    self_training: bool = False,
 ) -> None:
     """Declaratively register all components for a single model.
 
@@ -389,9 +496,34 @@ def model_manifest(
         Plotter class.
     forcing_adapter : type, optional
         Forcing adapter class.
+    forcing_adapter_module : str, optional
+        Dotted import path to a module whose import registers this model's
+        forcing adapter (``@R.forcing_adapters.add(...)``).  Declared into
+        ``R.forcing_adapters`` via ``add_module``; imported when a consumer
+        drains the declarations.  Use this *instead of* ``forcing_adapter``
+        when the adapter class pulls heavy dependencies that must not load at
+        plugin-discovery time.
+    init_preset_module : str, optional
+        Dotted import path to a module whose import registers this model's
+        ``symfluence init`` presets (``@R.presets.add(...)``).  Declared into
+        ``R.presets`` via ``add_module``.
     build_instructions_module : str, optional
         Dotted import path to the build instructions module — will be
         registered as a lazy import in ``R.build_instructions``.
+    aliases : sequence of str, optional
+        Alternate spellings that should resolve to *model_name* across every
+        component registry — hyphenated forms (``"HEC-HMS"`` for ``HECHMS``),
+        short names (``"RHESS"`` for ``RHESSYS``), or a legacy key. Declaring
+        them here keeps the mapping with the package that owns the canonical
+        name; core previously carried a hardcoded table it could not know was
+        complete.
+    self_training : bool, default False
+        True for models whose "calibration" is internal training during the run
+        step (gradient descent) rather than an external DDS/PSO parameter
+        search. They register no optimizer or worker and have no calibrated
+        parameters, so the calibration and sensitivity-analysis paths skip them
+        instead of reporting a failure. Read back via
+        ``SupportedModels.SELF_TRAINING``.
     """
     # Deferred import to avoid circular dependency at module-parse time.
     from symfluence.core.registries import Registries as R
@@ -413,6 +545,13 @@ def model_manifest(
             config_schema = config_adapter(model_name).get_config_schema()
         except (TypeError, AttributeError, ValueError, RuntimeError, ImportError):
             config_schema = None
+    elif config_schema is not None and config_adapter is None:
+        # Auto-synthesize an AutoGeneratedConfigAdapter so models and plugins
+        # with a Pydantic schema don't need a boilerplate config.py wrapper.
+        from symfluence.core.modeling.base.base_config import AutoGeneratedConfigAdapter
+        config_adapter = AutoGeneratedConfigAdapter.for_schema(
+            model_name, config_schema, validator=config_validator
+        )
 
     _pairs: list[tuple[Registry, str, Any, Dict[str, Any]]] = [
         (R.preprocessors,          model_name, preprocessor,          {}),
@@ -439,5 +578,41 @@ def model_manifest(
         if value is not None:
             registry.add(key, value, **meta)
 
+    # Capability modules: the model declares *where* a decorator-registered
+    # capability lives; the framework imports it only when a consumer asks.
+    if forcing_adapter_module is not None:
+        R.forcing_adapters.add_module(forcing_adapter_module)
+
+    if init_preset_module is not None:
+        R.presets.add_module(init_preset_module)
+
     if build_instructions_module is not None:
-        R.build_instructions.add_lazy(model_name, build_instructions_module)
+        # Declared, not lazily keyed. Every build-instructions module registers
+        # itself with @R.build_instructions.add('<tool>'), so importing it is
+        # what produces the entry -- and the tool name is not always the model
+        # name. Keying a lazy sentinel under model_name instead used to collide
+        # with the decorator's entry on the same (lower-cased) key, and resolving
+        # that sentinel invoked a heuristic that called every module-level
+        # callable until one returned a dict.
+        R.build_instructions.add_module(build_instructions_module)
+
+    # Alternate spellings resolve to the canonical key in the five registries a
+    # model is looked up BY NAME in -- not in all eighteen a manifest populates,
+    # so e.g. R.result_extractors and R.config_schemas are reachable only under
+    # the canonical key. That matches what core/_bootstrap did before aliases
+    # became declarable; widening it is a deliberate change, not a tidy-up.
+    # Aliases resolve lazily at lookup time, so declaring one before the
+    # canonical registration is fine.
+    #
+    # No "is the alias already a real key?" check here: real registrations
+    # take precedence at lookup (Registry._resolve_alias), regardless of
+    # order. Checking via registry.keys() at registration time forced the
+    # lazy optimizer/worker seeders, which imported every model's calibration
+    # stack (and GR's embedded R) on every `import symfluence`.
+    for alias in aliases or ():
+        for registry in (R.runners, R.preprocessors, R.postprocessors,
+                         R.optimizers, R.workers):
+            registry.alias(alias, model_name)
+
+    if self_training:
+        _SELF_TRAINING_MODELS.add(model_name.upper())

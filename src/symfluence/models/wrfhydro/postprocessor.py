@@ -15,9 +15,8 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+from symfluence.core.modeling.base import StandardModelPostProcessor
 from symfluence.core.registries import R
-
-from ..base import StandardModelPostProcessor
 
 
 @R.postprocessors.add('WRFHYDRO')
@@ -49,14 +48,14 @@ class WRFHydroPostProcessor(StandardModelPostProcessor):
 
     def _setup_model_specific_paths(self) -> None:
         """Set up WRF-Hydro-specific paths."""
-        self.wrfhydro_output_dir = self.project_dir / 'simulations' / self.experiment_id / 'WRFHYDRO'
+        self.wrfhydro_output_dir = self.get_simulation_dir('WRFHYDRO')
         catchment_file = self._get_catchment_file_path()
         self.catchment_path = catchment_file.parent
         self.catchment_name = catchment_file.name
 
     def _get_output_dir(self) -> Path:
         """WRF-Hydro outputs to standard simulation directory."""
-        return self.project_dir / 'simulations' / self.experiment_id / 'WRFHYDRO'
+        return self.get_simulation_dir('WRFHYDRO')
 
     def extract_streamflow(self) -> Optional[Path]:
         """
@@ -153,12 +152,18 @@ class WRFHydroPostProcessor(StandardModelPostProcessor):
         """
         import netCDF4
 
-        catchment_area_km2 = self._get_config_value(
-            lambda: self.config.model.wrfhydro.catchment_area_km2,
-            default=2210.0,
-            dict_key='CATCHMENT_AREA_KM2'
+        from symfluence.core.metrics.streamflow_metrics import require_catchment_area_km2
+        catchment_area_km2 = require_catchment_area_km2(
+            self.config_dict, self.project_dir, self.domain_name,
+            configured_km2=self._get_config_value(
+                lambda: None, default=None, dict_key='CATCHMENT_AREA_KM2',
+            ) or self._get_config_value(
+                lambda: self.config.domain.catchment_area,
+                default=None,
+                dict_key='CATCHMENT_AREA',
+            ),
         )
-        area_m2 = float(catchment_area_km2) * 1e6
+        area_m2 = catchment_area_km2 * 1e6
 
         timestamps = []
         accum_values = []

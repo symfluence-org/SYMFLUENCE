@@ -15,11 +15,43 @@ The upstream GSFLOW Makefiles have several issues that require patching:
   4. Incomplete .mod dependency lists for some .o targets
 
 Repository: https://github.com/rniswon/gsflow_v2
+
+``symfluence binary install gsflow --patched`` additionally checks out the
+pinned upstream commit and applies the SYMFLUENCE glacier conservation patch
+(``patches/gsflow240_glacier_conservation.patch``, see ``patches/README.md``).
 """
 from __future__ import annotations
 
-from symfluence.cli.services import get_common_build_environment
+from pathlib import Path
+
+from symfluence.core.build import get_common_build_environment
 from symfluence.core.registries import R
+
+# Upstream gsflow_v2 commit the glacier conservation patch was written and
+# tested against. `--patched` builds check it out so the patch applies exactly.
+GLACIER_PATCH_BASE = 'cd71e820152c643a8dc6163639c2992ea225a4f2'
+GLACIER_PATCH = Path(__file__).with_name('patches') / 'gsflow240_glacier_conservation.patch'
+
+
+def _glacier_patch_command() -> str:
+    """Shell step applying the glacier conservation patch when --patched is set.
+
+    A no-op for ordinary installs, which keep building the configured branch.
+    """
+    patch = GLACIER_PATCH.as_posix()  # forward slashes also work for MSYS bash/git on Windows
+    return f'''set -e
+if [ "${{SYMFLUENCE_PATCHED:-0}}" = "1" ]; then
+    echo "Applying SYMFLUENCE glacier conservation patch (base {GLACIER_PATCH_BASE[:8]})"
+    if ! git cat-file -e "{GLACIER_PATCH_BASE}^{{commit}}" 2>/dev/null; then
+        git fetch --depth 1 origin "{GLACIER_PATCH_BASE}"
+    fi
+    git checkout -q "{GLACIER_PATCH_BASE}"
+    git apply --check "{patch}"
+    git apply "{patch}"
+    mkdir -p bin
+    cp "{patch}" bin/applied_glacier_conservation.patch
+fi
+'''
 
 
 @R.build_instructions.add('gsflow')
@@ -38,6 +70,7 @@ def get_gsflow_build_instructions():
         'install_dir': 'gsflow',
         'build_commands': [
             common_env,
+            _glacier_patch_command(),
             r'''
 set -e
 
@@ -158,6 +191,29 @@ def patch_gsflow_makefile(txt):
 def patch_prms_makefile(txt):
     # Fix 1: Remove $(GSFLOWDIR)/xxx.mod file-path prerequisites
     txt = re.sub(r'^(\S+\.mod):\s+\$\(GSFLOWDIR\)/\S+', r'\1:', txt, flags=re.MULTILINE)
+
+    # Fix 5: water_balance.f90 USEs PRMS_SEGMENT_TO_HRU, but upstream's
+    # water_balance.o rule predates that module and the object list compiles
+    # water_balance.o before segment_to_hru.o. Add the prerequisite and a
+    # .mod rule so make builds segment_to_hru first.
+    if 'prms_segment_to_hru.mod' not in txt:
+        txt = txt.replace(
+            'water_balance.o: water_balance.f90',
+            'water_balance.o: water_balance.f90 prms_segment_to_hru.mod'
+        )
+        txt = txt.replace(
+            'segment_to_hru.o: segment_to_hru.f90',
+            'prms_segment_to_hru.mod: segment_to_hru.o\n\n'
+            'segment_to_hru.o: segment_to_hru.f90'
+        )
+
+    # Fix 6: the glacier conservation patch makes srunoff.f90 USE PRMS_GLACR
+    # (coupled glacr_flow), so glacr_melt must compile first. Harmless unpatched.
+    if 'srunoff.o: srunoff.f90 prms_glacr.mod' not in txt:
+        txt = txt.replace(
+            'srunoff.o: srunoff.f90 prms_module.mod',
+            'srunoff.o: srunoff.f90 prms_glacr.mod prms_module.mod'
+        )
 
     # Fix 4: Add missing gsfmodflow.mod dependency to nhru_summary.o
     if 'nhru_summary.o:' in txt and 'gsfmodflow.mod' not in txt.split('nhru_summary.o:')[1].split('\n')[0]:

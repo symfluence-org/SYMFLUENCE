@@ -8,8 +8,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from symfluence.cli.commands.base import DEFAULT_CONFIG_PATH, BaseCommand
+from symfluence.cli.commands.base import BaseCommand
+from symfluence.cli.defaults import DEFAULT_CONFIG_PATH
 from symfluence.cli.exit_codes import ExitCode
+from symfluence.core.exceptions import (
+    ConfigurationError,
+    ModelExecutionError,
+    SYMFLUENCEError,
+)
 
 pytestmark = [pytest.mark.unit, pytest.mark.cli, pytest.mark.quick]
 
@@ -26,7 +32,7 @@ class TestDefaultConfigPath:
         """Test default config path value when env var not set."""
         # If SYMFLUENCE_DEFAULT_CONFIG is not set, should use default
         if 'SYMFLUENCE_DEFAULT_CONFIG' not in os.environ:
-            assert DEFAULT_CONFIG_PATH == './0_config_files/config_template.yaml'
+            assert DEFAULT_CONFIG_PATH == './config.yaml'
 
 
 class TestGetConfigPath:
@@ -162,3 +168,130 @@ class TestDeprecatedMethods:
         with patch.object(BaseCommand._console, 'info') as mock_info:
             BaseCommand.print_info("Test info")
             mock_info.assert_called_once_with("Test info")
+
+
+class TestConsoleQuietMode:
+    """Test the Console quiet toggle wired to the global --quiet flag."""
+
+    @staticmethod
+    def _make_console():
+        import io
+
+        from symfluence.cli.console import Console, ConsoleConfig
+
+        stream = io.StringIO()
+        err_stream = io.StringIO()
+        console = Console(ConsoleConfig(
+            use_colors=False,
+            output_stream=stream,
+            error_stream=err_stream,
+        ))
+        return console, stream, err_stream
+
+    def test_set_quiet_suppresses_info_but_not_errors(self):
+        console, stream, err_stream = self._make_console()
+        console.set_quiet(True)
+
+        assert console.is_quiet is True
+        console.info("hidden info")
+        console.success("hidden success")
+        console.error("visible error")
+
+        assert stream.getvalue() == ""
+        assert "visible error" in err_stream.getvalue()
+
+    def test_set_quiet_can_be_disabled_again(self):
+        console, stream, _ = self._make_console()
+        console.set_quiet(True)
+        console.set_quiet(False)
+
+        assert console.is_quiet is False
+        console.info("shown again")
+        assert "shown again" in stream.getvalue()
+
+    def test_main_quiet_flag_sets_global_console_quiet(self):
+        """cli.main() flips the global console into quiet mode for --quiet."""
+        from symfluence.cli import main
+        from symfluence.cli.console import get_console
+
+        console = get_console()
+        original = console.is_quiet
+        try:
+            with patch(
+                'symfluence.cli.commands.workflow_commands.WorkflowCommands.list_steps',
+                return_value=0,
+            ), patch('sys.argv', ['symfluence', '--quiet', 'workflow', 'list-steps']):
+                main()
+            assert console.is_quiet is True
+        finally:
+            console.set_quiet(original)
+
+    def test_entry_point_quiet_flag_sets_global_console_quiet(self):
+        """main_cli.main() — the installed `symfluence` entry point — must
+        apply --quiet too, not just symfluence.cli.main()."""
+        from symfluence.cli.console import get_console
+        from symfluence.main_cli import main as entry_main
+
+        console = get_console()
+        original = console.is_quiet
+        try:
+            with patch(
+                'symfluence.cli.commands.workflow_commands.WorkflowCommands.list_steps',
+                return_value=0,
+            ), patch('sys.argv', ['symfluence', '--quiet', 'workflow', 'list-steps']):
+                entry_main()
+            assert console.is_quiet is True
+        finally:
+            console.set_quiet(original)
+
+
+class TestExceptionHandlerFactory:
+    """cli_exception_handler and the profiling variant share one exception table."""
+
+    @pytest.mark.parametrize("exc,code", [
+        (ConfigurationError("c"), 3),
+        (ModelExecutionError("m"), 14),
+        (FileNotFoundError("f"), 5),
+        (PermissionError("p"), 10),
+        (ImportError("i"), 12),
+        (ValueError("v"), 4),
+        (OSError("o"), 1),
+        (SYMFLUENCEError("s"), 1),
+    ])
+    @pytest.mark.parametrize("profiling", [False, True])
+    def test_same_exit_codes(self, exc, code, profiling):
+        from symfluence.cli.commands.base import (
+            cli_exception_handler,
+            cli_exception_handler_with_profiling,
+        )
+
+        deco = cli_exception_handler_with_profiling if profiling else cli_exception_handler
+
+        @deco
+        def cmd(args):
+            raise exc
+
+        assert cmd(Namespace(debug=False, profile=False)) == code
+
+    def test_profiling_finalized_on_error(self):
+        from symfluence.cli.commands import base
+
+        @base.cli_exception_handler_with_profiling
+        def cmd(args):
+            raise ValueError("x")
+
+        with patch.object(base, '_setup_profiling', return_value=("p", "s")) as setup, \
+             patch.object(base, '_finalize_profiling') as finalize:
+            assert cmd(Namespace(debug=False, profile=True)) == 4
+        setup.assert_called_once()
+        finalize.assert_called_once()
+
+    def test_unhandled_exception_propagates(self):
+        from symfluence.cli.commands.base import cli_exception_handler
+
+        @cli_exception_handler
+        def cmd(args):
+            raise KeyError("k")
+
+        with pytest.raises(KeyError):
+            cmd(Namespace(debug=False))

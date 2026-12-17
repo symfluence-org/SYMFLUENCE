@@ -17,8 +17,8 @@ import numpy as np
 import pandas as pd
 
 from symfluence.core.registries import R
-from symfluence.reporting.core.base_plotter import BasePlotter
-from symfluence.reporting.core.plot_utils import (
+from symfluence.core.reporting.base_plotter import BasePlotter
+from symfluence.core.reporting.plot_utils import (
     calculate_flow_duration_curve,
     calculate_metrics,
 )
@@ -117,7 +117,6 @@ class TRoutePlotter(BasePlotter):
 
         output_dir_cfg = self._get_config_value(
             lambda: self.config.model.troute.experiment_output,
-            default='default',
             dict_key='EXPERIMENT_OUTPUT_TROUTE',
         )
         if output_dir_cfg != 'default':

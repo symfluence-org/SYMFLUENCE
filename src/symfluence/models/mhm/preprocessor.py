@@ -13,9 +13,10 @@ Handles preparation of mHM model inputs including:
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, List, Tuple
 
 import geopandas as gpd
 import netCDF4 as nc4
@@ -23,9 +24,11 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from symfluence.core.exceptions import ConfigurationError, FileOperationError, GeospatialError
+from symfluence.core.geometry_utils import calculate_catchment_centroid
+from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
+from symfluence.core.modeling.mixins.pet_calculator import PETCalculatorMixin
 from symfluence.core.registries import R
-from symfluence.geospatial.geometry_utils import calculate_catchment_centroid
-from symfluence.models.base.base_preprocessor import BaseModelPreProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -48,8 +51,10 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
     MODEL_NAME = "MHM"
 
-    # Grid resolution for the 2-row lumped layout.  Two cells at this
-    # size give approximately the same total area as a single 0.5° cell.
+    # Cell size (degrees) of the 2-row lumped layout when MHM_MATCH_LUMPED_AREA
+    # is False. mRM discharge is runoff x grid area, and two 0.35 deg cells
+    # are ~1914 km2 at 51N (~1336 km2 at 64N) whatever the catchment is, so
+    # the default (True) solves the cell size from the catchment area instead.
     LUMPED_CELLSIZE: float = 0.35
 
     def __init__(self, config, logger):
@@ -99,56 +104,63 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         # (the framework's geofabric engine), consistent with delineation.
         self.distributed_morph = bool(self._get_config_value(
             lambda: self.config.model.mhm.distributed_morph,
-            default=False, dict_key='MHM_DISTRIBUTED'))
-        self.grid_res = float(self._get_config_value(
-            lambda: self.config.model.mhm.grid_res,
-            default=0.02, dict_key='MHM_GRID_RES'))   # degrees (~2 km lat)
+            dict_key='MHM_DISTRIBUTED',
+        ))
+        self.grid_res = float(self._get_config_value(lambda: self.config.model.mhm.grid_res, dict_key='MHM_GRID_RES'))   # degrees (~2 km lat)
+        if not self.distributed_morph:
+            self._set_lumped_cellsize()
         self._dist_grid = None  # cache of distributed-grid arrays/metadata
         if self.distributed_morph:
             logger.info(f"mHM distributed morphology ON (grid res {self.grid_res} deg, TauDEM flow)")
 
-    def _taudem_dir(self) -> str:
-        """Resolve a *working* TauDEM binary directory.
+    @staticmethod
+    def _lumped_grid_area_m2(cellsize: float, lat: float) -> float:
+        """Area (m2) of the 2-row lumped grid whose upper cell is centred on
+        ``lat``. Same two-cell spherical calculation as mo_common_grid.f90."""
+        metres_per_degree = 6371228.0 * np.pi / 180.0
+        return float((cellsize * metres_per_degree) ** 2 * (
+            np.cos(np.radians(lat)) + np.cos(np.radians(lat - cellsize))))
 
-        The flow network is built in-process with pyflwdir, so this is only a
-        documented fallback for callers that want TauDEM. Multiple installs can
-        coexist (e.g. a per-domain copy with broken shared libraries alongside a
-        good shared install), so candidate locations are validated by checking
-        that ``d8flowdir`` exists and actually loads (a copy with missing dylibs
-        exits 127). The configured TAUDEM_DIR wins if set; otherwise the first
-        runnable candidate is returned, falling back to the framework default.
+    @classmethod
+    def _solve_lumped_cellsize(cls, area_m2: float, lat: float) -> float:
+        """Cell size (degrees) at which the 2-row lumped grid has ``area_m2``."""
+        from scipy.optimize import brentq
+
+        # The lower cell is centred on lat - cell; keep it short of the south
+        # pole so the bracket stays physical for southern basins.
+        lo, hi = 1e-6, min(30.0, 89.0 + lat)
+        if not np.isfinite(area_m2) or area_m2 <= 0 or not -89.0 < lat < 89.0 or hi <= lo:
+            raise ConfigurationError(
+                f"Cannot size the mHM lumped grid for area {area_m2} m2 at latitude {lat}")
+        a_lo, a_hi = cls._lumped_grid_area_m2(lo, lat), cls._lumped_grid_area_m2(hi, lat)
+        if not a_lo < area_m2 < a_hi:
+            raise ConfigurationError(
+                f"Catchment area {area_m2 / 1e6:.6g} km2 at latitude {lat:.2f} is outside "
+                f"what the 2-cell mHM lumped grid can represent "
+                f"({a_lo / 1e6:.3g} to {a_hi / 1e6:.3g} km2)")
+        return float(brentq(lambda cell: cls._lumped_grid_area_m2(cell, lat) - area_m2,
+                            lo, hi, xtol=1e-12, rtol=1e-12))
+
+    def _set_lumped_cellsize(self) -> None:
+        """Size the lumped grid so mRM's grid area equals the catchment area.
+
+        mRM turns runoff depth into discharge with the area of its own grid,
+        and nothing downstream rescales, so a grid that is not the catchment's
+        size scales every discharge value by grid area / catchment area.
+        MHM_MATCH_LUMPED_AREA=False keeps the legacy fixed 0.35 deg cells.
         """
-        import subprocess
-        td = self._get_config_value(lambda: self.config.paths.taudem_dir,
-                                    default='default', dict_key='TAUDEM_DIR')
-        if td != 'default':
-            return str(td)
-        data_dir = Path(self._get_config_value(
-            lambda: self.config.system.data_dir, dict_key='SYMFLUENCE_DATA_DIR'))
-        # Candidate install roots: per-domain data dir, its SYMFLUENCE_data
-        # parent, and the sibling code/<->data SYMFLUENCE_data layout.
-        candidates = [
-            data_dir / 'installs' / 'TauDEM' / 'bin',
-            data_dir.parent / 'installs' / 'TauDEM' / 'bin',
-        ]
-        s = str(data_dir)
-        if 'code/SYMFLUENCE_data' in s:
-            alt = Path(s.replace('code/SYMFLUENCE_data', 'data/SYMFLUENCE_data'))
-            candidates.append(alt.parent / 'installs' / 'TauDEM' / 'bin')
-            candidates.append(Path(s.split('code/SYMFLUENCE_data')[0])
-                              / 'data' / 'SYMFLUENCE_data' / 'installs' / 'TauDEM' / 'bin')
-        default = candidates[0]
-        for cand in candidates:
-            exe = cand / 'd8flowdir'
-            if not exe.exists():
-                continue
-            try:
-                rc = subprocess.run([str(exe)], capture_output=True).returncode
-            except OSError:
-                continue
-            if rc not in (126, 127):   # 127/126 => dylib/load failure
-                return str(cand)
-        return str(default)
+        props = self._get_catchment_properties()
+        if self.config.model.mhm.match_lumped_area:
+            self.LUMPED_CELLSIZE = self._solve_lumped_cellsize(props['area_m2'], props['lat'])
+            logger.info(f"mHM lumped cells matched to {props['area_m2'] / 1e6:.3f} km2 "
+                        f"(cell size {self.LUMPED_CELLSIZE:.6f} deg)")
+            return
+        grid_area = self._lumped_grid_area_m2(self.LUMPED_CELLSIZE, props['lat'])
+        logger.warning(
+            f"MHM_MATCH_LUMPED_AREA is False: the lumped mHM grid covers "
+            f"{grid_area / 1e6:.1f} km2 but the catchment is {props['area_m2'] / 1e6:.1f} km2, "
+            f"so simulated discharge is scaled by {grid_area / props['area_m2']:.3f}. "
+            f"Set MHM_MATCH_LUMPED_AREA: true (the default) to remove the mismatch.")
 
     def _build_distributed_grids(self) -> dict:
         """Build the distributed mHM grid: resample the DEM to grid_res, derive
@@ -163,9 +175,8 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         from rasterio.warp import Resampling, reproject
 
         res = self.grid_res
-        dem_path = self.project_dir / 'attributes' / 'elevation' / 'dem'
+        dem_path = self.project_attributes_dir / 'elevation' / 'dem'
         dem_files = sorted(dem_path.glob('*_elv.tif'))
-        catch = self.get_catchment_path()
 
         # 1. Resample DEM to the (geographic) grid at grid_res.
         with rasterio.open(dem_files[0]) as src:
@@ -179,19 +190,51 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
                       src_crs=src.crs, dst_transform=dst_t, dst_crs=src.crs,
                       resampling=Resampling.average, dst_nodata=-9999.0)
             crs = src.crs
-        # 2. Flow network via pyflwdir (in-process; depression-filled D8). Its
-        # 'd8' encoding IS the ESRI/mHM convention (1=E,2=SE,4=S,...,128=NE), so
-        # no remapping is needed. latlon=True uses geographic cell distances.
-        # (TauDEM produces the same network but fails in the workflow subprocess
-        # due to macOS stripping its GDAL/MPI dyld paths.)
+        # 2. Catchment mask. The river-basin polygon does not depend on the
+        # experiment id (the HRU catchment path does), so prefer it. A missing
+        # polygon is an error: falling back to the DEM extent picks whichever
+        # basin drains the most of the bounding box, not this catchment.
+        basin_shp = (self.project_dir / 'shapefiles' / 'river_basins'
+                     / f'{self.domain_name}_riverBasins_lumped.shp')
+        gdf = gpd.read_file(basin_shp if basin_shp.exists() else self._catchment_polygon_path())
+        if gdf.crs is None:
+            gdf = gdf.set_crs(epsg=4326)
+        polygon_km2 = float(gdf.to_crs(gdf.estimate_utm_crs()).area.sum() / 1e6)
+        gdf = gdf.to_crs(crs)
+        inside = ~geometry_mask(gdf.geometry, (nrow, ncol), dst_t, invert=False)
+
+        # 3. Flow network via pyflwdir (in-process; depression-filled D8),
+        # conditioned on the polygon: the DEM outside it is nodata and only the
+        # lowest edge cell is an outlet, so every polygon cell drains to one
+        # outlet. Deriving the basin from the raw coarse DEM instead loses ice
+        # divide and flat headwater cells that drain "elsewhere" at grid_res
+        # (14% of Tungnaa at 0.02 deg, mostly glacier). Masking the network
+        # after the fact would cut it and make mRM routing loop forever.
+        # pyflwdir's 'd8' encoding IS the ESRI/mHM convention
+        # (1=E,2=SE,4=S,...,128=NE); latlon=True uses geographic distances.
+        # (TauDEM produces the same network but fails in the workflow
+        # subprocess due to macOS stripping its GDAL/MPI dyld paths.)
         dem_filled = np.where(dem > -100.0, dem, np.nan).astype('float32')
-        flw = pyflwdir.from_dem(data=dem_filled, nodata=np.nan,
-                                transform=dst_t, latlon=True)
+        flw = pyflwdir.from_dem(data=np.where(inside, dem_filled, np.nan), nodata=np.nan,
+                                transform=dst_t, latlon=True, outlets='min')
         fdir = flw.to_array(ftype='d8').astype('int32')
         fdir = np.where(fdir > 0, fdir, 0)
         ad8 = flw.upstream_area(unit='cell').astype('float64')
         ad8 = np.where(ad8 < 0, 0, ad8)
-        # Slope (m/m) from the filled DEM gradient, using geographic cell sizes.
+        mask = inside & np.isfinite(dem_filled)
+        ad8m = np.where(mask, ad8, -1)
+        oi, oj = np.unravel_index(int(np.argmax(ad8m)), ad8m.shape)
+        # Polygon fragments not 8-connected to the main basin drain to their
+        # own pits; drop them, but refuse if that loses a material area.
+        draining = flw.basins(idxs=np.array([oi * ncol + oj])) > 0
+        dropped = int((mask & ~draining).sum())
+        if dropped > 0.02 * mask.sum():
+            raise GeospatialError(f"{dropped} of {int(mask.sum())} catchment cells do not drain "
+                                  "to the mHM outlet; check MHM_GRID_RES and the catchment polygon")
+        if dropped:
+            logger.info(f"mHM dropped {dropped} catchment cells disconnected from the outlet")
+        mask &= draining
+        # Slope (m/m) from the unconditioned DEM gradient, geographic cell sizes.
         latc = (b.top + b.bottom) / 2.0
         ym = res * 111320.0
         xm = res * 111320.0 * max(np.cos(np.radians(latc)), 0.1)
@@ -199,33 +242,6 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
                                       dem_filled), ym, xm)
         sd8 = np.hypot(dx, dy)
 
-        # 4. Hydrologic mask = the basin upstream of the catchment outlet.
-        # Masking by the raw polygon would cut the flow network (cells draining
-        # to masked neighbours), which makes mHM's mRM routing loop forever.
-        # Using pyflwdir's basin guarantees a single consistent drainage tree
-        # whose pit (outlet) drains off-domain. Intersect with the catchment
-        # polygon to pick which basin is ours.
-        try:
-            import geopandas as gpd
-            gdf = gpd.read_file(catch)
-            if gdf.crs is None:
-                gdf = gdf.set_crs(epsg=4326)
-            gdf = gdf.to_crs(crs)
-            inside = ~geometry_mask(gdf.geometry, (nrow, ncol), dst_t, invert=False)
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"Catchment polygon mask failed: {e}; DEM extent", exc_info=True)
-            inside = dem > -100.0
-        # Outlet candidate = highest-accumulation cell inside the polygon.
-        ad8p = np.where(inside & (dem > -100.0), ad8, -1)
-        oi, oj = np.unravel_index(int(np.argmax(ad8p)), ad8p.shape)
-        # Basin upstream of that outlet -> the consistent drainage tree.
-        basins = flw.basins(xy=([dst_t.c + dst_t.a * (oj + 0.5)],
-                                [dst_t.f + dst_t.e * (oi + 0.5)])).astype('int32')
-        mask = (basins > 0) & (dem > -100.0)
-        if mask.sum() < 3:  # fallback if pour-point basin is degenerate
-            mask = inside & (dem > -100.0) & (fdir >= 0)
-        ad8m = np.where(mask, ad8, -1)
-        oi, oj = np.unravel_index(int(np.argmax(ad8m)), ad8m.shape)
         # The outlet pit drains off-domain; give it a defined edge direction
         # so mHM sees a clear basin exit rather than a self-pointing pit.
         if fdir[oi, oj] <= 0:
@@ -242,20 +258,101 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             except Exception:  # noqa: BLE001
                 pass
             return out
-        soil = _resample_class(self.project_dir / 'attributes' / 'soilclass'
+        soil = _resample_class(self.project_attributes_dir / 'soilclass'
                                / f'domain_{self.domain_name}_soil_classes.tif')
-        land = _resample_class(self.project_dir / 'attributes' / 'landclass'
+        land = _resample_class(self.project_attributes_dir / 'landclass'
                                / f'domain_{self.domain_name}_land_classes.tif')
+        glacier_frac = np.where(mask, self._glacier_fraction_grid(nrow, ncol, dst_t, crs), 0.0)
+        min_frac = float(self._get_config_value(
+            lambda: self.config.model.mhm.glacier_min_fraction,
+            dict_key='MHM_GLACIER_MIN_FRACTION',
+        ))
+        glacier = glacier_frac >= max(min_frac, 1e-9)
 
         slope = np.clip(np.abs(sd8), 0.0001, 2.0)
         self._dist_grid = dict(
             nrow=nrow, ncol=ncol, res=res, transform=dst_t, crs=crs,
             dem=dem, fdir=fdir, facc=ad8, slope=slope, mask=mask,
-            soil=soil, land=land, outlet=(int(oi), int(oj)))
+            soil=soil, land=land, glacier=glacier, glacier_frac=glacier_frac,
+            outlet=(int(oi), int(oj)))
+        cell_km2 = (res * 111.32) ** 2 * np.cos(np.radians(
+            dst_t.f + dst_t.e * (np.arange(nrow) + 0.5)))[:, None]
+        basin_km2 = float((cell_km2 * mask).sum())
+        logger.info(f"mHM distributed basin {basin_km2:.0f} km2 vs catchment polygon "
+                    f"{polygon_km2:.0f} km2")
+        if abs(basin_km2 / polygon_km2 - 1.0) > 0.15:
+            logger.warning("mHM distributed basin area differs from the catchment "
+                           "polygon by more than 15%; check MHM_GRID_RES and the outlet")
         logger.info(f"mHM distributed grid: {nrow}x{ncol} @ {res} deg, "
                     f"{int(mask.sum())} active cells, outlet=({oi},{oj}), "
-                    f"max_acc={int(np.nanmax(ad8m))}")
+                    f"max_acc={int(np.nanmax(ad8m))}, glacier cells={int(glacier.sum())}")
+        if glacier.any():
+            logger.info(f"mHM glacier: {float((cell_km2 * glacier).sum()):.1f} km2 in glacier cells, "
+                        f"{float((cell_km2 * glacier_frac * glacier).sum()):.1f} km2 of outline within them, "
+                        f"{float((cell_km2 * glacier_frac).sum()):.1f} km2 of outline in the basin")
         return self._dist_grid
+
+    def _glacier_fraction_grid(self, nrow, ncol, transform, crs) -> np.ndarray:
+        """Glacierised fraction of each cell, from the configured glacier
+        outline.
+
+        Fractions come from rasterising the outline on a 10x finer grid and
+        block-averaging, so partially glacierised edge cells are resolved.
+        Returns all zeros when no outline is configured.
+        """
+        outline = self._get_config_value(
+            lambda: self.config.model.mhm.glacier_outline,
+            default=None, dict_key='MHM_GLACIER_OUTLINE')
+        if not outline:
+            return np.zeros((nrow, ncol))
+        from rasterio.features import rasterize
+        from rasterio.transform import Affine
+        gdf = gpd.read_file(outline)
+        if gdf.crs is None:
+            gdf = gdf.set_crs(epsg=4326)
+        gdf = gdf.to_crs(crs)
+        k = 10
+        fine_t = transform * Affine.scale(1.0 / k)
+        fine = rasterize(((g, 1) for g in gdf.geometry), out_shape=(nrow * k, ncol * k),
+                         transform=fine_t, fill=0, dtype='uint8')
+        return fine.reshape(nrow, k, ncol, k).mean(axis=(1, 3))
+
+    def _routing_case(self) -> int:
+        """MHM_ROUTING_CASE: mRM processCase(8), 1 (Muskingum) or 2 (adaptive
+        time step, constant ``streamflow_celerity``)."""
+        case = int(self._get_config_value(lambda: self.config.model.mhm.routing_case, dict_key='MHM_ROUTING_CASE'))
+        if case not in (1, 2):
+            raise ConfigurationError(f"MHM_ROUTING_CASE must be 1 or 2, got {case}")
+        return case
+
+    def _model_timestep(self) -> int:
+        """MHM_TIMESTEP, refused for a non-hourly step unless the installed mHM
+        carries the SYMFLUENCE timestep patch.
+
+        Upstream mHM picks the forcing record with ``ceil(tt / (24 h per
+        forcing step))``, i.e. it assumes ``tt`` counts hours. At a 6 h or
+        24 h step each forcing day is reused for 6 or 24 model steps and the
+        run silently consumes only the start of the forcing.
+        """
+        from .build_instructions import TIMESTEP_PATCH_MARKER
+
+        timestep = int(self._get_config_value(lambda: self.config.model.mhm.timestep, dict_key='MHM_TIMESTEP'))
+        if timestep == 1:
+            return timestep
+        install = self._get_config_value(lambda: self.config.model.mhm.install_path, dict_key='MHM_INSTALL_PATH')
+        if not install or install == 'default':
+            data_dir = Path(self._get_config_value(
+                lambda: self.config.system.data_dir, dict_key='SYMFLUENCE_DATA_DIR'))
+            install = data_dir / 'installs' / 'mhm' / 'bin'
+        install = Path(install)
+        if not any((d / TIMESTEP_PATCH_MARKER).exists()
+                   for d in (install, install / 'bin', install.parent)):
+            raise ConfigurationError(
+                f"MHM_TIMESTEP={timestep} needs the patched mHM build "
+                f"(`symfluence binary install mhm --patched`); upstream mHM misreads "
+                f"the forcing at any step other than 1 h. No {TIMESTEP_PATCH_MARKER} "
+                f"found under {install}.")
+        return timestep
 
     def run_preprocessing(self) -> bool:
         """
@@ -266,6 +363,7 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         """
         try:
             logger.info("Starting mHM preprocessing...")
+            self._model_timestep()
 
             # Create directory structure
             self._create_directory_structure()
@@ -320,46 +418,47 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         return start_date.to_pydatetime(), end_date.to_pydatetime()
 
+    def _catchment_polygon_path(self) -> Path:
+        """Catchment polygon: the experiment's HRU file when present, else the
+        experiment-independent river-basin polygon."""
+        for path in (self.get_catchment_path(),
+                     self.project_dir / 'shapefiles' / 'river_basins'
+                     / f'{self.domain_name}_riverBasins_lumped.shp'):
+            if path.exists():
+                return path
+        raise FileOperationError(
+            f"No catchment polygon for {self.domain_name}: neither "
+            f"{self.get_catchment_path()} nor the lumped river-basin shapefile exists")
+
     def _get_catchment_properties(self) -> Dict:
         """
         Get catchment properties from shapefile.
 
+        A missing polygon raises: the old placeholder (a 100 km2 basin at
+        51N, 115W) silently set the lumped cell size and coordinates.
+
         Returns:
             Dict with centroid lat/lon, area, and elevation
         """
-        try:
-            catchment_path = self.get_catchment_path()
-            if catchment_path.exists():
-                gdf = gpd.read_file(catchment_path)
+        gdf = gpd.read_file(self._catchment_polygon_path())
 
-                # Get centroid using proper CRS-aware calculation
-                lon, lat = calculate_catchment_centroid(gdf, logger=logger)
+        # Get centroid using proper CRS-aware calculation
+        lon, lat = calculate_catchment_centroid(gdf, logger=logger)
 
-                # Project to UTM for accurate area
-                utm_zone = int((lon + 180) / 6) + 1
-                utm_epsg = 32600 + utm_zone if lat >= 0 else 32700 + utm_zone
-                gdf_proj = gdf.to_crs(f"EPSG:{utm_epsg}")
-                area_m2 = gdf_proj.geometry.area.sum()
+        # Project to UTM for accurate area
+        utm_zone = int((lon + 180) / 6) + 1
+        utm_epsg = 32600 + utm_zone if lat >= 0 else 32700 + utm_zone
+        area_m2 = gdf.to_crs(f"EPSG:{utm_epsg}").geometry.area.sum()
 
-                # Get elevation if available
-                elev = float(gdf.get('elev_mean', [1000])[0]) if 'elev_mean' in gdf.columns else 1000.0
+        # Elevation is only needed by the lumped morphology (dem.asc); None
+        # here makes that consumer raise instead of using a made-up 1000 m.
+        elev = None
+        if 'elev_mean' in gdf.columns:
+            elev = float(gdf['elev_mean'].iloc[0])
+            if not np.isfinite(elev):
+                elev = None
 
-                return {
-                    'lat': lat,
-                    'lon': lon,
-                    'area_m2': area_m2,
-                    'elev': elev
-                }
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"Could not read catchment properties: {e}", exc_info=True)
-
-        # Defaults
-        return {
-            'lat': 51.0,
-            'lon': -115.0,
-            'area_m2': 1e8,
-            'elev': 1000.0
-        }
+        return {'lat': lat, 'lon': lon, 'area_m2': area_m2, 'elev': elev}
 
     def _generate_forcing_files(self) -> None:
         """
@@ -374,17 +473,40 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         start_date, end_date = self._get_simulation_dates()
 
-        # Try to load forcing data
+        # Load the real forcing. Fabricating weather when it cannot be read is
+        # never acceptable in a real run: a stray, incompatibly-shaped forcing
+        # file once made this fall back silently, and mHM then calibrated 1500
+        # iterations against a sine-wave temperature and random-exponential
+        # precipitation, reporting a plausible-looking KGE of -0.17 with no
+        # sign that the weather was fake. Let the read error propagate so the
+        # bad input is fixed, not papered over. Synthetic forcing stays
+        # available for tests behind an explicit opt-in.
+        if os.environ.get("SYMFLUENCE_MHM_ALLOW_SYNTHETIC_FORCING") != "1":
+            # Default (real) path: any read failure propagates with its full
+            # traceback. No blanket except — a bad input must be fixed, and a
+            # forcing that cannot be read must never be replaced by fabricated
+            # weather.
+            forcing_ds = self._load_forcing_data()
+            self._write_mhm_forcing(forcing_ds, start_date, end_date)
+            return
+
+        # Opt-in smoke-test path only: fall back to synthetic forcing.
         try:
             forcing_ds = self._load_forcing_data()
             self._write_mhm_forcing(forcing_ds, start_date, end_date)
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"Could not load forcing data: {e}, using synthetic", exc_info=True)
+        except Exception as e:  # noqa: BLE001 — smoke-test fallback only
+            logger.warning(
+                "Could not load mHM forcing (%s); SYMFLUENCE_MHM_ALLOW_"
+                "SYNTHETIC_FORCING=1 is set, generating SYNTHETIC forcing — "
+                "results are meaningless for anything but a smoke test.",
+                e, exc_info=True,
+            )
             self._generate_synthetic_forcing(start_date, end_date)
 
     def _load_forcing_data(self) -> xr.Dataset:
         """Load basin-averaged forcing data."""
-        forcing_files = list(self.forcing_basin_path.glob("*.nc"))
+        # Only the forcing remapped onto this run's HRUs (issue #339).
+        forcing_files = self._select_run_forcing(sorted(self.forcing_basin_path.glob("*.nc")))
 
         if not forcing_files:
             merged_path = self.project_forcing_dir / 'merged_path'
@@ -394,16 +516,113 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         if not forcing_files:
             raise FileNotFoundError(f"No forcing data found in {self.forcing_basin_path}")
 
-        logger.info(f"Loading forcing from {len(forcing_files)} files")
+        # The store may still hold other forcing datasets or legacy untokened
+        # remaps; narrow by (active forcing dataset, spatial mode) instead of
+        # merging whatever remains -- a stray remap crashes on hru alignment
+        # ({1, 12}) and once triggered a silent synthetic-forcing fallback.
+        forcing_files = self._select_forcing_files(forcing_files)
+        logger.info(f"Loading forcing from {len(forcing_files)} file(s)")
 
         # Read through the canonical model-ready forcing reader: variables come
         # back under the canonical vocabulary (pptrate/airtemp/...) with the
         # forcing timestep on ds.attrs['timestep_seconds'] -- no per-model alias
         # lists or timestep guessing.
-        from symfluence.data.model_ready.forcing_reader import open_canonical_forcing
+        from symfluence.core.modeling.model_ready.forcing_reader import open_canonical_forcing
         ds = open_canonical_forcing(forcing_files)
         ds = self.subset_to_simulation_time(ds, "Forcing")
         return ds
+
+    def _select_forcing_files(self, forcing_files: List[Path]) -> List[Path]:
+        """Deterministically choose the forcing file(s) for this domain and mode.
+
+        The basin-averaged forcing store is a domain-shared product that can
+        accumulate several NetCDFs: a different forcing dataset (RDRS alongside
+        ERA5), a remap produced under a different discretization (a 12-band
+        elevation split alongside the 1-HRU lumped basin), or a stale artefact
+        from an earlier run. ``open_canonical_forcing`` merges/aligns everything
+        it is handed, so an incompatible file either corrupts the merge or
+        crashes on dimension alignment (the ``{1, 12}`` hru mismatch that once
+        made mHM fall back to fabricated weather).
+
+        ``_load_forcing_data`` first narrows the basin store to the files
+        remapped onto this run's HRU set (``_select_run_forcing``, issue #339);
+        that settles the discretization for geometry-tokened stores. This
+        method then handles what token selection does not: several forcing
+        datasets under one token, and legacy untokened stores. It uses the
+        remap naming convention ``{domain}_{forcing_dataset}_remapped_*`` (see
+        ``resampling.file_processor.determine_output_filename``) and the
+        domain's spatial mode.
+        Genuine multi-file forcing of one shape (e.g. per-period time chunks) is
+        still merged; genuinely ambiguous, incompatibly-shaped candidates raise a
+        clear error listing them rather than being merged blindly.
+
+        Args:
+            forcing_files: the run's token-selected basin forcing (or the
+                merged-forcing fallback).
+
+        Returns:
+            The spatially-compatible subset to hand to ``open_canonical_forcing``.
+
+        Raises:
+            FileOperationError: if more than one incompatibly-shaped candidate
+                remains after filtering.
+        """
+        files = sorted(forcing_files)
+        if len(files) == 1:
+            return files
+
+        domain = self.domain_name.lower()
+        dataset = self.forcing_dataset.lower()
+
+        # 1. Prefer the canonical remap naming for the active (domain, dataset).
+        #    Progressive fallbacks keep non-standard stores working: any file
+        #    naming this dataset, then any naming this domain, then everything.
+        candidates = [f for f in files if f.name.lower().startswith(f"{domain}_{dataset}_remapped")]
+        if not candidates and dataset:
+            candidates = [f for f in files if dataset in f.name.lower()]
+        if not candidates:
+            candidates = [f for f in files if f.name.lower().startswith(domain)]
+        if not candidates:
+            candidates = files
+        if len(candidates) == 1:
+            return candidates
+
+        # 2. Disambiguate by spatial mode. A lumped domain must resolve to a
+        #    single spatial point, so drop any candidate remapped onto a
+        #    multi-HRU geofabric when a single-HRU one is present.
+        sizes = {f: self._forcing_spatial_size(f) for f in candidates}
+        if self.spatial_mode == 'lumped':
+            lumped = [f for f in candidates if sizes[f] == 1]
+            if lumped:
+                candidates = lumped
+
+        # 3. Whatever remains must be spatially compatible to merge (e.g. genuine
+        #    per-period time chunks of one grid). Refuse to merge mixed shapes.
+        distinct = {sizes[f] for f in candidates}
+        if len(distinct) > 1:
+            listing = "\n".join(
+                f"  {f.name}: {sizes[f]} spatial point(s)" for f in candidates
+            )
+            raise FileOperationError(
+                f"Ambiguous mHM forcing in {self.forcing_basin_path}: "
+                f"{len(candidates)} files match (domain={self.domain_name}, "
+                f"forcing={self.forcing_dataset}, spatial_mode={self.spatial_mode}) "
+                f"but have incompatible spatial shapes; refusing to merge them.\n"
+                f"{listing}\n"
+                "Remove the stale/incompatible forcing file(s), or set the "
+                "correct forcing dataset for this run."
+            )
+        return candidates
+
+    @staticmethod
+    def _forcing_spatial_size(path: Path) -> int:
+        """Return the number of spatial points (product of non-time dims)."""
+        with xr.open_dataset(path) as ds:
+            size = 1
+            for dim, length in ds.sizes.items():
+                if dim != 'time':
+                    size *= int(length)
+            return size
 
     def _write_mhm_forcing_nc(
         self,
@@ -531,25 +750,19 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         # Forcing arrives under the canonical CFIF vocabulary (precipitation_flux
         # kg m-2 s-1 == mm s-1, air_temperature K) from open_canonical_forcing.
         if 'precipitation_flux' in forcing_ds:
-            precip = forcing_ds['precipitation_flux'].values * 86400.0  # mm/s -> mm/day rate
+            precip = self._basin_mean_series(forcing_ds, 'precipitation_flux') * 86400.0  # mm/s -> mm/day rate
         else:
             logger.warning("No canonical precip (precipitation_flux); using zeros")
             precip = np.zeros(len(times))
 
         if 'air_temperature' in forcing_ds:
-            temp = forcing_ds['air_temperature'].values
+            temp = self._basin_mean_series(forcing_ds, 'air_temperature')
             if np.nanmean(temp) > 100:   # Kelvin
                 temp = temp - 273.15
         else:
             logger.warning("No canonical airtemp; estimating")
             day_frac = np.arange(len(times)) / 365.0
             temp = 10 + 10 * np.sin(2 * np.pi * day_frac)
-
-        # Flatten to 1D if needed
-        if precip.ndim > 1:
-            precip = precip.reshape(len(times), -1).mean(axis=1)
-        if temp.ndim > 1:
-            temp = temp.reshape(len(times), -1).mean(axis=1)
 
         # Aggregate sub-daily forcing to daily (mHM expects daily timesteps)
         time_index = pd.DatetimeIndex(times)
@@ -566,32 +779,24 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             times = precip_daily.index.values
             logger.info(f"Aggregated to {len(times)} daily timesteps")
 
-        # Estimate PET using Hamon method from temperature
-        doy = pd.DatetimeIndex(times).dayofyear
-        lat_rad = np.radians(props['lat'])
-        # Solar declination
-        declination = 0.4093 * np.sin(2 * np.pi / 365 * doy - 1.405)
-        # Day length in hours
-        hour_angle = np.arccos(-np.tan(lat_rad) * np.tan(declination))
-        day_length = 24.0 / np.pi * hour_angle
-        # Saturated vapor pressure (hPa)
-        es = 6.108 * np.exp(17.27 * temp / (temp + 237.3))
-        # Hamon PET (mm/day)
-        # D = day_length normalised to 12-hour units
-        # RHOSAT = saturated absolute humidity (g/m³) via ideal gas approximation
-        D = day_length / 12.0
-        RHOSAT = 216.7 * es / (temp + 273.15)
-        pet = 0.1651 * D * D * RHOSAT
-        pet = np.maximum(pet, 0.0)
+        doy = pd.DatetimeIndex(times).dayofyear.values
 
         if self.distributed_morph:
-            # Uniform forcing broadcast across the distributed grid (L2 meteo
-            # grid == L0/L1 grid, so resolutions align exactly). Surface forcing
-            # stays lumped; only morphology/parameters are distributed.
+            # Basin-mean forcing broadcast across the distributed grid (L2 meteo
+            # grid == L0/L1 grid, so resolutions align exactly). With
+            # MHM_TEMP_LAPSE_RATE set, temperature is lapsed from the basin-mean
+            # DEM elevation to each cell and PET follows the cell temperature;
+            # precipitation stays uniform.
+            g = self._build_distributed_grids()
+            temp_grid = self._lapse_temperature(temp, g)
+            lat2d, _ = self._grid_latlon(g)
+            pet_grid = self._compute_pet(temp_grid, doy[:, None, None], lat2d[None])
             self._write_distributed_forcing(
-                {'pre': precip, 'tavg': temp, 'pet': pet}, times)
+                {'pre': precip, 'tavg': temp_grid, 'pet': pet_grid}, times)
             logger.info(f"mHM distributed forcing written to {self.forcing_dir}")
             return
+
+        pet = self._compute_pet(temp, doy, props['lat'])
 
         # Write forcing NetCDF files in mHM-expected format
         self._write_mhm_forcing_nc(
@@ -609,6 +814,121 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         logger.info(f"mHM forcing files written to {self.forcing_dir}")
 
+    def _basin_mean_series(self, forcing_ds: xr.Dataset, name: str) -> np.ndarray:
+        """Basin-mean time series of a forcing variable.
+
+        Multi-HRU forcing is collapsed with HRU-area weights; a plain mean
+        over HRUs of unequal size (elevation bands, sub-basins) is not the
+        basin mean.
+        """
+        da = forcing_ds[name]
+        spatial = [d for d in da.dims if d != 'time']
+        if not spatial:
+            return np.asarray(da.values, 'f8')
+        if all(da.sizes[d] == 1 for d in spatial):
+            return np.asarray(da.values, 'f8').reshape(da.sizes['time'])
+        if spatial != ['hru']:
+            # Not an HRU store (e.g. a regular lat/lon grid): no areas to
+            # weight by, keep the plain mean and say so.
+            logger.warning(f"mHM forcing {name} has dims {da.dims}; no HRU areas "
+                           f"available, using an unweighted spatial mean")
+            return np.asarray(da.transpose('time', ...).values, 'f8').reshape(
+                da.sizes['time'], -1).mean(axis=1)
+        weights = self._hru_area_weights(forcing_ds)
+        return np.asarray(da.transpose('time', 'hru').values, 'f8') @ weights
+
+    def _hru_area_weights(self, forcing_ds: xr.Dataset) -> np.ndarray:
+        """Area weights (summing to 1) in the order of the forcing's ``hru``."""
+        cached = getattr(self, '_hru_weights_cache', None)
+        if cached is not None and len(cached) == forcing_ds.sizes['hru']:
+            return cached
+        polygon = self._catchment_polygon_path()
+        gdf = gpd.read_file(polygon)
+        n_hru = forcing_ds.sizes['hru']
+        lon, lat = calculate_catchment_centroid(gdf, logger=logger)
+        utm_zone = int((lon + 180) / 6) + 1
+        utm_epsg = 32600 + utm_zone if lat >= 0 else 32700 + utm_zone
+        areas = pd.Series(gdf.to_crs(f"EPSG:{utm_epsg}").geometry.area.values)
+        id_col = self._get_config_value(lambda: self.config.paths.catchment_hruid, dict_key='CATCHMENT_SHP_HRUID')
+        if 'hruId' in forcing_ds.variables and id_col in gdf.columns:
+            # Several polygons may share an HRU id; their areas add up.
+            by_id = areas.groupby(gdf[id_col].astype('int64').values).sum()
+            ids = np.asarray(forcing_ds['hruId'].values).astype('int64')
+            missing = sorted(set(ids.tolist()) - set(by_id.index.tolist()))
+            if missing:
+                raise GeospatialError(
+                    f"Forcing HRU ids {missing[:10]} are not in {polygon} ({id_col}); "
+                    f"cannot area-weight the mHM basin-mean forcing")
+            w = by_id.reindex(ids).to_numpy('f8')
+        elif len(gdf) == n_hru:
+            logger.info("mHM forcing has no hruId; weighting HRUs by polygon area in file order")
+            w = areas.to_numpy('f8')
+        else:
+            raise GeospatialError(
+                f"Forcing has {n_hru} HRUs but {polygon} has {len(gdf)} polygons and no "
+                f"matching hruId; cannot area-weight the mHM basin-mean forcing")
+        if not np.all(np.isfinite(w)) or w.sum() <= 0:
+            raise GeospatialError(f"Invalid HRU areas in {polygon}")
+        self._hru_weights_cache = w / w.sum()
+        return self._hru_weights_cache
+
+    def _lapse_temperature(self, temp: np.ndarray, g: dict) -> np.ndarray:
+        """Return temperature as (time, nrow, ncol), lapsed to each cell's
+        elevation when MHM_TEMP_LAPSE_RATE (K/km) is configured.
+
+        Sign convention: the value is dT/dz, applied as
+        ``T_cell = T_basin + rate * (z_cell - z_mean) / 1000``. Cooling with
+        height therefore needs a NEGATIVE value (e.g. -6.5). This is the
+        opposite of the framework-wide LAPSE_RATE, which is a positive cooling
+        rate; a positive value here warms high cells and is warned about.
+        """
+        lapse = self._get_config_value(
+            lambda: self.config.model.mhm.temp_lapse_rate,
+            default=None, dict_key='MHM_TEMP_LAPSE_RATE')
+        temp = np.asarray(temp, 'f8')
+        if lapse is None:
+            return np.broadcast_to(temp[:, None, None], (len(temp), g['nrow'], g['ncol'])).copy()
+        if float(lapse) > 0:
+            logger.warning(
+                f"MHM_TEMP_LAPSE_RATE = {lapse} K/km is positive: it is applied as dT/dz, "
+                f"so higher cells get WARMER. Use a negative value (e.g. -6.5) for the "
+                f"usual cooling with height; note this is the opposite sign convention "
+                f"to the framework's LAPSE_RATE.")
+        dem = np.where(g['mask'], g['dem'], np.nan)
+        z_ref = float(np.nanmean(dem))
+        offset = np.nan_to_num(float(lapse) * (dem - z_ref) / 1000.0)
+        logger.info(f"mHM temperature lapsed at {lapse} K/km from basin-mean "
+                    f"{z_ref:.0f} m (cell offsets {np.nanmin(offset[g['mask']]):+.1f}"
+                    f" to {np.nanmax(offset[g['mask']]):+.1f} K)")
+        return temp[:, None, None] + offset[None]
+
+    def _compute_pet(self, temp, doy, lat_deg):
+        """Daily PET (mm/day) from temperature with Hamon or Oudin
+        (MHM_PET_METHOD). Arguments broadcast, so this serves both the lumped
+        series and the (time, nrow, ncol) distributed grid."""
+        method = self._get_config_value(lambda: self.config.model.mhm.pet_method, dict_key='MHM_PET_METHOD')
+        if method == 'oudin':
+            # Oudin et al. (2005): PET = Re / (lambda rho) * (T + 5) / 100.
+            # Kept local on purpose: the declination constants here (0.4093,
+            # 1.405) differ slightly from the shared oudin_pet_numpy (0.409,
+            # 1.39), about 1 % in PET, and calibrated Oudin setups must not
+            # change.
+            lat_rad = np.radians(lat_deg)
+            declination = 0.4093 * np.sin(2 * np.pi / 365 * doy - 1.405)
+            ws = np.arccos(np.clip(-np.tan(lat_rad) * np.tan(declination), -1.0, 1.0))
+            dr = 1 + 0.033 * np.cos(2 * np.pi / 365 * doy)
+            re = (24 * 60 / np.pi) * 0.0820 * dr * (
+                ws * np.sin(lat_rad) * np.sin(declination)
+                + np.cos(lat_rad) * np.cos(declination) * np.sin(ws))
+            pet = re / 2.45 * (temp + 5.0) / 100.0
+        else:
+            # Shared Hamon (Lu et al. 2005: 0.1651 * (N/12) * RHOSAT). The
+            # private copy here multiplied by (N/12)**2 -- Hamon (1961)'s
+            # exponent with Lu's coefficient -- overestimating by N/12
+            # (+70 % at 64N in midsummer).
+            pet = PETCalculatorMixin.hamon_pet_numpy(temp, doy, lat_deg)
+        return np.maximum(pet, 0.0)
+
     def _grid_latlon(self, g):
         """2D lat/lon (yc,xc) of cell centres for a distributed grid dict."""
         t = g['transform']
@@ -619,8 +939,9 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         return lat2d, lon2d
 
     def _write_distributed_forcing(self, var_data: Dict, times) -> None:
-        """Write pre/tavg/pet NetCDFs + header.txt on the distributed grid,
-        broadcasting each daily series uniformly across active cells."""
+        """Write pre/tavg/pet NetCDFs + header.txt on the distributed grid.
+        Each variable is a daily series broadcast uniformly across active
+        cells, or an already-gridded (time, nrow, ncol) array."""
         g = self._build_distributed_grids()
         nrow, ncol = g['nrow'], g['ncol']
         lat2d, lon2d = self._grid_latlon(g)
@@ -643,9 +964,10 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
                 latv = ds.createVariable('lat', 'f8', ('yc', 'xc')); latv.units = 'degrees_north'; latv[:] = lat2d
                 dv = ds.createVariable(name, 'f8', ('time', 'yc', 'xc'), fill_value=fill)
                 dv.units = units[name]
-                arr = np.asarray(series, 'f8')
-                arr = np.nan_to_num(arr, nan=0.0)
-                grid = np.broadcast_to(arr[:, None, None], (len(arr), nrow, ncol)).copy()
+                arr = np.nan_to_num(np.asarray(series, 'f8'), nan=0.0)
+                if arr.ndim == 1:
+                    arr = arr[:, None, None]
+                grid = np.broadcast_to(arr, (arr.shape[0], nrow, ncol)).copy()
                 grid[:, ~g['mask']] = fill
                 dv[:] = grid
             finally:
@@ -660,7 +982,12 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             f"cellsize      {t.a:.8f}\nNODATA_value  -9999\n", encoding='utf-8')
 
     def _generate_synthetic_forcing(self, start_date: datetime, end_date: datetime) -> None:
-        """Generate synthetic forcing data for testing."""
+        """Generate synthetic forcing data for smoke tests ONLY.
+
+        Sine-wave temperature and random precipitation — physically meaningless.
+        Only reachable via SYMFLUENCE_MHM_ALLOW_SYNTHETIC_FORCING=1; a real run
+        raises instead of calling this (see _generate_forcing_files).
+        """
         props = self._get_catchment_properties()
         dates = pd.date_range(start_date, end_date, freq='D')
         n = len(dates)
@@ -753,6 +1080,11 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         # Row 1 = upstream cell, row 2 = outlet cell with gauge.
         # Both cells share the same properties so the model is effectively
         # lumped, but mRM can create one routing reach.
+        if props['elev'] is None:
+            raise GeospatialError(
+                f"Catchment polygon {self._catchment_polygon_path()} has no finite "
+                f"'elev_mean' attribute; lumped mHM needs the catchment mean "
+                f"elevation for dem.asc (no default elevation is assumed)")
         self._write_asc_grid(self.morph_dir / 'dem.asc', props['elev'], props)
         self._write_asc_grid(self.morph_dir / 'slope.asc', 0.05, props)
         self._write_asc_grid(self.morph_dir / 'aspect.asc', 180.0, props)
@@ -824,10 +1156,22 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         self._write_asc_array(md / 'idgauges.asc', idg, m, t, intfmt=True)
         # Land cover -> mHM 3-class scheme (1=forest,2=impervious,3=pervious).
         lc = self._landcover_to_mhm(g['land'])
+        # Glacier cells become class 2 (sealed, fracSealed_cityArea = 1): no
+        # soil store, own degree-day factors. glacier_mask.asc is not an mHM
+        # input; the calibration worker reads it to add external ice melt.
+        lc[g['glacier']] = 2
+        self._write_asc_array(md / 'glacier_mask.asc', g['glacier'].astype('int32'),
+                              m, t, intfmt=True)
+        # Glacierised fraction of each glacier cell, for MHM_GLACIER_AREA_FROM_OUTLINE.
+        self._write_asc_array(md / 'glacier_fraction.asc',
+                              np.where(g['glacier'], g['glacier_frac'], 0.0), m, t)
         self._write_asc_array(self.lcover_dir / f'lc_{start_date.year}.asc',
                               lc, m, t, intfmt=True)
         self._n_soil_classes = int(soil_ids[m].max()) if m.any() else 1
         logger.info(f"Distributed morph grids written ({self._n_soil_classes} soil classes)")
+
+    def _has_glacier_cells(self) -> bool:
+        return bool(self.distributed_morph and self._build_distributed_grids()['glacier'].any())
 
     @staticmethod
     def _dense_class_grid(grid, mask):
@@ -916,7 +1260,7 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
   mhm_file_RestartIn(1) = ""
   mrm_file_RestartIn(1) = ""
   resolution_Routing(1) = {self.grid_res if self.distributed_morph else self.LUMPED_CELLSIZE}
-  timestep = 1
+  timestep = {self._model_timestep()}
   read_restart = .FALSE.
   optimize = .FALSE.
   optimize_restart = .FALSE.
@@ -982,7 +1326,7 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
   processCase(5)  = 0    ! PET (0 = PET is input)
   processCase(6)  = 1    ! Interflow
   processCase(7)  = 1    ! Percolation
-  processCase(8)  = 1    ! Routing (Muskingum)
+  processCase(8)  = {self._routing_case()}    ! Routing (1 Muskingum, 2 adaptive step, constant celerity)
   processCase(9)  = 1    ! Baseflow
   processCase(10) = 0    ! Neutrons (off)
   processCase(11) = 0    ! River temperature (off)
@@ -1018,7 +1362,7 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 /
 
 &LCover_MPR
-  fracSealed_cityArea = 0.6
+  fracSealed_cityArea = {1.0 if self._has_glacier_cells() else 0.6}
 /
 
 &directories_MPR

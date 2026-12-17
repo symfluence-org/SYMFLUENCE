@@ -13,18 +13,19 @@ from typing import Dict, Optional
 
 import pandas as pd
 
+from symfluence.core.calibration.workers.streamflow_worker import StreamflowWorker
+from symfluence.core.mixins.config import resolve_config_value
+from symfluence.core.path_resolver import resolve_install_dir
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.evaluation.utilities import StreamflowMetrics
-from symfluence.optimization.workers.base_worker import BaseWorker
 
 from .parameter_manager import CWatMParameterManager
 
 
 @R.workers.add('CWATM')
-class CWatMWorker(BaseWorker):
+class CWatMWorker(StreamflowWorker):
     """Calibration worker for CWatM."""
 
-    _streamflow_metrics = StreamflowMetrics()
 
     def apply_parameters(self, params: Dict[str, float], settings_dir: Path, **kwargs) -> bool:
         original_dir = self._get_original_settings_dir()
@@ -43,21 +44,22 @@ class CWatMWorker(BaseWorker):
             return False
 
         env = dict(os.environ)
-        install_path = config.get('CWATM_INSTALL_PATH', 'default')
-        data_dir = config.get('SYMFLUENCE_DATA_DIR', '.')
-        if install_path == 'default' or not install_path:
-            cwatm_dir = Path(data_dir) / 'installs' / 'cwatm'
-        else:
-            cwatm_dir = Path(install_path)
+        install_path = resolve_config_value(
+            config,
+            lambda: config.model.cwatm.install_path,
+            dict_key='CWATM_INSTALL_PATH',
+        )
+        data_dir = resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR')
+        cwatm_dir = resolve_install_dir(install_path, data_dir, 'installs/cwatm')
 
         env['PYTHONPATH'] = str(cwatm_dir)
 
-        exe_name = config.get('CWATM_EXE', 'run_cwatm.py')
+        exe_name = resolve_config_value(config, lambda: config.model.cwatm.exe, dict_key='CWATM_EXE')
         cmd = [sys.executable, str(cwatm_dir / exe_name), str(ini_path), '-q']
 
-        timeout = int(config.get('CWATM_TIMEOUT', 14400))
+        timeout = int(resolve_config_value(config, lambda: config.model.cwatm.timeout, dict_key='CWATM_TIMEOUT'))
         try:
-            result = subprocess.run(
+            result = run_subprocess(
                 cmd, cwd=str(settings_dir), env=env,
                 capture_output=True, text=True, timeout=timeout,
             )
@@ -70,31 +72,9 @@ class CWatMWorker(BaseWorker):
             self.logger.warning(f"CWatM timed out after {timeout}s")
             return False
 
-    def calculate_metrics(self, output_dir: Path, config: Dict, **kwargs) -> Dict[str, float]:
-        try:
-            sim = self._load_simulated_streamflow(output_dir)
-            obs = self._load_observations(config)
-
-            if sim is None or obs is None or len(sim) == 0 or len(obs) == 0:
-                return {'KGE': -999.0, 'NSE': -999.0}
-
-            cal_period = config.get('CALIBRATION_PERIOD', '')
-            if cal_period:
-                parts = cal_period.split(',')
-                if len(parts) == 2:
-                    sim = sim[parts[0].strip():parts[1].strip()]
-                    obs = obs[parts[0].strip():parts[1].strip()]
-
-            combined = pd.concat([sim.rename('sim'), obs.rename('obs')], axis=1).dropna()
-            if len(combined) < 30:
-                return {'KGE': -999.0, 'NSE': -999.0}
-
-            return self._streamflow_metrics.calculate_metrics(
-                combined['obs'].values, combined['sim'].values
-            )
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            self.logger.error(f"Metric calculation failed: {e}")
-            return {'KGE': -999.0, 'NSE': -999.0}
+    def read_simulated_streamflow(self, output_dir: Path, config: Dict, **kwargs) -> Optional[pd.Series]:
+        """This trial's daily outlet discharge (m3/s)."""
+        return self._load_simulated_streamflow(Path(output_dir))
 
     def _load_simulated_streamflow(self, output_dir: Path) -> Optional[pd.Series]:
         import xarray as xr
@@ -117,24 +97,9 @@ class CWatMWorker(BaseWorker):
         self.logger.error(f"No discharge output found in {output_dir}")
         return None
 
-    def _load_observations(self, config: Dict) -> Optional[pd.Series]:
-        data_dir = config.get('SYMFLUENCE_DATA_DIR', '.')
-        domain = config.get('DOMAIN_NAME', '')
-        obs_dir = Path(data_dir) / f'domain_{domain}' / 'observations' / 'streamflow' / 'preprocessed'
-        if not obs_dir.exists():
-            return None
-
-        csv_files = sorted(obs_dir.glob('*.csv'))
-        if not csv_files:
-            return None
-
-        df = pd.read_csv(csv_files[0], parse_dates=[0], index_col=0)
-        col = 'discharge_cms' if 'discharge_cms' in df.columns else df.columns[0]
-        return df[col].dropna()
-
     def _get_original_settings_dir(self) -> Path:
-        data_dir = self.config.get('SYMFLUENCE_DATA_DIR', '.')
-        domain = self.config.get('DOMAIN_NAME', '')
+        data_dir = resolve_config_value(self.config, lambda: self.config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR')
+        domain = resolve_config_value(self.config, lambda: self.config.domain.name, '', 'DOMAIN_NAME')
         return Path(data_dir) / f'domain_{domain}' / 'settings' / 'CWATM'
 
     def _setup_process_dir(self, original_dir: Path, settings_dir: Path) -> None:

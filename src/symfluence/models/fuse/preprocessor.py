@@ -25,13 +25,14 @@ import xarray as xr
 
 from symfluence.core.constants import UnitConversion
 from symfluence.core.exceptions import FileOperationError, ModelExecutionError
+from symfluence.core.geometry_utils import GeospatialUtilsMixin
+from symfluence.core.modeling.base import BaseModelPreProcessor
+from symfluence.core.modeling.mixins import DatasetBuilderMixin, PETCalculatorMixin, SpatialModeDetectionMixin
+from symfluence.core.modeling.spatial_modes import SpatialMode
+from symfluence.core.modeling.utilities.periods import split_period
+from symfluence.core.modeling.variable_utils import VariableHandler
 from symfluence.core.registries import R
-from symfluence.data.utils.variable_utils import VariableHandler
-from symfluence.geospatial.geometry_utils import GeospatialUtilsMixin
 
-from ..base import BaseModelPreProcessor
-from ..mixins import DatasetBuilderMixin, PETCalculatorMixin, SpatialModeDetectionMixin
-from ..spatial_modes import SpatialMode
 from .elevation_band_manager import FuseElevationBandManager
 from .forcing_processor import FuseForcingProcessor
 from .synthetic_data_generator import FuseSyntheticDataGenerator
@@ -144,7 +145,8 @@ class FUSEPreProcessor(BaseModelPreProcessor, PETCalculatorMixin, GeospatialUtil
             calculate_pet_callback=self._calculate_pet,
             calculate_catchment_centroid_callback=self.calculate_catchment_centroid,
             get_simulation_time_window_callback=self.get_simulation_time_window,
-            subset_to_simulation_time_callback=self.subset_to_simulation_time
+            subset_to_simulation_time_callback=self.subset_to_simulation_time,
+            forcing_selector=self._select_run_forcing,
         )
 
         # Initialize elevation band manager
@@ -246,7 +248,7 @@ class FUSEPreProcessor(BaseModelPreProcessor, PETCalculatorMixin, GeospatialUtil
 
         self.logger.debug("Copying FUSE base settings")
 
-        from symfluence.resources import get_base_settings_dir
+        from symfluence.core.modeling.base_settings import get_base_settings_dir
         base_settings_path = get_base_settings_dir('FUSE')
         settings_path = self._get_default_path('SETTINGS_FUSE_PATH', 'settings/FUSE')
 
@@ -345,7 +347,7 @@ class FUSEPreProcessor(BaseModelPreProcessor, PETCalculatorMixin, GeospatialUtil
             ) or self._infer_spatial_mode_from_domain()
             subcatchment_dim = self._get_config_value(
                 lambda: self.config.model.fuse.subcatchment_dim,
-                default='longitude'
+                dict_key='FUSE_SUBCATCHMENT_DIM',
             )
 
             ds = self._load_forcing_dataset(ts_config)
@@ -368,7 +370,8 @@ class FUSEPreProcessor(BaseModelPreProcessor, PETCalculatorMixin, GeospatialUtil
         """Open forcing files, apply variable handler, and subset to sim time."""
         self.logger.debug(f"Using {ts_config['time_label']} timestep (resample freq: {ts_config['resample_freq']})")
 
-        forcing_files = sorted(self.forcing_basin_path.glob('*.nc'))
+        # Only the forcing remapped onto this run's HRUs (issue #339).
+        forcing_files = self._select_run_forcing(sorted(self.forcing_basin_path.glob('*.nc')))
         if not forcing_files:
             raise FileOperationError("No forcing files found in basin-averaged data directory")
 
@@ -425,10 +428,7 @@ class FUSEPreProcessor(BaseModelPreProcessor, PETCalculatorMixin, GeospatialUtil
         obs_ds = self._load_streamflow_observations(spatial_mode, ts_config, time_window)
         self.logger.info(f"PERF: Loading observations took {time.time() - t6:.2f}s")
 
-        pet_method = self._get_config_value(
-            lambda: self.config.forcing.pet_method,
-            default='oudin'
-        ).lower()
+        pet_method = self._get_config_value(lambda: self.config.forcing.pet_method, dict_key='PET_METHOD').lower()
         self.logger.debug(f"Using PET method: {pet_method}")
 
         t7 = time.time()
@@ -545,7 +545,7 @@ class FUSEPreProcessor(BaseModelPreProcessor, PETCalculatorMixin, GeospatialUtil
         # Determine target spatial dimension (latitude or longitude based on config)
         subcatchment_dim = self._get_config_value(
             lambda: self.config.model.fuse.subcatchment_dim,
-            default='longitude'
+            dict_key='FUSE_SUBCATCHMENT_DIM',
         )
 
         # Alignment time index (already in fuse_forcing.time but we need it as datetime for reindexing)
@@ -819,10 +819,10 @@ class FUSEPreProcessor(BaseModelPreProcessor, PETCalculatorMixin, GeospatialUtil
         settings = {
             'SETNGS_PATH': str(self.project_dir / 'settings' / 'FUSE') + '/',
             'INPUT_PATH': str(self.project_forcing_dir / 'FUSE_input') + '/',
-            'OUTPUT_PATH': str(self.project_dir / 'simulations' / self.experiment_id / 'FUSE') + '/',
+            'OUTPUT_PATH': str(self.get_simulation_dir('FUSE')) + '/',
             'MAXN': str(self._get_config_value(
-                lambda: self.config.optimization.number_of_iterations,
-                default=100
+                lambda: self.config.optimization.iterations,
+                dict_key='NUMBER_OF_ITERATIONS',
             )),
             'FMODEL_ID': fuse_id,
             'M_DECISIONS': f"fuse_zDecisions_{fuse_id}.txt"
@@ -867,8 +867,9 @@ class FUSEPreProcessor(BaseModelPreProcessor, PETCalculatorMixin, GeospatialUtil
             default=None
         )
         if cal_period:
-            cal_start_time = datetime.strptime(cal_period.split(',')[0], '%Y-%m-%d')
-            cal_end_time = datetime.strptime(cal_period.split(',')[1].strip(), '%Y-%m-%d')
+            cal_start_str, cal_end_str = split_period(cal_period, allow_extra=True, strict=True)
+            cal_start_time = datetime.strptime(cal_start_str, '%Y-%m-%d')
+            cal_end_time = datetime.strptime(cal_end_str, '%Y-%m-%d')
             cal_start_time = max(cal_start_time, start_time)
             cal_end_time = min(cal_end_time, end_time)
         else:
@@ -1062,8 +1063,9 @@ class FUSEPreProcessor(BaseModelPreProcessor, PETCalculatorMixin, GeospatialUtil
                 obs_ds = obs_ds.assign_coords(time=pd.to_datetime('1970-01-01') + pd.to_timedelta(obs_ds.time.values, unit='D'))
             to_align.append(obs_ds)
 
-        # Join='inner' finds the overlapping period
-        aligned = xr.align(*to_align, join='inner')
+        # Keep the forcing clock even when discharge observations end earlier.
+        # Missing observations remain NaN and must not truncate a transfer run.
+        aligned = xr.align(*to_align, join='left')
         ds_a, pet_a = aligned[0], aligned[1]
         obs_ds_a = aligned[2] if obs_ds is not None else None
 

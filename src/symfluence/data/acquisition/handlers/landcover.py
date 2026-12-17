@@ -41,6 +41,8 @@ References:
 """
 from __future__ import annotations
 
+import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -49,8 +51,10 @@ import requests
 from rasterio.windows import Window, from_bounds
 
 from symfluence.core.registries import R
+from symfluence.data.acquisition.utils import atomic_write
 
 from ..base import BaseAcquisitionHandler
+from ..utils import create_robust_session, download_file_resumable
 
 
 @R.acquisition_handlers.add('MODIS_LANDCOVER')
@@ -141,24 +145,22 @@ class MODISLandcoverAcquirer(BaseAcquisitionHandler):
         Raises:
             IOError: If the downloaded size does not match the Content-Length header.
         """
-        tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
-        with requests.get(url, stream=True, timeout=60) as resp:
-            resp.raise_for_status()
-            expected_size = resp.headers.get("Content-Length")
-            with open(tmp_path, "wb") as handle:
-                for chunk in resp.iter_content(chunk_size=8192):
-                    handle.write(chunk)
-
-        if expected_size:
-            expected_size = int(expected_size)
-            actual_size = tmp_path.stat().st_size
-            if actual_size != expected_size:
-                tmp_path.unlink(missing_ok=True)
-                raise IOError(
-                    f"Downloaded size mismatch for {url}: "
-                    f"{actual_size} != {expected_size}"
-                )
-        tmp_path.replace(dest_path)
+        # PID-unique temp name: concurrent workflows may share the cache dir,
+        # and two writers on one .part file would corrupt both downloads.
+        # download_file_resumable resumes from this partial file across
+        # mid-stream interruptions (Zenodo honours Range requests) instead of
+        # re-fetching the ~130 MB tile from byte zero on every network blip.
+        tmp_path = dest_path.with_suffix(dest_path.suffix + f".part.{os.getpid()}")
+        session = create_robust_session(max_retries=0)
+        download_file_resumable(
+            url,
+            dest_path,
+            session=session,
+            chunk_size=1024 * 1024,
+            timeout=60,
+            part_path=tmp_path,
+            logger_=self.logger,
+        )
 
     def download(self, output_dir: Path) -> Path:
         """Download MODIS land cover data from a local file or Zenodo archive.
@@ -174,7 +176,7 @@ class MODISLandcoverAcquirer(BaseAcquisitionHandler):
             Path to the land cover GeoTIFF.
         """
         lc_dir = self._attribute_dir("landclass")
-        land_name = self._get_config_value(lambda: self.config.domain.land_class_name, default="default")
+        land_name = self._get_config_value(lambda: self.config.domain.land_class_name, dict_key='LAND_CLASS_NAME')
         if land_name == "default":
             land_name = f"domain_{self.domain_name}_land_classes.tif"
         out_path = lc_dir / land_name
@@ -225,14 +227,16 @@ class MODISLandcoverAcquirer(BaseAcquisitionHandler):
 
         base_url = self._get_config_value(
             lambda: self.config.data.geospatial.modis_landcover.base_url,
-            default="https://zenodo.org/records/8367523/files"
+            dict_key='MODIS_LANDCOVER_BASE_URL',
         )
         cache_dir_cfg = self._get_config_value(
             lambda: self.config.data.geospatial.modis_landcover.cache_dir,
-            default='default'
+            dict_key='MODIS_LANDCOVER_CACHE_DIR',
         )
         if cache_dir_cfg == 'default':
-            cache_dir = self.domain_dir / "cache" / "modis_landcover"
+            # Data-dir-level cache: the ~130 MB/year Zenodo tiles are global,
+            # so every domain shares one download instead of re-fetching.
+            cache_dir = self.data_dir / "cache" / "modis_landcover"
         else:
             cache_dir = Path(cache_dir_cfg)
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -247,8 +251,13 @@ class MODISLandcoverAcquirer(BaseAcquisitionHandler):
             url = f"{base_url}/{fname}"
             local_tmp = cache_dir / fname
 
-            for attempt in range(2):
+            max_attempts = 3
+            for attempt in range(max_attempts):
                 try:
+                    if attempt:
+                        # Zenodo truncates transfers under concurrent load;
+                        # back off before re-downloading.
+                        time.sleep(15 * attempt)
                     if not local_tmp.exists():
                         self._download_with_size_check(url, local_tmp)
 
@@ -289,15 +298,17 @@ class MODISLandcoverAcquirer(BaseAcquisitionHandler):
                     break
                 except rasterio.errors.RasterioIOError as exc:
                     self.logger.warning(
-                        f"MODIS landcover read failed for {year} (attempt {attempt + 1}/2): {exc}"
+                        f"MODIS landcover read failed for {year} "
+                        f"(attempt {attempt + 1}/{max_attempts}): {exc}"
                     )
                     local_tmp.unlink(missing_ok=True)
                 except Exception as exc:  # noqa: BLE001 — must-not-raise contract
                     self.logger.warning(
-                        f"MODIS landcover download failed for {year} (attempt {attempt + 1}/2): {exc}"
+                        f"MODIS landcover download failed for {year} "
+                        f"(attempt {attempt + 1}/{max_attempts}): {exc}"
                     )
                     local_tmp.unlink(missing_ok=True)
-                    if attempt == 1:
+                    if attempt == max_attempts - 1:
                         raise
 
         if not arrays:
@@ -348,7 +359,7 @@ class USGSLandcoverAcquirer(BaseAcquisitionHandler):
             Path to the clipped land cover GeoTIFF.
         """
         lc_dir = self._attribute_dir("landclass")
-        land_name = self._get_config_value(lambda: self.config.domain.land_class_name, default="default")
+        land_name = self._get_config_value(lambda: self.config.domain.land_class_name, dict_key='LAND_CLASS_NAME')
         if land_name == "default":
             land_name = f"domain_{self.domain_name}_land_classes.tif"
         out_path = lc_dir / land_name
@@ -364,7 +375,7 @@ class USGSLandcoverAcquirer(BaseAcquisitionHandler):
         # Use 2019 data by default
         coverage_id = self._get_config_value(
             lambda: self.config.data.geospatial.nlcd.coverage_id,
-            default="NLCD_2019_Land_Cover_L48"
+            dict_key='NLCD_COVERAGE_ID',
         )
 
         # WCS 2.0.1 Params
@@ -393,7 +404,7 @@ class USGSLandcoverAcquirer(BaseAcquisitionHandler):
                 snippet = next(resp.iter_content(2048)).decode("utf-8", errors="ignore")
                 raise ValueError(f"NLCD WCS returned XML error: {snippet}")
 
-            with open(out_path, "wb") as f:
+            with atomic_write(out_path) as _part, open(_part, 'wb') as f:
                 for chunk in resp.iter_content(chunk_size=65536):
                     f.write(chunk)
 

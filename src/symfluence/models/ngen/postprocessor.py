@@ -16,8 +16,9 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from symfluence.core import metrics as core_metrics
+from symfluence.core.modeling.base import StandardModelPostProcessor
 from symfluence.core.registries import R
-from symfluence.models.base import StandardModelPostProcessor
 
 
 @R.postprocessors.add('NGEN')
@@ -69,7 +70,7 @@ class NgenPostProcessor(StandardModelPostProcessor):
             Path to ngen output directory within simulations folder
         """
         experiment_id = self._get_config_value(lambda: self.config.domain.experiment_id, default='run_1')
-        return self.project_dir / 'simulations' / experiment_id / self.model_name
+        return self.get_simulation_dir(self.model_name, experiment_id)
 
     def extract_streamflow(self, experiment_id: str = None) -> Optional[Path]:
         """
@@ -94,7 +95,7 @@ class NgenPostProcessor(StandardModelPostProcessor):
             experiment_id = self._get_config_value(lambda: self.config.domain.experiment_id, default='run_1')
 
         # Get output directory
-        output_dir = self.project_dir / 'simulations' / experiment_id / self.model_name
+        output_dir = self.get_simulation_dir(self.model_name, experiment_id)
 
         # Find nexus output files
         nexus_files = list(output_dir.glob(self.output_file_glob))
@@ -239,42 +240,21 @@ class NgenPostProcessor(StandardModelPostProcessor):
             return None
 
     def _calculate_nse(self, observed: np.ndarray, simulated: np.ndarray) -> float:
-        """Calculate Nash-Sutcliffe Efficiency."""
-        # Remove NaN values
-        mask = ~(np.isnan(observed) | np.isnan(simulated))
-        obs = observed[mask]
-        sim = simulated[mask]
+        """Nash-Sutcliffe Efficiency (shared symfluence.core.metrics definition).
 
-        if len(obs) == 0:
-            return np.nan
-
-        numerator = np.sum((obs - sim) ** 2)
-        denominator = np.sum((obs - np.mean(obs)) ** 2)
-
-        if denominator == 0:
-            return np.nan
-
-        return 1 - (numerator / denominator)
+        NaN pairs are dropped; constant observations give NaN.
+        """
+        return float(core_metrics.nse(np.asarray(observed, dtype=float),
+                                      np.asarray(simulated, dtype=float)))
 
     def _calculate_kge(self, observed: np.ndarray, simulated: np.ndarray) -> float:
-        """Calculate Kling-Gupta Efficiency."""
-        # Remove NaN values
-        mask = ~(np.isnan(observed) | np.isnan(simulated))
-        obs = observed[mask]
-        sim = simulated[mask]
+        """Kling-Gupta Efficiency (shared symfluence.core.metrics definition).
 
-        if len(obs) == 0:
-            return np.nan
-
-        # Calculate components
-        r = np.corrcoef(obs, sim)[0, 1]  # Correlation
-        alpha = np.std(sim) / np.std(obs)  # Variability ratio
-        beta = np.mean(sim) / np.mean(obs)  # Bias ratio
-
-        # Calculate KGE
-        kge = 1 - np.sqrt((r - 1)**2 + (alpha - 1)**2 + (beta - 1)**2)
-
-        return kge
+        NaN pairs are dropped; constant observations or a zero observed mean
+        give NaN instead of a division-by-zero result.
+        """
+        return float(core_metrics.kge(np.asarray(observed, dtype=float),
+                                      np.asarray(simulated, dtype=float)))
 
     # -----------------------------------------------------------------
     # mizuRoute integration: convert NGEN CSV output → NetCDF
@@ -305,7 +285,7 @@ class NgenPostProcessor(StandardModelPostProcessor):
                 lambda: self.config.domain.experiment_id, default='run_1'
             )
 
-        output_dir = self.project_dir / 'simulations' / experiment_id / self.model_name
+        output_dir = self.get_simulation_dir(self.model_name, experiment_id)
         nexus_files = sorted(output_dir.glob(self.output_file_glob))
 
         if not nexus_files:
@@ -425,7 +405,8 @@ class NgenPostProcessor(StandardModelPostProcessor):
                 if id_col and area_col:
                     for _, row in gdf.iterrows():
                         area_val = float(row[area_col])
-                        if area_val > 1e6:
+                        # HRU_area is always m²; AREA is m² when implausibly large as km²
+                        if area_col == 'HRU_area' or area_val > 1e6:
                             area_val /= 1e6
                         areas[str(row[id_col])] = area_val
                 return areas

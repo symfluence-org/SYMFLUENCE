@@ -16,14 +16,15 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+import sys
 import warnings
 from unittest.mock import Mock, patch
 
 import pytest
 
 from symfluence.core.config.models import SymfluenceConfig
-from symfluence.models.base.base_runner import BaseModelRunner
-from symfluence.models.execution.model_executor import (
+from symfluence.core.modeling.base.base_runner import BaseModelRunner
+from symfluence.core.modeling.execution.model_executor import (
     ExecutionMode,
     ExecutionResult,
     SlurmJobConfig,
@@ -168,7 +169,7 @@ class TestExecuteModelSubprocess:
         """Test successful subprocess execution."""
         log_file = temp_dir / 'test.log'
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_result = Mock()
             mock_result.returncode = 0
             mock_run.return_value = mock_result
@@ -186,7 +187,7 @@ class TestExecuteModelSubprocess:
         log_file = temp_dir / 'test.log'
         custom_message = "Custom success!"
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_result = Mock()
             mock_result.returncode = 0
             mock_run.return_value = mock_result
@@ -203,7 +204,7 @@ class TestExecuteModelSubprocess:
         """Test non-zero return code when check=False."""
         log_file = temp_dir / 'test.log'
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_result = Mock()
             mock_result.returncode = 1
             mock_run.return_value = mock_result
@@ -221,7 +222,7 @@ class TestExecuteModelSubprocess:
         """Test subprocess failure when check=True."""
         log_file = temp_dir / 'test.log'
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_run.side_effect = subprocess.CalledProcessError(1, 'test_cmd')
 
             with pytest.raises(subprocess.CalledProcessError):
@@ -241,7 +242,7 @@ class TestExecuteModelSubprocess:
             'ld_library_path': '/usr/lib'
         }
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_run.side_effect = subprocess.CalledProcessError(1, 'test_cmd')
 
             with pytest.raises(subprocess.CalledProcessError):
@@ -258,7 +259,7 @@ class TestExecuteModelSubprocess:
         """Test subprocess timeout."""
         log_file = temp_dir / 'test.log'
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_run.side_effect = subprocess.TimeoutExpired('test_cmd', 10)
 
             with pytest.raises(subprocess.TimeoutExpired):
@@ -280,7 +281,7 @@ class TestExecuteModelSubprocess:
         log_file = temp_dir / 'test.log'
         custom_env = {'CUSTOM_VAR': 'custom_value'}
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_result = Mock()
             mock_result.returncode = 0
             mock_run.return_value = mock_result
@@ -300,7 +301,7 @@ class TestExecuteModelSubprocess:
         """Test that log directory is created if it doesn't exist."""
         log_file = temp_dir / 'subdir' / 'nested' / 'test.log'
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_result = Mock()
             mock_result.returncode = 0
             mock_run.return_value = mock_result
@@ -547,7 +548,7 @@ class TestAugmentCondaLibraryPaths:
     def test_linux_ld_library_path(self):
         """Test that CONDA_PREFIX/lib is prepended to LD_LIBRARY_PATH on Linux."""
         env = {'CONDA_PREFIX': '/opt/conda', 'LD_LIBRARY_PATH': '/usr/lib'}
-        with patch('symfluence.models.execution.model_executor.sys') as mock_sys:
+        with patch('symfluence.core.modeling.execution.model_executor.sys') as mock_sys:
             mock_sys.platform = 'linux'
             augment_conda_library_paths(env)
         conda_lib = os.path.join('/opt/conda', 'lib')
@@ -557,7 +558,7 @@ class TestAugmentCondaLibraryPaths:
     def test_macos_dyld_library_path(self):
         """Test that CONDA_PREFIX/lib is prepended to DYLD_LIBRARY_PATH on macOS."""
         env = {'CONDA_PREFIX': '/opt/conda', 'DYLD_LIBRARY_PATH': '/usr/lib'}
-        with patch('symfluence.models.execution.model_executor.sys') as mock_sys:
+        with patch('symfluence.core.modeling.execution.model_executor.sys') as mock_sys:
             mock_sys.platform = 'darwin'
             augment_conda_library_paths(env)
         conda_lib = os.path.join('/opt/conda', 'lib')
@@ -568,7 +569,7 @@ class TestAugmentCondaLibraryPaths:
         """Test that CONDA_PREFIX/Library/bin is prepended to PATH on Windows."""
         conda_lib = os.path.join('/opt/conda', 'Library', 'bin')
         env = {'CONDA_PREFIX': '/opt/conda', 'PATH': '/usr/bin'}
-        with patch('symfluence.models.execution.model_executor.sys') as mock_sys:
+        with patch('symfluence.core.modeling.execution.model_executor.sys') as mock_sys:
             mock_sys.platform = 'win32'
             augment_conda_library_paths(env)
         assert conda_lib in env['PATH']
@@ -591,7 +592,7 @@ class TestAugmentCondaLibraryPaths:
     def test_idempotent(self):
         """Test that calling twice doesn't duplicate the path."""
         env = {'CONDA_PREFIX': '/opt/conda', 'LD_LIBRARY_PATH': '/usr/lib'}
-        with patch('symfluence.models.execution.model_executor.sys') as mock_sys:
+        with patch('symfluence.core.modeling.execution.model_executor.sys') as mock_sys:
             mock_sys.platform = 'linux'
             augment_conda_library_paths(env)
             first_value = env['LD_LIBRARY_PATH']
@@ -601,7 +602,7 @@ class TestAugmentCondaLibraryPaths:
     def test_empty_existing_path(self):
         """Test augmentation when the library path variable is empty."""
         env = {'CONDA_PREFIX': '/opt/conda'}
-        with patch('symfluence.models.execution.model_executor.sys') as mock_sys:
+        with patch('symfluence.core.modeling.execution.model_executor.sys') as mock_sys:
             mock_sys.platform = 'linux'
             augment_conda_library_paths(env)
         assert env['LD_LIBRARY_PATH'] == os.path.join('/opt/conda', 'lib')
@@ -610,9 +611,9 @@ class TestAugmentCondaLibraryPaths:
         """Test that execute_model_subprocess passes conda-augmented env to subprocess."""
         log_file = temp_dir / 'test.log'
 
-        with patch('subprocess.run') as mock_run, \
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run, \
              patch.dict(os.environ, {'CONDA_PREFIX': '/opt/conda'}, clear=False), \
-             patch('symfluence.models.mixins.subprocess_execution.augment_conda_library_paths') as mock_augment:
+             patch('symfluence.core.modeling.mixins.subprocess_execution.augment_conda_library_paths') as mock_augment:
             mock_result = Mock()
             mock_result.returncode = 0
             mock_run.return_value = mock_result
@@ -632,7 +633,7 @@ class TestExecuteSubprocess:
         """Test that execute_subprocess returns an ExecutionResult."""
         log_file = temp_dir / 'test.log'
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_result = Mock()
             mock_result.returncode = 0
             mock_result.stdout = None
@@ -654,7 +655,7 @@ class TestExecuteSubprocess:
         """Test non-zero exit code returns ExecutionResult with success=False."""
         log_file = temp_dir / 'test.log'
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_result = Mock()
             mock_result.returncode = 42
             mock_result.stdout = None
@@ -676,7 +677,7 @@ class TestExecuteSubprocess:
         """Test that check=True raises CalledProcessError on non-zero exit."""
         log_file = temp_dir / 'test.log'
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_result = Mock()
             mock_result.returncode = 1
             mock_result.stdout = None
@@ -694,7 +695,7 @@ class TestExecuteSubprocess:
         """Test that timeout returns ExecutionResult rather than raising."""
         log_file = temp_dir / 'test.log'
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_run.side_effect = subprocess.TimeoutExpired('test_cmd', 5)
 
             result = runner.execute_subprocess(
@@ -713,7 +714,7 @@ class TestExecuteSubprocess:
         """Test that execution duration is tracked."""
         log_file = temp_dir / 'test.log'
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_result = Mock()
             mock_result.returncode = 0
             mock_result.stdout = None
@@ -732,7 +733,7 @@ class TestExecuteSubprocess:
         """Test that custom env vars are merged."""
         log_file = temp_dir / 'test.log'
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_result = Mock()
             mock_result.returncode = 0
             mock_result.stdout = None
@@ -753,7 +754,7 @@ class TestExecuteSubprocess:
         """Test that log directory is created if missing."""
         log_file = temp_dir / 'deep' / 'nested' / 'dir' / 'test.log'
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_result = Mock()
             mock_result.returncode = 0
             mock_result.stdout = None
@@ -772,7 +773,7 @@ class TestExecuteSubprocess:
         """Test custom success message is logged."""
         log_file = temp_dir / 'test.log'
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_result = Mock()
             mock_result.returncode = 0
             mock_result.stdout = None
@@ -796,7 +797,7 @@ class TestExecuteModelSubprocessDeprecation:
         """Test that execute_model_subprocess emits a DeprecationWarning."""
         log_file = temp_dir / 'test.log'
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_result = Mock()
             mock_result.returncode = 0
             mock_run.return_value = mock_result
@@ -814,7 +815,7 @@ class TestExecuteModelSubprocessDeprecation:
         """Test that deprecated method still returns CompletedProcess."""
         log_file = temp_dir / 'test.log'
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_result = Mock(spec=subprocess.CompletedProcess)
             mock_result.returncode = 0
             mock_run.return_value = mock_result
@@ -885,7 +886,7 @@ class TestSlurmMethodsOnBaseRunner:
         """Test execute_in_mode with LOCAL mode delegates to execute_subprocess."""
         log_file = temp_dir / 'test.log'
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_result = Mock()
             mock_result.returncode = 0
             mock_result.stdout = None
@@ -915,7 +916,7 @@ class TestSlurmMethodsOnBaseRunner:
         """Test run_with_retry succeeds on first attempt."""
         log_file = temp_dir / 'test.log'
 
-        with patch('subprocess.run') as mock_run:
+        with patch('symfluence.core.modeling.mixins.subprocess_execution.run_subprocess') as mock_run:
             mock_result = Mock()
             mock_result.returncode = 0
             mock_result.stdout = None
@@ -939,7 +940,7 @@ class TestRunnerHierarchyBackwardCompat:
 
     def test_pattern_c_with_model_executor(self, base_config, mock_logger):
         """Test Pattern C: BaseModelRunner + ModelExecutor works."""
-        from symfluence.models.execution.model_executor import ModelExecutor
+        from symfluence.core.modeling.execution.model_executor import ModelExecutor
 
         class PatternCRunner(BaseModelRunner, ModelExecutor):
             def _get_model_name(self):
@@ -956,7 +957,7 @@ class TestRunnerHierarchyBackwardCompat:
 
     def test_pattern_b_with_unified_executor(self, base_config, mock_logger):
         """Test Pattern B: BaseModelRunner + UnifiedModelExecutor works."""
-        from symfluence.models.execution.unified_executor import UnifiedModelExecutor
+        from symfluence.core.modeling.execution.unified_executor import UnifiedModelExecutor
 
         class PatternBRunner(BaseModelRunner, UnifiedModelExecutor):
             def _get_model_name(self):
@@ -998,10 +999,6 @@ class TestNpmExecutableFallback:
     (`installs/summa/bin/summa_sundials.exe`). When the source path is absent the
     runner must fall back to the npm bundle so workflows run on npm-only installs.
     """
-
-    @pytest.fixture(autouse=True)
-    def _clear_npm_env(self, monkeypatch):
-        monkeypatch.delenv("SYMFLUENCE_NPM_DIST_BIN", raising=False)
 
     def test_source_install_preferred_over_npm(self, runner, temp_dir, monkeypatch):
         """When the source-install exe exists, the npm bundle is not consulted."""
@@ -1059,6 +1056,28 @@ class TestNpmExecutableFallback:
         )
         assert result.resolve() == (npm_bin / "customtool").resolve()
 
+    def test_npm_canonical_name_resolves_with_empty_registry(self, runner, temp_dir, monkeypatch):
+        """Canonical resolution must not depend on live registry state.
+
+        In a full-suite worker the build-instructions registry can be empty or
+        partially resolved (plugin load order); the install-directory
+        convention (installs/<tool>/... -> <tool>) must still resolve the npm
+        binary so npm-only installs work regardless.
+        """
+        from symfluence.core.registries import R
+
+        npm_bin = temp_dir / "npm" / "dist" / "bin"
+        npm_bin.mkdir(parents=True)
+        (npm_bin / "summa").write_text("#!/bin/sh\n")
+        monkeypatch.setenv("SYMFLUENCE_NPM_DIST_BIN", str(npm_bin))
+        monkeypatch.setattr(R.build_instructions, "items", lambda: [])
+
+        result = runner.get_model_executable(
+            "SUMMA_INSTALL_PATH", "installs/summa/bin",
+            default_exe_name="summa_sundials.exe",
+        )
+        assert result.resolve() == (npm_bin / "summa").resolve()
+
     def test_must_exist_raises_when_neither_source_nor_npm(self, runner, temp_dir, monkeypatch):
         """must_exist still raises if neither source nor npm has the binary."""
         npm_bin = temp_dir / "npm" / "dist" / "bin"
@@ -1091,3 +1110,89 @@ class TestNpmExecutableFallback:
         d.mkdir()
         monkeypatch.setenv("SYMFLUENCE_NPM_DIST_BIN", str(d))
         assert BaseModelRunner._find_npm_bin_dir() == d
+
+
+class TestWindowsExeSuffixFallback:
+    """Windows builds emit ``<name>.exe`` for POSIX-named executables (#349-adjacent).
+
+    Model definitions declare bare names (``gsflow``, ``prms``) because the
+    build scripts run under MSYS bash, where ``[ -f bin/gsflow ]`` and
+    ``cp x bin/gsflow`` transparently resolve to ``gsflow.exe``. The install
+    verifier already accepts either name (``check_type: exists_any``); before
+    this fix the runtime resolver did not, so a GSFLOW that had built
+    perfectly well was reported as "Model executable not found".
+    """
+
+    @pytest.fixture
+    def _as_windows(self, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "win32")
+
+    def test_exe_suffix_found_when_bare_name_absent(self, runner, temp_dir, _as_windows):
+        """A bare declared name resolves to the .exe that was actually built."""
+        install = temp_dir / "data" / "installs" / "gsflow" / "bin"
+        install.mkdir(parents=True)
+        (install / "gsflow.exe").write_text("MZ")
+
+        result = runner.get_model_executable(
+            "GSFLOW_INSTALL_PATH", "installs/gsflow/bin",
+            default_exe_name="gsflow", must_exist=True,
+        )
+        assert result.resolve() == (install / "gsflow.exe").resolve()
+
+    def test_extensionless_binary_still_wins(self, runner, temp_dir, _as_windows):
+        """HYPE ships an extensionless binary on Windows; it must keep working."""
+        install = temp_dir / "data" / "installs" / "hype" / "bin"
+        install.mkdir(parents=True)
+        (install / "hype").write_text("MZ")
+        (install / "hype.exe").write_text("MZ")
+
+        result = runner.get_model_executable(
+            "HYPE_INSTALL_PATH", "installs/hype/bin",
+            default_exe_name="hype", must_exist=True,
+        )
+        assert result.resolve() == (install / "hype").resolve()
+
+    def test_candidates_search_tries_exe_suffix(self, runner, temp_dir, _as_windows):
+        """The candidate-subdirectory branch (PRMS, NGEN) gets the same fallback."""
+        install = temp_dir / "data" / "installs" / "prms" / "bin"
+        install.mkdir(parents=True)
+        (install / "prms.exe").write_text("MZ")
+
+        result = runner.get_model_executable(
+            "PRMS_INSTALL_PATH", "installs/prms",
+            default_exe_name="prms", candidates=["bin", ""], must_exist=True,
+        )
+        assert result.resolve() == (install / "prms.exe").resolve()
+
+    def test_no_suffix_appended_off_windows(self, runner, temp_dir, monkeypatch):
+        """POSIX platforms must not start matching stray .exe files."""
+        monkeypatch.setattr(sys, "platform", "linux")
+        install = temp_dir / "data" / "installs" / "gsflow" / "bin"
+        install.mkdir(parents=True)
+        (install / "gsflow.exe").write_text("MZ")
+
+        with pytest.raises(FileNotFoundError):
+            runner.get_model_executable(
+                "GSFLOW_INSTALL_PATH", "installs/gsflow/bin",
+                default_exe_name="gsflow", must_exist=True,
+            )
+
+    def test_error_lists_every_name_searched(self, runner, temp_dir, _as_windows):
+        """The failure must say what it looked for, not just one bare path."""
+        with pytest.raises(FileNotFoundError) as excinfo:
+            runner.get_model_executable(
+                "GSFLOW_INSTALL_PATH", "installs/gsflow/bin",
+                default_exe_name="gsflow", must_exist=True,
+            )
+        message = str(excinfo.value)
+        assert "gsflow.exe" in message
+        assert "Searched:" in message
+
+    def test_variants_helper(self, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "win32")
+        assert BaseModelRunner._exe_name_variants("gsflow") == ["gsflow", "gsflow.exe"]
+        # Already-suffixed names are left alone.
+        assert BaseModelRunner._exe_name_variants("summa.exe") == ["summa.exe"]
+        assert BaseModelRunner._exe_name_variants(None) == []
+        monkeypatch.setattr(sys, "platform", "linux")
+        assert BaseModelRunner._exe_name_variants("gsflow") == ["gsflow"]

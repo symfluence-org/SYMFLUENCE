@@ -16,8 +16,8 @@ from typing import Dict, Optional, Tuple
 import pandas as pd
 import xarray as xr
 
+from symfluence.core.modeling.base.standard_postprocessor import StandardModelPostProcessor
 from symfluence.core.registries import R
-from symfluence.models.base.standard_postprocessor import StandardModelPostProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -61,10 +61,7 @@ class CLMPostProcessor(StandardModelPostProcessor):
             Tuple of (streamflow Series in m3/s, metadata dict)
         """
         if output_dir is None:
-            output_dir = (
-                self.project_dir / "simulations"
-                / self.config.domain.experiment_id / "CLM"
-            )
+            output_dir = self.get_simulation_dir('CLM', self.config.domain.experiment_id)
 
         # Find history files
         hist_files = sorted(output_dir.glob("*.clm2.h0.*.nc"))
@@ -129,24 +126,13 @@ class CLMPostProcessor(StandardModelPostProcessor):
         return sim_series, metadata
 
     def _get_catchment_area(self) -> float:
-        """Get catchment area in km2."""
-        # Try from config
+        """Get catchment area in km2 (config, else domain shapefile; raises if neither)."""
         area = self._get_config_value(
             lambda: self.config.domain.catchment_area,
             default=None,
             dict_key='CATCHMENT_AREA',
         )
-        if area:
-            return float(area)
-
-        # Try from shapefile
-        try:
-            from symfluence.evaluation.utilities.streamflow_metrics import StreamflowMetrics
-            metrics = StreamflowMetrics()
-            return metrics.get_catchment_area(
-                self.config_dict, self.project_dir, self.domain_name,
-                source='shapefile'
-            )
-        except Exception:  # noqa: BLE001 — model execution resilience
-            logger.warning("Could not determine catchment area, using default 2210 km2", exc_info=True)
-            return 2210.0
+        from symfluence.core.metrics.streamflow_metrics import require_catchment_area_km2
+        return require_catchment_area_km2(
+            self.config_dict, self.project_dir, self.domain_name, configured_km2=area,
+        )

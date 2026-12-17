@@ -123,6 +123,9 @@ class DomainConfig(BaseModel):
     calibration_start_date: Optional[str] = Field(default=None, alias='CALIBRATION_START_DATE')
     calibration_end_date: Optional[str] = Field(default=None, alias='CALIBRATION_END_DATE')
     evaluation_period: Optional[str] = Field(default=None, alias='EVALUATION_PERIOD')
+    # Optional third, independent hold-out period: scored and reported in the
+    # final evaluation, never used for optimisation or model selection.
+    test_period: Optional[str] = Field(default=None, alias='TEST_PERIOD')
     spinup_period: Optional[str] = Field(default=None, alias='SPINUP_PERIOD')
 
     # Required spatial definition
@@ -168,6 +171,28 @@ class DomainConfig(BaseModel):
 
     # Catchment area (km2) - used for unit conversions (e.g., CLM QRUNOFF mm/s -> m3/s)
     catchment_area: Optional[float] = Field(default=None, alias='CATCHMENT_AREA')
+
+    @field_validator('discretization')
+    @classmethod
+    def validate_discretization(cls, v):
+        """Each comma-separated SUB_GRID_DISCRETIZATION attribute must be a known method."""
+        from .choices import (
+            DISCRETIZATION_ACCEPTED,
+            DISCRETIZATION_METHODS,
+            unknown_value_message,
+        )
+
+        for attr in str(v).split(','):
+            token = attr.strip().lower()
+            if token not in DISCRETIZATION_ACCEPTED:
+                raise ValueError(unknown_value_message(
+                    'SUB_GRID_DISCRETIZATION', attr.strip(), DISCRETIZATION_METHODS))
+        return v
+
+    @property
+    def catchment_area_km2(self) -> Optional[float]:
+        """Compatibility accessor for model plugins using explicit area units."""
+        return self.catchment_area
 
     # Data access
     data_access: str = Field(default='cloud', alias='DATA_ACCESS')

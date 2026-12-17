@@ -22,6 +22,36 @@ from typing import Any, Dict, List, Optional
 import yaml
 
 
+def which_with_scripts(cmd: str, path: Optional[str] = None) -> Optional[str]:
+    """``shutil.which`` plus a Windows fallback for extensionless scripts.
+
+    On Windows, ``shutil.which`` only matches ``cmd + ext`` for the
+    extensions in ``PATHEXT`` (.EXE, .BAT, ...), so the extensionless
+    POSIX shell-script wrappers that MSYS2 ships (``gdal-config``,
+    ``geos-config``, ``nf-config``, ...) are never found even when their
+    directory is on PATH. Fall back to a plain filename probe across the
+    PATH directories so those scripts count as present.
+
+    Args:
+        cmd: Command name to look up.
+        path: PATH string to search (defaults to ``os.environ['PATH']``).
+
+    Returns:
+        Absolute path to the command, or None if not found.
+    """
+    found = shutil.which(cmd, path=path)
+    if found or sys.platform != "win32":
+        return found
+    search_path = path if path is not None else os.environ.get("PATH", "")
+    for d in search_path.split(os.pathsep):
+        if not d:
+            continue
+        candidate = os.path.join(d, cmd)
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
 class Platform(Enum):
     """Detected package-manager platform."""
     APT = "apt"
@@ -92,6 +122,38 @@ class SystemDepsRegistry:
 
         with open(registry_path, "r", encoding="utf-8") as f:
             self._registry = yaml.safe_load(f)
+
+    # ── Contribution seam (service decomposition) ───────────────────
+
+    def register_tool_requirements(
+        self,
+        tool_name: str,
+        required: Optional[List[str]] = None,
+        optional: Optional[List[str]] = None,
+        extra_deps: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> None:
+        """Register a tool's system-dependency requirements at runtime.
+
+        The seam for model packages (in-tree or external): declare which
+        dependency ids the tool builds against, and optionally contribute new
+        dependency definitions (same shape as the ``dependencies:`` entries in
+        ``system_deps.yml``). Central definitions win on id collisions so
+        shared toolchain entries stay the single source of truth.
+        """
+        if self._registry is None:
+            # Normally loaded by the singleton's __init__; guard for direct use.
+            self._load_registry()
+        deps = self._registry.setdefault("dependencies", {})
+        for dep_id, definition in (extra_deps or {}).items():
+            deps.setdefault(dep_id, definition)
+        tools = self._registry.setdefault("tool_requirements", {})
+        entry = tools.setdefault(tool_name.lower(), {"required": [], "optional": []})
+        for dep_id in required or []:
+            if dep_id not in entry.setdefault("required", []):
+                entry["required"].append(dep_id)
+        for dep_id in optional or []:
+            if dep_id not in entry.setdefault("optional", []):
+                entry["optional"].append(dep_id)
 
     # ── Platform detection ───────────────────────────────────────────
 
@@ -192,7 +254,7 @@ class SystemDepsRegistry:
         for cmd in commands_to_try:
             if not cmd:
                 continue
-            location = shutil.which(cmd)
+            location = which_with_scripts(cmd)
             if location:
                 found = True
                 path = location

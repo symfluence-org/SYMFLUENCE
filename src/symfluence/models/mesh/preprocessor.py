@@ -9,14 +9,15 @@ Uses meshflow exclusively for all preprocessing - both lumped and distributed mo
 """
 from __future__ import annotations
 
+import glob
 import logging
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Dict
 
+from symfluence.core.modeling.base import BaseModelPreProcessor
 from symfluence.core.registries import R
 
-from ..base import BaseModelPreProcessor
 from .preprocessing import (
     MESHConfigDefaults,
     MESHConfigGenerator,
@@ -175,7 +176,8 @@ class MESHPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             self._forcing_processor = MESHForcingProcessor(
                 self.forcing_dir,
                 self._meshflow_config,
-                self.logger
+                self.logger,
+                forcing_selector=self._select_run_forcing,
             )
         assert self._forcing_processor is not None
         return self._forcing_processor
@@ -200,7 +202,10 @@ class MESHPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
     def _get_spatial_mode(self) -> str:
         """Determine MESH spatial mode from configuration."""
-        spatial_mode = self._get_config_value(lambda: self.config.model.mesh.spatial_mode, default='auto')
+        spatial_mode = self._get_config_value(
+            lambda: self.config.model.mesh.spatial_mode,
+            dict_key='MESH_SPATIAL_MODE',
+        )
 
         if spatial_mode != 'auto':
             return spatial_mode
@@ -259,11 +264,121 @@ class MESHPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         self.parameter_fixer.fix_hydrology_wf_r2()
         self.parameter_fixer.fix_missing_hydrology_params()
+        # Multi-GRU domains need one hydrology value per GRU; expand after any
+        # ordinary hydrology fixes, before final frozen-soil targeting.
+        self.parameter_fixer.fix_gru_dependent_hydrology_params()
         self.parameter_fixer.fix_class_initial_conditions()
         self.parameter_fixer.fix_class_vegetation_parameters()
+        # Config-driven overrides of regime-determining CLASS/hydrology fields
+        # (applied last so they win over meshflow-derived defaults).
+        self.parameter_fixer.apply_class_field_overrides()
+        self.parameter_fixer.apply_hydrology_field_overrides()
         self.parameter_fixer.fix_reservoir_file()
         self.parameter_fixer.configure_lumped_outputs()
         self.parameter_fixer.create_safe_forcing()
+        spatial_units = self._get_config_value(lambda: self.config.model.mesh.spatial_units, default=None)
+        if spatial_units:
+            from .preprocessing.spatial_units import prepare_spatial_units
+            prepare_spatial_units(self.forcing_dir, spatial_units, self.config.model.mesh.spatial_forcing)
+        self._prepare_glacier_inputs()
+        from .preprocessing.frozen_soil import prepare_frozen_soil
+        prepare_frozen_soil(self.forcing_dir, self.config.model.mesh.frozen_soil_parameters)
+
+    def _prepare_glacier_inputs(self) -> None:
+        """Apply the opt-in ice split last, after all ordinary input fixers."""
+        mode = self._get_config_value(lambda: self.config.model.mesh.glacier_mode, dict_key='MESH_GLACIER_MODE')
+        if mode == 'none':
+            return
+        import json
+        import os
+        import shutil
+        import tempfile
+
+        from .preprocessing.glacier_writer import write_glacier_bundle
+
+        cfg = self.config.model.mesh
+        manifest = json.loads(Path(cfg.glacier_manifest).read_text())
+        names = ['MESH_parameters_CLASS.ini', 'MESH_parameters_hydrology.ini', 'MESH_drainage_database.nc']
+        # Stage only the files changed by the writer, never copy forcing volumes.
+        with tempfile.TemporaryDirectory(dir=self.forcing_dir.parent, prefix='.glacier-') as temporary:
+            root = Path(temporary)
+            source = root/'source'
+            source.mkdir()
+            for name in names:
+                shutil.copy2(self.forcing_dir/name, source/name)
+            write_glacier_bundle(source, root/'ice', manifest, unit_ids=cfg.glacier_unit_ids,
+                                 albedo_visible=cfg.glacier_albedo_visible,
+                                 albedo_infrared=cfg.glacier_albedo_infrared,
+                                 temperature_c=cfg.glacier_temperature_c,
+                                 finite_storage=mode == 'finite_ice_guard')
+            extra = ['MESH_glacier_storage.ini'] if mode == 'finite_ice_guard' else []
+            for name in names + ['glacier_manifest.json'] + extra:
+                os.replace(root/'ice'/name, self.forcing_dir/name)
+            if not extra:
+                (self.forcing_dir/'MESH_glacier_storage.ini').unlink(missing_ok=True)
+        self.logger.info(f'Prepared glacier mode {mode}; no exposed-bed transition is supported')
+
+    def _select_meshflow_forcing(
+        self, forcing_files_path: Path, forcing_files_glob: str
+    ) -> str:
+        """Scope the forcing input handed to meshflow to THIS run's discretization.
+
+        A model-ready forcing store can legitimately hold more than one spatial
+        discretization of the same domain side by side (issue #339): a lumped
+        ``hru=1`` remap next to a ``grus``/elevation remap, each stamped with a
+        discretization token in its filename. meshflow's ``core.forcing_files ==
+        'single'`` path merges every file matched by the ``*.nc`` glob with
+        ``combine_by_coords``; when the glob catches two remaps of the SAME
+        domain that overlap in time (e.g. ``..._remapped_<hash>.nc`` beside
+        ``..._remapped_grus_<hash>.nc``), xarray has no monotonic coordinate to
+        order them by and dies with "Could not find any dimension coordinates to
+        use to order the Dataset objects for concatenation" — the MESH exp-02
+        preprocessing failure on native Windows.
+
+        Narrow the glob to the files remapped onto this run's HRU set
+        (``_select_run_forcing``: discretization plus catchment geometry, the
+        same token the remap writer stamps). Return an explicit single-file path when exactly one matches
+        (meshflow reads it directly, no concat), a token-scoped glob when a
+        subset of a larger multi-chunk store matches, or the original glob
+        unchanged when selection is a no-op (single-discretization stores, or
+        stores predating namespacing) so nothing regresses.
+        """
+        from symfluence.core.modeling.forcing_naming import discretization_key_from_name
+
+        resolved = sorted(glob.glob(forcing_files_glob))
+        if len(resolved) <= 1:
+            # 0 files: let meshflow raise its own "no forcing files" error.
+            # 1 file: nothing to disambiguate.
+            return forcing_files_glob
+
+        discretization = self._get_config_value(
+            lambda: self.config.domain.discretization,
+            dict_key='SUB_GRID_DISCRETIZATION',
+        )
+        selected = [str(p) for p in self._select_run_forcing(resolved)]
+
+        if len(selected) == len(resolved):
+            # No token matched — a single-discretization / pre-namespacing store.
+            # These are same-discretization time chunks meshflow can order by
+            # time; pass the glob through unchanged.
+            return forcing_files_glob
+
+        if len(selected) == 1:
+            self.logger.info(
+                f"Selected forcing file for discretization "
+                f"'{discretization}': {Path(selected[0]).name}"
+            )
+            return selected[0]
+
+        # A multi-chunk subset of one discretization: scope the glob to its token
+        # so meshflow re-globs only those chunks (orderable by time).
+        token = discretization_key_from_name(Path(selected[0]).name)
+        scoped = str(forcing_files_path / f'*_remapped_{token}*.nc')
+        self.logger.info(
+            f"Scoped forcing glob to discretization '{discretization}' "
+            f"(token '{token}'): {len(selected)} file(s)"
+        )
+        return scoped
 
     def _create_meshflow_config(self) -> Dict[str, Any]:
         """
@@ -292,6 +407,9 @@ class MESHPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             )
         )
         forcing_files_glob = str(forcing_files_path / '*.nc')
+        forcing_files_value = self._select_meshflow_forcing(
+            forcing_files_path, forcing_files_glob
+        )
 
         # Landcover stats file
         landcover_path = self._get_landcover_path(_get_mesh_config_value)
@@ -319,15 +437,40 @@ class MESHPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             sim_start_date = '2001-01-01 00:00:00'
             sim_end_date = '2010-12-31 23:00:00'
 
-        # Get GRU mapping
-        gru_mapping = MESHConfigDefaults.get_gru_mapping_for_classes(detected_gru_classes)
+        # Which classification the class ids are in decides their names and
+        # CLASS parameter types: the same id means different land cover in
+        # NALCMS and IGBP (15 is cropland in one, snow and ice in the other).
+        user_classes = _get_mesh_config_value('MESH_LANDCOVER_CLASSES', None)
+        user_gru_mapping = _get_mesh_config_value('MESH_GRU_MAPPING', None)
+        if user_classes is not None and user_gru_mapping is not None:
+            # Names and types both supplied: no built-in table is used.
+            all_landcover_classes = user_classes
+            gru_mapping = user_gru_mapping
+        else:
+            classification = MESHConfigDefaults.detect_landcover_classification(
+                landcover_path,
+                self._get_config_value(
+                    lambda: self.config.model.mesh.landcover_classification,
+                    dict_key='MESH_LANDCOVER_CLASSIFICATION',
+                ),
+                self._get_config_value(lambda: self.config.domain.land_class_source, dict_key='LAND_CLASS_SOURCE'),
+            )
+            self.logger.info(
+                f"MESH land-cover classification: {classification.upper()} "
+                f"(class ids {detected_gru_classes})")
+            all_landcover_classes = (
+                user_classes if user_classes is not None
+                else MESHConfigDefaults.landcover_classes_for(classification))
+            MESHConfigDefaults.check_class_ids(
+                detected_gru_classes, classification, all_landcover_classes)
+            gru_mapping = MESHConfigDefaults.get_gru_mapping_for_classes(
+                detected_gru_classes, classification)
 
         # Filter landcover_classes to only include detected classes
         # This prevents meshflow NGRU dimension mismatch errors
-        all_landcover_classes = _get_mesh_config_value('MESH_LANDCOVER_CLASSES', MESHConfigDefaults.LANDCOVER_CLASSES)
         if detected_gru_classes:
             landcover_classes = {k: v for k, v in all_landcover_classes.items() if k in detected_gru_classes}
-            self.logger.info(f"Filtered landcover_classes to detected classes: {list(landcover_classes.keys())}")
+            self.logger.debug(f"Filtered landcover_classes to detected classes: {list(landcover_classes.keys())}")
         else:
             landcover_classes = all_landcover_classes
 
@@ -341,7 +484,7 @@ class MESHPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             'riv': str(self.rivers_path / self.rivers_name),
             'cat': str(self.catchment_path / self.catchment_name),
             'landcover': str(landcover_path),
-            'forcing_files': forcing_files_glob,
+            'forcing_files': forcing_files_value,
             'forcing_vars': _get_mesh_config_value('MESH_FORCING_VARS', MESHConfigDefaults.FORCING_VARS),
             'forcing_units': _get_mesh_config_value('MESH_FORCING_UNITS', MESHConfigDefaults.FORCING_UNITS),
             'forcing_to_units': _get_mesh_config_value('MESH_FORCING_TO_UNITS', MESHConfigDefaults.FORCING_TO_UNITS),
@@ -372,31 +515,22 @@ class MESHPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         Returns:
             Path to the landcover statistics CSV file.
         """
-        landcover_stats_path = _get_config_value('MESH_LANDCOVER_STATS_PATH', None)
+        found = MESHConfigDefaults.find_landcover_stats(_get_config_value, self.project_attributes_dir)
+        if found is not None:
+            if _get_config_value('MESH_LANDCOVER_STATS_PATH', None) is None:
+                self.logger.info(f"Using landcover file: {found.name}")
+            return str(found)
 
-        if landcover_stats_path:
-            path = Path(landcover_stats_path)
-            if path.exists():
-                return str(path)
-
-        landcover_file = _get_config_value(
-            'MESH_LANDCOVER_STATS_FILE',
-            'modified_domain_stats_NA_NALCMS_landcover_2020_30m.csv',
-        )
         landcover_dir = Path(
             _get_config_value(
                 'MESH_LANDCOVER_STATS_DIR',
                 self.project_attributes_dir / 'gistool-outputs',
             )
         )
-        landcover_path = landcover_dir / landcover_file
-
-        # If the default file doesn't exist, look for any landcover CSV in the directory
-        if not landcover_path.exists() and landcover_dir.exists():
-            landcover_csvs = list(landcover_dir.glob('*landcover*.csv'))
-            if landcover_csvs:
-                self.logger.info(f"Using alternative landcover file: {landcover_csvs[0].name}")
-                return str(landcover_csvs[0])
+        landcover_path = landcover_dir / _get_config_value(
+            'MESH_LANDCOVER_STATS_FILE',
+            'modified_domain_stats_NA_NALCMS_landcover_2020_30m.csv',
+        )
 
         # If still not found, create a minimal landcover CSV file
         if not landcover_path.exists():
@@ -510,6 +644,10 @@ class MESHPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         self.drainage_database.fix_drainage_topology()
         self.drainage_database.ensure_completeness()
 
+        if self._get_config_value(lambda: self.config.model.mesh.spatial_units, default=None):
+            from .preprocessing.spatial_units import preserve_template_grus
+            preserve_template_grus(self.forcing_dir)
+
         # Check if using elevation band discretization
         if is_elevation_band_mode(self.config_dict):
             self._apply_elevation_band_grus()
@@ -522,8 +660,15 @@ class MESHPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         self.parameter_fixer.fix_run_options_output_dirs()
         self.parameter_fixer.fix_hydrology_wf_r2()
         self.parameter_fixer.fix_missing_hydrology_params()
+        # Multi-GRU domains need one hydrology value per GRU; expand after any
+        # ordinary hydrology fixes, before final frozen-soil targeting.
+        self.parameter_fixer.fix_gru_dependent_hydrology_params()
         self.parameter_fixer.fix_class_initial_conditions()
         self.parameter_fixer.fix_class_vegetation_parameters()
+        # Config-driven overrides of regime-determining CLASS/hydrology fields
+        # (applied last so they win over meshflow-derived defaults).
+        self.parameter_fixer.apply_class_field_overrides()
+        self.parameter_fixer.apply_hydrology_field_overrides()
         # Fix reservoir file after drainage database is finalized
         self.parameter_fixer.fix_reservoir_file()
         # Configure output for lumped mode calibration
@@ -541,10 +686,26 @@ class MESHPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         self.logger.info("Applying elevation band GRU discretization")
 
         # Determine lapse rate settings
-        apply_lapse = self._get_config_value(lambda: self.config.forcing.apply_lapse_rate, default=True)
+        apply_lapse = self._get_config_value(
+            lambda: self.config.forcing.apply_lapse_rate,
+            dict_key='APPLY_LAPSE_RATE',
+        )
         if isinstance(apply_lapse, str):
             apply_lapse = apply_lapse.lower() in ('true', '1', 'yes')
-        lapse_rate = float(self._get_config_value(lambda: self.config.forcing.lapse_rate, default=0.0065))
+        lapse_rate = float(self._get_config_value(lambda: self.config.forcing.lapse_rate, dict_key='LAPSE_RATE'))
+        # Orographic precipitation gradient (fraction of ref-elevation precip per
+        # metre). Default 0.0 = precip replicated unchanged (backwards-compatible).
+        # A positive value corrects reanalysis precip under-catch in steep basins.
+        precip_lapse_rate = float(self._get_config_value(
+            lambda: self.config.forcing.precip_lapse_rate,
+            dict_key='MESH_PRECIP_LAPSE_RATE',
+        ))
+        # Uniform gauge-undercatch correction (default 1.0 = unchanged). Orthogonal
+        # to the orographic gradient above; corrects net reanalysis precip bias.
+        precip_multiplier = float(self._get_config_value(
+            lambda: self.config.forcing.precip_multiplier,
+            dict_key='MESH_PRECIP_MULTIPLIER',
+        ))
 
         # Find elevation band HRU shapefile
         experiment_id = self.experiment_id
@@ -613,9 +774,15 @@ class MESHPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         # Apply forcing lapsing (only for multi-subbasin approach)
         if apply_lapse:
-            self.forcing_processor.apply_elevation_lapsing(elevation_info, lapse_rate)
+            self.forcing_processor.apply_elevation_lapsing(
+                elevation_info, lapse_rate,
+                precip_lapse_rate=precip_lapse_rate,
+                precip_multiplier=precip_multiplier,
+            )
 
         self.logger.info(
             f"Successfully configured {n_bands} elevation band GRUs for MESH"
             + (f" with temperature lapsing (rate={lapse_rate} K/m)" if apply_lapse else "")
+            + (f" and orographic precip lapsing (rate={precip_lapse_rate:g}/m)"
+               if apply_lapse and precip_lapse_rate != 0.0 else "")
         )

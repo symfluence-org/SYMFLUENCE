@@ -18,8 +18,9 @@ from pathlib import Path
 from typing import Optional
 
 from symfluence.core.exceptions import ModelExecutionError, symfluence_error_handler
+from symfluence.core.modeling.base.base_runner import BaseModelRunner
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.models.base.base_runner import BaseModelRunner
 
 logger = logging.getLogger(__name__)
 
@@ -59,12 +60,10 @@ class MODFLOWRunner(BaseModelRunner):
         )
 
     def _get_timeout(self) -> int:
-        return self._get_config_value(
-            lambda: self.config.model.modflow.timeout,
-            default=3600,
-        )
+        return self._get_config_value(lambda: self.config.model.modflow.timeout, dict_key='MODFLOW_TIMEOUT')
 
-    def run_modflow(self, sim_dir: Optional[Path] = None, coupling_source_dir: Optional[Path] = None, **kwargs) -> Optional[Path]:
+    def run_modflow(self, sim_dir: Optional[Path] = None, coupling_source_dir: Optional[Path] = None,
+                    prepare_recharge: bool = True, **kwargs) -> Optional[Path]:
         """
         Execute MODFLOW 6.
 
@@ -76,6 +75,9 @@ class MODFLOWRunner(BaseModelRunner):
                 the CoupledGWWorker during calibration, this points to the
                 iteration-specific SUMMA output so recharge reflects the
                 current parameter set (not the project-level default).
+            prepare_recharge: False keeps the gwf.rch already in the settings
+                directory (e.g. written by a coupling graph) instead of
+                rebuilding it from the land model's output.
 
         Returns:
             Path to output directory on success.
@@ -86,7 +88,8 @@ class MODFLOWRunner(BaseModelRunner):
         logger.debug(f"Running MODFLOW 6 for domain: {self.config.domain.name}")
 
         # Prepare coupled recharge from upstream land surface model
-        self._prepare_coupled_recharge(source_dir_override=coupling_source_dir)
+        if prepare_recharge:
+            self._prepare_coupled_recharge(source_dir_override=coupling_source_dir)
 
         with symfluence_error_handler(
             "MODFLOW 6 model execution",
@@ -95,10 +98,7 @@ class MODFLOWRunner(BaseModelRunner):
         ):
             # Setup output directory
             if sim_dir is None:
-                self.output_dir = (
-                    self.project_dir / "simulations"
-                    / self.config.domain.experiment_id / "MODFLOW"
-                )
+                self.output_dir = self.get_simulation_dir('MODFLOW', self.config.domain.experiment_id)
             else:
                 self.output_dir = sim_dir
 
@@ -118,7 +118,7 @@ class MODFLOWRunner(BaseModelRunner):
             env = os.environ.copy()
             timeout = self._get_timeout()
 
-            result = subprocess.run(
+            result = run_subprocess(
                 cmd,
                 cwd=str(self.output_dir),
                 env=env,
@@ -197,6 +197,10 @@ class MODFLOWRunner(BaseModelRunner):
             logger.debug("No coupling source configured — skipping recharge preparation")
             return
 
+        if self._grid_mode() == 'basin':
+            self._prepare_basin_recharge(coupling_source, source_output_dir)
+            return
+
         if not source_output_dir.exists():
             logger.warning(
                 f"Coupling source output directory not found: {source_output_dir}. "
@@ -208,7 +212,7 @@ class MODFLOWRunner(BaseModelRunner):
 
         recharge_var = self._get_config_value(
             lambda: self.config.model.modflow.recharge_variable,
-            default='scalarSoilDrainage',
+            dict_key='MODFLOW_RECHARGE_VARIABLE',
         )
 
         nc_files = sorted(source_output_dir.glob("*.nc"))
@@ -222,11 +226,51 @@ class MODFLOWRunner(BaseModelRunner):
             source_output_dir, variable=recharge_var,
         )
 
+        rch_path = self.write_lumped_recharge(recharge_series, coupler)
+        logger.debug(f"Wrote coupled recharge ({len(recharge_series)} days) to {rch_path}")
+
+    def write_lumped_recharge(self, recharge_series, coupler=None) -> Path:
+        """Write daily recharge (m/d) as the lumped model's gwf.rch, one block per TDIS stress period.
+
+        Period count and length come from the settings' gwf.tdis (else
+        MODFLOW_STRESS_PERIOD_LENGTH), so recharge is averaged over each period.
+        """
+        from symfluence.models.modflow.coupling import SUMMAToMODFLOWCoupler, read_tdis
+
+        coupler = coupler or SUMMAToMODFLOWCoupler(self.config_dict, logger_instance=logger)
+        nper, perlen = read_tdis(self.settings_dir)
+        if perlen is None:
+            perlen = float(self._get_config_value(
+                lambda: self.config.model.modflow.stress_period_length,
+                default=1.0, dict_key='MODFLOW_STRESS_PERIOD_LENGTH') or 1.0)
         rch_path = self.settings_dir / "gwf.rch"
         self.settings_dir.mkdir(parents=True, exist_ok=True)
-        coupler.write_modflow_recharge_rch(recharge_series, rch_path)
+        return coupler.write_modflow_recharge_rch(
+            recharge_series, rch_path, n_stress_periods=nper, stress_period_length=perlen)
 
-        logger.debug(f"Wrote coupled recharge ({len(recharge_series)} periods) to {rch_path}")
+    def _grid_mode(self) -> str:
+        return str(self._get_config_value(lambda: self.config.model.modflow.grid_mode, dict_key='MODFLOW_GRID_MODE')).lower()
+
+    def _prepare_basin_recharge(self, land: str, source_output_dir: Path) -> None:
+        """Basin mode: zone recharge from the land model's output -> RCH time series + TDIS."""
+        import pandas as pd
+
+        from .basin_model import WEIGHTS_FILE, set_simulation_length, write_coupling_record, write_recharge_timeseries
+        from .land_adapters import adapter_options, get_land_adapter
+
+        if not source_output_dir.exists():
+            raise ModelExecutionError(f"{land} output for MODFLOW recharge not found: {source_output_dir}")
+        land_settings = self.settings_dir.parent / land
+        if not land_settings.exists():
+            land_settings = self.project_dir / 'settings' / land
+        adapter = get_land_adapter(land, adapter_options(self.config_dict or self.config))
+        recharge = adapter.read_recharge(source_output_dir, land_settings)
+        weights = pd.read_csv(self.settings_dir / WEIGHTS_FILE)
+        dates = write_recharge_timeseries(self.settings_dir, recharge, sorted(weights.zone_id.unique()))
+        set_simulation_length(self.settings_dir, len(dates))
+        write_coupling_record(self.settings_dir, land, land_settings, source_output_dir, dates[0])
+        logger.debug(f"MODFLOW basin recharge from {land}: {len(dates)} days from {dates[0].date()}, "
+                     f"{len(recharge.columns)} zones")
 
     def _setup_sim_directory(self, sim_dir: Path) -> None:
         """Copy all MODFLOW input files to simulation directory."""
@@ -235,6 +279,12 @@ class MODFLOWRunner(BaseModelRunner):
                 f"MODFLOW settings directory not found: {self.settings_dir}. "
                 "Run preprocessing first."
             )
+        if self._grid_mode() == 'basin':
+            if Path(sim_dir).resolve() != self.settings_dir.resolve():
+                for src in self.settings_dir.iterdir():
+                    if src.is_file():
+                        shutil.copy2(src, Path(sim_dir) / src.name)
+            return
 
         # Copy all MODFLOW input files
         modflow_files = [
@@ -253,6 +303,12 @@ class MODFLOWRunner(BaseModelRunner):
 
     def _verify_output(self) -> None:
         """Verify MODFLOW produced valid output files."""
+        if self._grid_mode() == 'basin':
+            from .basin_model import BUDGET_CSV, check_run
+            check_run(self.output_dir)
+            if not (self.output_dir / BUDGET_CSV).exists():
+                raise ModelExecutionError(f"MODFLOW did not write {BUDGET_CSV} in {self.output_dir}")
+            return
         # Check for head and budget files
         hds_files = list(self.output_dir.glob("*.hds"))
         bud_files = list(self.output_dir.glob("*.bud"))

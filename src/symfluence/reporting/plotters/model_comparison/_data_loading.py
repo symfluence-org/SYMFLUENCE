@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 
 from symfluence.core.constants import ConfigKeys
+from symfluence.core.modeling.utilities.periods import split_period
 
 
 class ModelComparisonDataLoadingMixin:
@@ -211,7 +212,7 @@ class ModelComparisonDataLoadingMixin:
 
                 self.logger.info(f"Using mizuRoute variable: {routing_var}")
                 sim_reach_id = self._get_config_value(
-                    lambda: self.config.routing.sim_reach_id,
+                    lambda: self.config.evaluation.sim_reach_id,
                     default=None,
                     dict_key=ConfigKeys.SIM_REACH_ID,
                 )
@@ -384,12 +385,7 @@ class ModelComparisonDataLoadingMixin:
                 if "QRUNOFF" not in ds:
                     return None
                 qrunoff = ds["QRUNOFF"].values.squeeze()
-                area_m2 = float(
-                    self._get_config_value(
-                        lambda: self.config.domain.catchment_area,
-                        default=2210.0,
-                    )
-                ) * 1e6
+                area_m2 = self._require_basin_area_m2()
                 streamflow = qrunoff * area_m2 / 1000.0
                 time_idx = pd.DatetimeIndex(ds.time.values)
                 return pd.DataFrame({"CLM_discharge_cms": streamflow}, index=time_idx)
@@ -423,9 +419,10 @@ class ModelComparisonDataLoadingMixin:
             dict_key=ConfigKeys.SPINUP_PERIOD,
         )
         spinup_end = None
-        if spinup_period and "," in str(spinup_period):
+        spinup = split_period(spinup_period, allow_extra=True)
+        if spinup is not None:
             try:
-                spinup_end = pd.to_datetime(str(spinup_period).split(",")[1].strip())
+                spinup_end = pd.to_datetime(spinup[1])
             except (ValueError, pd.errors.ParserError, OverflowError):
                 pass
 
@@ -553,10 +550,7 @@ class ModelComparisonDataLoadingMixin:
                     )
                     if "QRUNOFF" in ds:
                         qrunoff = ds["QRUNOFF"].values.squeeze()
-                        area = basin_area_m2 or (
-                            float(self._get_config_value(lambda: self.config.domain.catchment_area, default=2210.0))
-                            * 1e6
-                        )
+                        area = basin_area_m2 or self._require_basin_area_m2()
                         streamflow = qrunoff * area / 1000.0
                         time_idx = pd.DatetimeIndex(ds.time.values)
                         results_df = pd.DataFrame(index=time_idx)
@@ -605,6 +599,14 @@ class ModelComparisonDataLoadingMixin:
             self.logger.warning(f"Error loading observations: {e}")
             return None
 
+    def _require_basin_area_m2(self) -> float:
+        """Basin area (m2) from CATCHMENT_AREA or the domain shapefiles; raises ValueError if neither."""
+        from symfluence.core.metrics.streamflow_metrics import require_catchment_area_km2
+        return require_catchment_area_km2(
+            self.config_dict, self.project_dir, self.domain_name,
+            configured_km2=self._get_config_value(lambda: self.config.domain.catchment_area, default=None),
+        ) * 1e6
+
     def _get_basin_area_m2(self) -> Optional[float]:
         try:
             import geopandas as gpd
@@ -644,14 +646,14 @@ class ModelComparisonDataLoadingMixin:
             dict_key=ConfigKeys.SPINUP_PERIOD,
         )
 
-        if not spinup_period or not isinstance(spinup_period, str):
+        if not isinstance(spinup_period, str):
             return None
-        if "," not in spinup_period:
+        spinup = split_period(spinup_period, allow_extra=True)
+        if spinup is None:
             return None
 
         try:
-            spinup_end_str = spinup_period.split(",")[1].strip()
-            return pd.to_datetime(spinup_end_str)
+            return pd.to_datetime(spinup[1])
         except (ValueError, pd.errors.ParserError, OverflowError) as e:
             self.logger.debug(f"Could not parse spinup period: {e}")
             return None

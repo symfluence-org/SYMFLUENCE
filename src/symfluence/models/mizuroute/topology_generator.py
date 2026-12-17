@@ -19,7 +19,12 @@ import geopandas as gpd
 import netCDF4 as nc4
 import numpy as np
 
-from symfluence.core.exceptions import FileOperationError
+from symfluence.core.exceptions import FileOperationError, ValidationError
+from symfluence.core.modeling.utilities.base_topology_generator import (
+    GRID_DEFINITION_METHODS,
+    BaseTopologyGenerator,
+    check_hru_to_seg_refs,
+)
 from symfluence.core.path_resolver import find_catchment_subfile
 
 if TYPE_CHECKING:
@@ -61,11 +66,20 @@ class MizuRouteTopologyGenerator:
         """
         self.pp.logger.info("Creating network topology file")
 
-        # Check for grid-based distribute mode
-        is_grid_distribute = self.pp.domain_definition_method == 'distribute'
-        if is_grid_distribute:
-            self._create_grid_topology_file()
-            return
+        # Grid-based mode. The typed config normalises the legacy
+        # 'distribute' to 'distributed', so testing only the legacy spelling
+        # sent every grid domain down the vector-network path below, which
+        # never ran cycle detection on the D8 graph.
+        if self.pp.domain_definition_method in GRID_DEFINITION_METHODS:
+            grid_path = self._find_grid_basins_path()
+            if grid_path is not None:
+                self._create_grid_topology_file(grid_path)
+                return
+            self.pp.logger.info(
+                "Domain method is grid-based but no grid-cell basins shapefile "
+                "(GRU_ID + D8 downstream column) was found; building topology "
+                "from the river network and basin shapefiles"
+            )
 
         # Check for point-scale mode
         is_point_scale = self.pp.domain_definition_method == 'point'
@@ -73,15 +87,20 @@ class MizuRouteTopologyGenerator:
             self._create_point_topology_file()
             return
 
-        river_network_path = self.pp._get_config_value(lambda: self.pp.config.paths.river_network_shp_path, default='default')
-        river_network_name = self.pp._get_config_value(lambda: self.pp.config.paths.river_network_shp_name, default='default')
+        river_network_path = self.pp._get_config_value(
+            lambda: self.pp.config.paths.river_network_path,
+            dict_key='RIVER_NETWORK_SHP_PATH',
+        )
+        river_network_name = self.pp._get_config_value(
+            lambda: self.pp.config.paths.river_network_name,
+            dict_key='RIVER_NETWORK_SHP_NAME',
+        )
         method_suffix = self.pp._get_method_suffix()
 
         # Check if this is lumped domain with distributed routing
         # If so, use the delineated river network (from distributed delineation)
         routing_delineation = self.pp._get_config_value(
-            lambda: self.pp.config.domain.routing,
-            default='lumped',
+            lambda: self.pp.config.domain.delineation.routing,
             dict_key='ROUTING_DELINEATION',
         )
         is_lumped_to_distributed = (
@@ -100,8 +119,14 @@ class MizuRouteTopologyGenerator:
         else:
             river_network_path = Path(river_network_path)
 
-        river_basin_path = self.pp._get_config_value(lambda: self.pp.config.paths.river_basins_path, default='default')
-        river_basin_name = self.pp._get_config_value(lambda: self.pp.config.paths.river_basins_name, default='default')
+        river_basin_path = self.pp._get_config_value(
+            lambda: self.pp.config.paths.river_basins_path,
+            dict_key='RIVER_BASINS_PATH',
+        )
+        river_basin_name = self.pp._get_config_value(
+            lambda: self.pp.config.paths.river_basins_name,
+            dict_key='RIVER_BASINS_NAME',
+        )
 
         if river_basin_name == 'default':
             river_basin_name = f"{self.pp.domain_name}_riverBasins_{routing_suffix}.shp"
@@ -158,7 +183,9 @@ class MizuRouteTopologyGenerator:
             num_seg = len(shp_river)
             num_hru = len(shp_catchments)
 
-            hru_to_seg_ids = shp_catchments['GRU_ID'].values.astype(int)  # Each GRU drains to segment with same ID
+            hru_to_seg_ids = shp_catchments[self.pp.basin_hru_to_seg_col].values.astype(int)
+            if not np.isin(hru_to_seg_ids, shp_river[self.pp.river_segid_col].values).all():
+                raise ValidationError('Delineated routing subcatchments reference missing river segments')
 
             # Convert fractional areas to actual areas (multiply by total basin area)
             total_basin_area = shp_basin[self.pp.basin_area_col].sum()
@@ -290,20 +317,17 @@ class MizuRouteTopologyGenerator:
             for seg_id, invalid_down_id in invalid_refs:
                 self.pp.logger.warning(f"  Segment {seg_id} had invalid downstream ID {invalid_down_id} -> set to -9999 (outlet)")
 
-        # Validate HRU-to-segment mapping
-        invalid_hru_refs = []
-        for i, hru_to_seg in enumerate(hru_to_seg_ids):
-            if hru_to_seg not in valid_seg_ids:
-                invalid_hru_refs.append((hru_ids[i], hru_to_seg))
-                # Find the closest valid segment or use the first segment
-                if len(valid_seg_ids) > 0:
-                    # Use the segment with closest ID
-                    closest_seg = min(valid_seg_ids, key=lambda x: abs(x - hru_to_seg))
-                    hru_to_seg_ids[i] = closest_seg
-                    self.pp.logger.warning(f"  HRU {hru_ids[i]} had invalid segment reference {hru_to_seg} -> set to {closest_seg}")
+        # Every HRU must drain to a segment that exists. (This used to
+        # rewire an unknown reference to the numerically closest segment id —
+        # an arbitrary reach — with only a warning.)
+        check_hru_to_seg_refs(hru_ids, hru_to_seg_ids, valid_seg_ids)
 
-        if invalid_hru_refs:
-            self.pp.logger.warning(f"Fixed {len(invalid_hru_refs)} invalid HRU-to-segment references")
+        # A vector network has no elevation to pick an outlet by, so a cycle
+        # is an error rather than something to break silently.
+        BaseTopologyGenerator.raise_on_routing_cycles(
+            shp_river[seg_id_col].values.astype(int),
+            shp_river[downseg_id_col].values.astype(int),
+        )
 
         # Create the netCDF file
         with nc4.Dataset(self.pp.setup_dir / topology_name, 'w', format='NETCDF4') as ncid:
@@ -327,7 +351,24 @@ class MizuRouteTopologyGenerator:
     # Grid-based topology
     # =========================================================================
 
-    def _create_grid_topology_file(self):
+    def _grid_basins_candidates(self):
+        """Grid-cell basins shapefile names: what the grid delineator writes
+        (``_riverBasins_{method_suffix}.shp``), then the legacy spelling."""
+        basins_dir = self.pp.project_dir / 'shapefiles' / 'river_basins'
+        names = [
+            f"{self.pp.domain_name}_riverBasins_{self.pp._get_method_suffix()}.shp",
+            f"{self.pp.domain_name}_riverBasins_distribute.shp",
+        ]
+        return [basins_dir / name for name in dict.fromkeys(names)]
+
+    def _find_grid_basins_path(self):
+        """First existing basins shapefile carrying the grid schema, else None."""
+        for candidate in self._grid_basins_candidates():
+            if candidate.exists() and BaseTopologyGenerator._has_grid_schema(candidate):
+                return candidate
+        return None
+
+    def _create_grid_topology_file(self, grid_path=None):
         """
         Create mizuRoute topology for grid-based distributed modeling.
 
@@ -337,11 +378,13 @@ class MizuRouteTopologyGenerator:
         self.pp.logger.info("Creating grid-based network topology for distributed mode")
 
         # Load grid shapefile with D8 topology
-        grid_path = self.pp.project_dir / 'shapefiles' / 'river_basins' / f"{self.pp.domain_name}_riverBasins_distribute.shp"
+        if grid_path is None:
+            grid_path = self._find_grid_basins_path()
 
-        if not grid_path.exists():
-            self.pp.logger.error(f"Grid basins shapefile not found: {grid_path}")
-            raise FileOperationError(f"Grid basins not found: {grid_path}")
+        if grid_path is None:
+            candidates = ", ".join(str(c) for c in self._grid_basins_candidates())
+            self.pp.logger.error(f"Grid basins shapefile not found; looked for: {candidates}")
+            raise FileOperationError(f"Grid basins not found; looked for: {candidates}")
 
         grid_gdf = gpd.read_file(grid_path)
         num_cells = len(grid_gdf)
@@ -398,7 +441,10 @@ class MizuRouteTopologyGenerator:
             self.pp.logger.warning(f"Fixed {invalid_count} invalid downstream segment references in grid topology")
 
         # Get cell size for segment length
-        grid_cell_size = self.pp._get_config_value(lambda: self.pp.config.model.mizuroute.grid_cell_size, default=1000.0)
+        grid_cell_size = self.pp._get_config_value(
+            lambda: self.pp.config.domain.grid_cell_size,
+            dict_key='GRID_CELL_SIZE',
+        )
         lengths = np.full(num_cells, float(grid_cell_size))
 
         # HRU variables (each cell is also an HRU)
@@ -526,7 +572,8 @@ class MizuRouteTopologyGenerator:
                 return True
 
             # Also check for string 'None' values (sometimes shapefiles store None as string)
-            if shp_river[seg_id_col].dtype == 'object':
+            # strings are ``object`` on pandas 2 and ``str`` on pandas 3
+            if shp_river[seg_id_col].dtype.kind not in 'iufb':
                 seg_ids_none_str = (shp_river[seg_id_col] == 'None').all()
                 downseg_ids_none_str = (shp_river[downseg_id_col] == 'None').all()
 
@@ -689,88 +736,10 @@ class MizuRouteTopologyGenerator:
             else:
                 adj[i] = -1
 
-        visited = set()
-        path_set = set()
-        path_stack = []
         cycles_found = 0
         fixed_down_ids = down_seg_ids.copy()
 
-        def visit(u):
-            nonlocal cycles_found
-
-            [(u, iter(adj.get(u, []) if u in adj and adj[u] != -1 else []))]
-            path_set.add(u)
-            path_stack.append(u)
-            visited.add(u)
-
-            # Iterative DFS to avoid recursion depth issues
-            curr = u
-            while True:
-                neighbor = adj.get(curr, -1)
-
-                if neighbor == -1:
-                    # End of path
-                    path_set.remove(curr)
-                    path_stack.pop()
-                    if not path_stack:
-                        break
-                    curr = path_stack[-1]
-                    continue
-
-                if neighbor in path_set:
-                    # Cycle detected
-                    cycle_nodes_idx = []
-                    # Extract cycle from path_stack
-                    try:
-                        start_pos = path_stack.index(neighbor)
-                        cycle_nodes_idx = path_stack[start_pos:]
-                    except ValueError:
-                        pass # Should not happen
-
-                    if cycle_nodes_idx:
-                        cycles_found += 1
-
-                        # Find node with lowest elevation in cycle
-                        min_elev = float('inf')
-                        sink_node_idx = -1
-
-                        for idx in cycle_nodes_idx:
-                            elev = elevations[idx]
-                            if elev < min_elev:
-                                min_elev = elev
-                                sink_node_idx = idx
-
-                        # Break cycle: make sink_node an outlet
-                        if sink_node_idx != -1:
-                            fixed_down_ids[sink_node_idx] = 0
-                            # Update adjacency to reflect break for future traversals
-                            adj[sink_node_idx] = -1
-
-                    # Backtrack
-                    path_set.remove(curr)
-                    path_stack.pop()
-                    if not path_stack:
-                        break
-                    curr = path_stack[-1]
-                    continue
-
-                if neighbor not in visited:
-                    visited.add(neighbor)
-                    path_set.add(neighbor)
-                    path_stack.append(neighbor)
-                    curr = neighbor
-                else:
-                    # Already visited, not a cycle
-                    path_set.remove(curr)
-                    path_stack.pop()
-                    if not path_stack:
-                        break
-                    curr = path_stack[-1]
-
-        # Iterative DFS wrapper
-        # The above nested function approach was a bit mix of recursive/iterative thinking.
-        # Let's implement a clean iterative DFS.
-
+        # Iterative DFS (no recursion-depth limit on long networks)
         visited = set()
         path_set = set()
 
@@ -842,15 +811,6 @@ class MizuRouteTopologyGenerator:
     def _create_topology_dimensions(self, ncid, num_seg, num_hru):
         ncid.createDimension('seg', num_seg)
         ncid.createDimension('hru', num_hru)
-
-    def _create_topology_variables(self, ncid, shp_river, shp_basin):
-        self._create_and_fill_nc_var(ncid, 'segId', 'int', 'seg', shp_river[self.pp.river_segid_col].values.astype(int), 'Unique ID of each stream segment', '-')
-        self._create_and_fill_nc_var(ncid, 'downSegId', 'int', 'seg', shp_river[self.pp.river_downsegid_col].values.astype(int), 'ID of the downstream segment', '-')
-        self._create_and_fill_nc_var(ncid, 'slope', 'f8', 'seg', shp_river[self.pp.river_slope_col].values.astype(float), 'Segment slope', '-')
-        self._create_and_fill_nc_var(ncid, 'length', 'f8', 'seg', shp_river[self.pp.river_length_col].values.astype(float), 'Segment length', 'm')
-        self._create_and_fill_nc_var(ncid, 'hruId', 'int', 'hru', shp_basin[self.pp.basin_gruid_col].values.astype(int), 'Unique hru ID', '-')
-        self._create_and_fill_nc_var(ncid, 'hruToSegId', 'int', 'hru', shp_basin[self.pp.basin_hru_to_seg_col].values.astype(int), 'ID of the stream segment to which the HRU discharges', '-')
-        self._create_and_fill_nc_var(ncid, 'area', 'f8', 'hru', shp_basin[self.pp.basin_area_col].values.astype(float), 'HRU area', 'm^2')
 
     def _create_and_fill_nc_var(self, ncid, var_name, var_type, dim, fill_data, long_name, units):
         ncvar = ncid.createVariable(var_name, var_type, (dim,))

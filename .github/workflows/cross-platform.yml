@@ -2,12 +2,20 @@ name: Cross-Platform Testing
 
 on:
   # Tiered: the full OS matrix runs after merge to develop/main, nightly, and on
-  # demand — NOT on every PR (the fast unit gate lives in ci.yml).
+  # demand — NOT on every PR. The fast unit gate lives in ci.yml, which also
+  # carries a lean windows-latest unit leg (uv, no conda/GDAL) so that
+  # platform-conditional Python fails a PR check rather than surfacing here
+  # after merge — the gap that left develop red on a POSIX-only signal.SIGKILL.
+  # What remains exclusive to this workflow is the fidelity that leg drops:
+  # macOS, GDAL via conda, binary validation, and integration tests.
   push:
     branches: [ main, develop ]
   schedule:
     - cron: '0 3 * * *'  # nightly full cross-platform matrix
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 defaults:
   run:
@@ -24,7 +32,17 @@ jobs:
   unit-tests-matrix:
     name: Unit Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20  # Increased from 15min for safer margin
+    # 30 rather than 20, matching ci.yml. Note the reason is NOT that the suite is
+    # slow: measured over 29 runs it completes in 9m24s-12m21s, a tight cluster
+    # that never came close to 20 minutes.
+    #
+    # The timeout kills this job has had were `apt-get` hanging in "Install
+    # minimal system dependencies" — see that step. Raising the ceiling was
+    # therefore never the fix, and the earlier version of this comment (which
+    # blamed a slow suite) was wrong: one kill happened at 30 minutes, after the
+    # raise. The ceiling stays at 30 as ordinary headroom for the ~12-minute
+    # worst case plus installation; the hang is bounded at the step instead.
+    timeout-minutes: 30
 
     strategy:
       fail-fast: false
@@ -46,18 +64,18 @@ jobs:
           df -h
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python ${{ matrix.python-version }}
         if: matrix.os != 'windows-latest'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
           cache: 'pip'
 
       - name: Setup conda (Windows)
         if: matrix.os == 'windows-latest'
-        uses: conda-incubator/setup-miniconda@v3
+        uses: conda-incubator/setup-miniconda@fc2d68f6413eb2d87b895e92f8584b5b94a10167 # v3
         with:
           python-version: ${{ matrix.python-version }}
           auto-activate-base: true
@@ -65,12 +83,90 @@ jobs:
           miniconda-version: "latest"
           channels: conda-forge,defaults
 
+      - name: Pin netCDF4 for the conda env (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        # conda's GDAL brings HDF5 1.14.6 into this env. pip wheels that bundle
+        # a different HDF5 fail to load once a process has the conda one:
+        # netCDF4 1.7.5 (HDF5 2.2.0, "DLL load failed while importing
+        # _netCDF4") and h5py 3.16 (HDF5 2.0.0, "procedure could not be found",
+        # order-dependent under xdist). netCDF4 1.7.4 and h5py 3.15 bundle
+        # 1.14.6. PIP_CONSTRAINT reaches every later pip call, including the
+        # bootstrap's. Lift with the matching caps in install-validate-arm.yml.
+        run: |
+          printf '%s\n' 'netCDF4<1.7.5' 'h5py<3.16' > "$RUNNER_TEMP/windows-conda-constraints.txt"
+          echo "PIP_CONSTRAINT=$RUNNER_TEMP/windows-conda-constraints.txt" >> "$GITHUB_ENV"
+
+      - name: Compute apt cache key
+        id: aptkey
+        if: matrix.os == 'ubuntu-24.04'
+        # ImageOS/ImageVersion are runner shell variables, not part of the
+        # workflow `env` context, so ${{ env.ImageVersion }} is empty.
+        run: echo "image=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached apt packages
+        if: matrix.os == 'ubuntu-24.04'
+        # As in ci.yml: a crawling mirror (~80 kB/s on run 40232275315) cannot
+        # deliver the download however the step is retried, so keep the .debs in
+        # actions/cache, keyed on the runner image whose package versions they
+        # must match. A new image falls back to the previous cache.
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/apt-debs
+          key: apt-debs-v1-${{ runner.os }}-minimal-gdal-cdo-${{ steps.aptkey.outputs.image }}
+          restore-keys: |
+            apt-debs-v1-${{ runner.os }}-minimal-gdal-cdo-
+
       - name: Install minimal system dependencies
         shell: bash
+        # See the matching step in ci.yml for the full account: three of this
+        # job's timeout kills were `apt-get` stalling here, not a slow test suite
+        # — zero pytest output in the logs, and one died at the 30-minute ceiling.
+        # apt has no default download timeout; the drop-in bounds and retries each
+        # connection, and the step timeout attributes any remaining stall to this
+        # step rather than to the tests. Normal completion is 1-2 minutes.
+        #
+        # Acquire::Retries only retries downloads within a single apt run, so a
+        # run that wedges as a whole still burns the budget; the outer loop gets
+        # a fresh run (usually a different mirror), with each attempt capped by
+        # `timeout` so one stall cannot eat every attempt. --no-install-recommends
+        # keeps the download small enough to finish on a degraded mirror (with
+        # recommends it was 249 MB, and runs 31111560519 / 31113143558 crawled at
+        # ~240 kB/s), and the 8m cap covers a slow-but-progressing fetch rather
+        # than just a healthy one. Kept in step with the matching step in ci.yml.
+        timeout-minutes: 22
         run: |
           if [[ "${{ matrix.os }}" == "ubuntu-24.04" ]]; then
-            sudo apt-get update
-            sudo apt-get install -y gdal-bin libgdal-dev cdo
+            printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' \
+              | sudo tee /etc/apt/apt.conf.d/99symfluence-timeouts > /dev/null
+            # Seed apt from the cached .debs (see "Restore cached apt packages").
+            if compgen -G "$HOME/apt-debs/*.deb" > /dev/null; then
+              echo "Seeding $(ls "$HOME"/apt-debs/*.deb | wc -l) cached .debs"
+              sudo cp "$HOME"/apt-debs/*.deb /var/cache/apt/archives/
+            fi
+            for attempt in 1 2; do
+              if timeout 2m sudo apt-get update \
+                 && timeout 8m sudo apt-get install -y --no-install-recommends \
+                      gdal-bin libgdal-dev cdo; then
+                break
+              fi
+              if [[ "${attempt}" == "2" ]]; then
+                echo "::error::apt-get failed after 2 attempts"
+                exit 1
+              fi
+              echo "::warning::apt attempt ${attempt}/2 failed or stalled; retrying"
+              # See ci.yml: a cap that fires mid-`Setting up` wedges dpkg, and
+              # every later apt call then aborts instantly until it is
+              # reconfigured. Resumable, so the retry picks up where this left off.
+              timeout 3m sudo dpkg --configure -a || true
+              # Deliberately NOT `apt-get clean` — see ci.yml: it deletes the
+              # partial downloads, forcing the retry to re-fetch 249 MB from zero.
+              sleep 15
+            done
+            # Refresh the cache dir (saved at job end on a key miss).
+            mkdir -p "$HOME/apt-debs"
+            rm -f "$HOME"/apt-debs/*.deb
+            cp /var/cache/apt/archives/*.deb "$HOME/apt-debs/" 2>/dev/null || true
           elif [[ "${{ matrix.os }}" == "macos-"* ]]; then
             brew install gdal cdo
           elif [[ "${{ matrix.os }}" == "windows-latest" ]]; then
@@ -107,10 +203,8 @@ jobs:
             pip install torch --index-url https://download.pytorch.org/whl/cpu
           fi
 
-          # Install package from pyproject.toml (source of truth for dependencies)
-          # Install with test dependencies for pytest; gui+baseflow extras so the
-          # optional-feature unit tests run here instead of skipping.
-          pip install -e ".[test,gui,baseflow]"
+          # Install package from pyproject.toml (source of truth for dependencies).
+          pip install -e ".[test,gui]"
 
           # Install pytest-xdist for parallel test execution
           pip install pytest-xdist
@@ -121,23 +215,22 @@ jobs:
             source "$CONDA/etc/profile.d/conda.sh"
             conda activate test-env
           fi
-          # Run tests in parallel with pytest-xdist for 2-3x speedup
-          pytest -v --tb=short -m "unit" -n auto --cov --cov-report=xml:coverage.xml --cov-report=term-missing --cov-fail-under=25 tests/unit/
+          # Run tests in parallel with pytest-xdist for 2-3x speedup.
+          # tests/conformance/ carries the decomposition proofs (models-absent,
+          # contract extraction-readiness) and must run on every platform for
+          # the same reason as ci.yml — see the note there.
+          pytest --timeout=300 -v --tb=short -m "unit" -n auto --cov --cov-report=xml:coverage.xml --cov-report=term-missing --cov-fail-under=25 tests/unit/ tests/conformance/
 
       - name: Core coverage gate
-        # Stricter ratchet for the fully-testable core spine, reusing the
-        # .coverage data from the step above. Instrumentation-only modules
-        # (profiling, npm packaging) are excluded. One-way ratchet: only raise.
+        # Single shared definition (scope, omits, threshold rationale) lives in
+        # scripts/check_core_coverage.py — never inline this command; the
+        # duplicated copies in ci.yml and cross-platform.yml once drifted.
         if: matrix.os == 'ubuntu-24.04'
-        run: |
-          coverage report \
-            --include='src/symfluence/core/*' \
-            --omit='src/symfluence/core/profiling/*,src/symfluence/core/npm_bundle.py' \
-            --fail-under=80
+        run: python scripts/check_core_coverage.py
 
       - name: Upload coverage artifact
         if: matrix.os == 'ubuntu-24.04' && always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-report
           path: coverage.xml
@@ -187,7 +280,6 @@ jobs:
     env:
       SYMFLUENCE_CODE: ${{ github.workspace }}
       SYMFLUENCE_DATA: ${{ github.workspace }}/symfluence_data
-      SYMFLUENCE_SKIP_PIXI: "1"
 
     steps:
       - name: Free up disk space (Linux)
@@ -203,19 +295,44 @@ jobs:
           df -h
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
 
       - name: Set up Python
         if: runner.os != 'Windows'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
+
+      - name: Compute apt cache key
+        id: aptkey
+        if: runner.os == 'Linux'
+        # ImageOS/ImageVersion are runner shell variables, not part of the
+        # workflow `env` context, so ${{ env.ImageVersion }} is empty.
+        run: echo "image=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached apt packages
+        if: runner.os == 'Linux'
+        # As in ci.yml: a crawling mirror (~80 kB/s on run 40232275315) cannot
+        # deliver the download however the step is retried, so keep the .debs in
+        # actions/cache, keyed on the runner image whose package versions they
+        # must match. A new image falls back to the previous cache.
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/apt-debs
+          key: apt-debs-v1-${{ runner.os }}-full-toolchain-${{ steps.aptkey.outputs.image }}
+          restore-keys: |
+            apt-debs-v1-${{ runner.os }}-full-toolchain-
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
+          # Seed apt from the cached .debs (see "Restore cached apt packages").
+          if compgen -G "$HOME/apt-debs/*.deb" > /dev/null; then
+            echo "Seeding $(ls "$HOME"/apt-debs/*.deb | wc -l) cached .debs"
+            sudo cp "$HOME"/apt-debs/*.deb /var/cache/apt/archives/
+          fi
           sudo apt-get update
           sudo apt-get install -y \
             build-essential gfortran cmake \
@@ -223,7 +340,13 @@ jobs:
             gdal-bin libgdal-dev \
             libnetcdf-dev libnetcdff-dev \
             libhdf5-dev libudunits2-dev \
-            libexpat1-dev cdo
+            libexpat1-dev cdo \
+            libopenblas-dev liblapack-dev \
+            libproj-dev libgeos-dev
+          # Refresh the cache dir (saved at job end on a key miss).
+          mkdir -p "$HOME/apt-debs"
+          rm -f "$HOME"/apt-debs/*.deb
+          cp /var/cache/apt/archives/*.deb "$HOME/apt-debs/" 2>/dev/null || true
 
       - name: Install system dependencies (macOS)
         if: runner.os == 'macOS'
@@ -260,13 +383,27 @@ jobs:
 
       - name: Setup conda (Windows)
         if: runner.os == 'Windows'
-        uses: conda-incubator/setup-miniconda@v3
+        uses: conda-incubator/setup-miniconda@fc2d68f6413eb2d87b895e92f8584b5b94a10167 # v3
         with:
           python-version: ${{ matrix.python-version }}
           auto-activate-base: true
           activate-environment: "test-env"
           miniconda-version: "latest"
           channels: conda-forge,defaults
+
+      - name: Pin netCDF4 for the conda env (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        # conda's GDAL brings HDF5 1.14.6 into this env. pip wheels that bundle
+        # a different HDF5 fail to load once a process has the conda one:
+        # netCDF4 1.7.5 (HDF5 2.2.0, "DLL load failed while importing
+        # _netCDF4") and h5py 3.16 (HDF5 2.0.0, "procedure could not be found",
+        # order-dependent under xdist). netCDF4 1.7.4 and h5py 3.15 bundle
+        # 1.14.6. PIP_CONSTRAINT reaches every later pip call, including the
+        # bootstrap's. Lift with the matching caps in install-validate-arm.yml.
+        run: |
+          printf '%s\n' 'netCDF4<1.7.5' 'h5py<3.16' > "$RUNNER_TEMP/windows-conda-constraints.txt"
+          echo "PIP_CONSTRAINT=$RUNNER_TEMP/windows-conda-constraints.txt" >> "$GITHUB_ENV"
 
       - name: Free up disk space (Linux)
         if: runner.os == 'Linux'
@@ -283,7 +420,7 @@ jobs:
 
       - name: Cache external tools
         id: cache-tools
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ env.SYMFLUENCE_DATA }}/installs
           key: symfluence-tools-${{ runner.os }}-${{ runner.arch }}-v5
@@ -401,7 +538,7 @@ jobs:
             source "$CONDA/etc/profile.d/conda.sh"
             conda activate test-env
           fi
-          pytest -v --tb=short -s tests/e2e/test_install_validate.py::test_binary_validation
+          pytest --timeout=300 -v --tb=short -s tests/e2e/test_install_validate.py::test_binary_validation
 
       # =====================================================================
       # PHASE 1: Generate Release Artifacts (macOS only)
@@ -500,7 +637,7 @@ jobs:
 
       - name: Upload release artifacts
         if: success() && runner.os == 'macOS'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: symfluence-tools-macos-arm64
           path: |
@@ -533,7 +670,6 @@ jobs:
     env:
       SYMFLUENCE_CODE: ${{ github.workspace }}
       SYMFLUENCE_DATA: ${{ github.workspace }}/symfluence_data
-      SYMFLUENCE_SKIP_PIXI: "1"
 
     steps:
       - name: Free up disk space (Linux)
@@ -549,19 +685,44 @@ jobs:
           df -h
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
 
       - name: Set up Python
         if: matrix.os != 'windows-latest'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
+
+      - name: Compute apt cache key
+        id: aptkey
+        if: matrix.os == 'ubuntu-24.04'
+        # ImageOS/ImageVersion are runner shell variables, not part of the
+        # workflow `env` context, so ${{ env.ImageVersion }} is empty.
+        run: echo "image=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached apt packages
+        if: matrix.os == 'ubuntu-24.04'
+        # As in ci.yml: a crawling mirror (~80 kB/s on run 40232275315) cannot
+        # deliver the download however the step is retried, so keep the .debs in
+        # actions/cache, keyed on the runner image whose package versions they
+        # must match. A new image falls back to the previous cache.
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/apt-debs
+          key: apt-debs-v1-${{ runner.os }}-full-toolchain-${{ steps.aptkey.outputs.image }}
+          restore-keys: |
+            apt-debs-v1-${{ runner.os }}-full-toolchain-
 
       - name: Install system dependencies (Linux)
         if: matrix.os == 'ubuntu-24.04'
         run: |
+          # Seed apt from the cached .debs (see "Restore cached apt packages").
+          if compgen -G "$HOME/apt-debs/*.deb" > /dev/null; then
+            echo "Seeding $(ls "$HOME"/apt-debs/*.deb | wc -l) cached .debs"
+            sudo cp "$HOME"/apt-debs/*.deb /var/cache/apt/archives/
+          fi
           sudo apt-get update
           sudo apt-get install -y \
             build-essential gfortran cmake \
@@ -569,7 +730,13 @@ jobs:
             gdal-bin libgdal-dev \
             libnetcdf-dev libnetcdff-dev \
             libhdf5-dev libudunits2-dev \
-            libexpat1-dev cdo
+            libexpat1-dev cdo \
+            libopenblas-dev liblapack-dev \
+            libproj-dev libgeos-dev
+          # Refresh the cache dir (saved at job end on a key miss).
+          mkdir -p "$HOME/apt-debs"
+          rm -f "$HOME"/apt-debs/*.deb
+          cp /var/cache/apt/archives/*.deb "$HOME/apt-debs/" 2>/dev/null || true
 
       - name: Install system dependencies (macOS)
         if: runner.os == 'macOS'
@@ -606,13 +773,27 @@ jobs:
 
       - name: Setup conda (Windows)
         if: runner.os == 'Windows'
-        uses: conda-incubator/setup-miniconda@v3
+        uses: conda-incubator/setup-miniconda@fc2d68f6413eb2d87b895e92f8584b5b94a10167 # v3
         with:
           python-version: ${{ matrix.python-version }}
           auto-activate-base: true
           activate-environment: "test-env"
           miniconda-version: "latest"
           channels: conda-forge,defaults
+
+      - name: Pin netCDF4 for the conda env (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        # conda's GDAL brings HDF5 1.14.6 into this env. pip wheels that bundle
+        # a different HDF5 fail to load once a process has the conda one:
+        # netCDF4 1.7.5 (HDF5 2.2.0, "DLL load failed while importing
+        # _netCDF4") and h5py 3.16 (HDF5 2.0.0, "procedure could not be found",
+        # order-dependent under xdist). netCDF4 1.7.4 and h5py 3.15 bundle
+        # 1.14.6. PIP_CONSTRAINT reaches every later pip call, including the
+        # bootstrap's. Lift with the matching caps in install-validate-arm.yml.
+        run: |
+          printf '%s\n' 'netCDF4<1.7.5' 'h5py<3.16' > "$RUNNER_TEMP/windows-conda-constraints.txt"
+          echo "PIP_CONSTRAINT=$RUNNER_TEMP/windows-conda-constraints.txt" >> "$GITHUB_ENV"
 
       - name: Free up disk space (Linux)
         if: runner.os == 'Linux'
@@ -629,13 +810,13 @@ jobs:
 
       - name: Cache external tools
         id: cache-tools
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ env.SYMFLUENCE_DATA }}/installs
           key: symfluence-tools-${{ runner.os }}-${{ runner.arch }}-v5
 
       - name: Cache raw forcing data
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ env.SYMFLUENCE_DATA }}/cache/raw_forcing
           key: raw-forcing-v1-${{ hashFiles('tests/configs/*.yaml', 'tests/integration/data/*.py') }}
@@ -757,11 +938,11 @@ jobs:
             conda activate test-env
           fi
           # Run integration tests in parallel (skip slow tests that download large datasets)
-          pytest -v --tb=short -m "integration and not slow" -n auto tests/integration/
+          pytest --timeout=300 -v --tb=short -m "integration and not slow" -n auto tests/integration/
 
       - name: Upload test outputs (on failure)
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: integration-outputs-${{ matrix.os }}-py${{ matrix.python-version }}
           path: |
@@ -779,7 +960,43 @@ jobs:
     if: always()
 
     steps:
+      # A whole-workflow cancellation is not a test result.
+      #
+      # `concurrency.cancel-in-progress` kills this run whenever a newer push
+      # lands on the same ref, leaving the in-flight matrix legs 'cancelled'. The
+      # strict check below then reported a RED summary for a run in which nothing
+      # had actually failed — every leg that finished was green. During a burst of
+      # pushes to develop that produced a string of false reds, which is worse
+      # than noise: it trains readers to discount this job, and at a glance it is
+      # indistinguishable from the real failure the next step catches.
+      #
+      # `cancelled()` is true only when the WORKFLOW was cancelled (superseded or
+      # cancelled by hand), so splitting on it isolates exactly the benign case.
+      # It is not available inside `run:` — only in a step `if:` — hence two steps
+      # rather than one branch.
+      - name: Report a cancelled run (not a failure)
+        if: cancelled()
+        run: |
+          echo "========================================="
+          echo "Cross-Platform Test Summary — CANCELLED"
+          echo "========================================="
+          echo "Unit Tests: ${{ needs.unit-tests-matrix.result }}"
+          echo "Binary Validation: ${{ needs.binary-validation-matrix.result }}"
+          echo "Integration Tests: ${{ needs.integration-tests-matrix.result }}"
+          echo "========================================="
+          echo "⏭️  This run was cancelled — superseded by a newer push on this"
+          echo "    ref, or cancelled by hand. No test failure is implied."
+
+      # Everything else stays strict, and a 'cancelled' LEG still fails here.
+      #
+      # That distinction is load-bearing. With the workflow itself not cancelled, a
+      # cancelled matrix leg means it hit `timeout-minutes` and was killed — which
+      # IS a failure, and one this repository has actually had: the ubuntu unit leg
+      # was killed twice at 20m16s against a 20-minute limit while every test in it
+      # was passing (fixed by raising the headroom to 30). Treating 'cancelled' as
+      # benign across the board would have hidden that.
       - name: Check test results
+        if: ${{ !cancelled() }}
         run: |
           echo "========================================="
           echo "Cross-Platform Test Summary"
@@ -793,6 +1010,10 @@ jobs:
              [[ "${{ needs.binary-validation-matrix.result }}" != "success" ]] || \
              [[ "${{ needs.integration-tests-matrix.result }}" != "success" ]]; then
             echo "❌ Some tests failed"
+            echo ""
+            echo "A 'cancelled' leg above means that leg exceeded its"
+            echo "timeout-minutes and was killed — the workflow itself was not"
+            echo "cancelled, or this step would not have run."
             exit 1
           else
             echo "✅ All cross-platform tests passed!"

@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 import netCDF4 as nc4
 import numpy as np
 
-from symfluence.models.utilities.base_topology_generator import BaseTopologyGenerator, TopologyData
+from symfluence.core.modeling.utilities.base_topology_generator import BaseTopologyGenerator, TopologyData
 
 if TYPE_CHECKING:
     from symfluence.models.troute.preprocessor import TRoutePreProcessor
@@ -35,7 +35,8 @@ class TRouteTopologyGenerator(BaseTopologyGenerator):
 
     def get_topology_output_path(self) -> Path:
         topology_name = self.pp._get_config_value(
-            lambda: self.pp.config.model.troute.topology_file, default='troute_topology.nc'
+            lambda: self.pp.config.model.troute.topology_file,
+            dict_key='SETTINGS_TROUTE_TOPOLOGY',
         )
         return self.pp.setup_dir / topology_name
 
@@ -54,12 +55,15 @@ class TRouteTopologyGenerator(BaseTopologyGenerator):
             self._write_var(ncid, 'to_node', 'i4', 'link', topology_data.down_seg_ids, 'Downstream segment ID')
             self._write_var(ncid, 'length', 'f8', 'link', topology_data.lengths, 'Segment length', 'meters')
             self._write_var(ncid, 'slope', 'f8', 'link', topology_data.slopes, 'Segment slope', 'm/m')
+            # HRU ids, so the runner can match runoff columns by id, not position.
+            self._write_var(ncid, 'hruId', 'i8', 'nhru', topology_data.hru_ids, 'Unique HRU ID')
             self._write_var(ncid, 'link_id_hru', 'i4', 'nhru', topology_data.hru_to_seg_ids, 'Segment ID for HRU discharge')
             self._write_var(ncid, 'hru_area_m2', 'f8', 'nhru', topology_data.hru_areas, 'HRU area', 'm^2')
 
             # Manning's n (uniform)
             mannings_n = self.pp._get_config_value(
-                lambda: self.pp.config.model.troute.mannings_n, default=0.035
+                lambda: self.pp.config.model.troute.mannings_n,
+                dict_key='TROUTE_MANNINGS_N',
             )
             self._write_var(ncid, 'n', 'f8', 'link', np.full(topology_data.num_seg, float(mannings_n)), 'Mannings roughness coefficient')
 
@@ -108,12 +112,8 @@ class TRouteTopologyGenerator(BaseTopologyGenerator):
             return
 
         try:
-            if domain_type == 'grid':
-                grid_path = (
-                    self.pp.project_dir / 'shapefiles' / 'river_basins'
-                    / f"{self.pp.domain_name}_riverBasins_distribute.shp"
-                )
-                shp_river = gpd.read_file(grid_path)
+            if topology_data.domain_type == 'grid':
+                shp_river = gpd.read_file(self.find_grid_basins_path())
             else:
                 routing_suffix = 'delineate' if domain_type == 'lumped_to_distributed' else self._get_method_suffix()
                 river_network_path = self.pp.project_dir / 'shapefiles/river_network'
@@ -138,11 +138,14 @@ class TRouteTopologyGenerator(BaseTopologyGenerator):
             self._write_var(ncid, 'to_node', 'i4', 'link', topology_data.down_seg_ids, 'Downstream segment ID')
             self._write_var(ncid, 'length', 'f8', 'link', topology_data.lengths, 'Segment length', 'meters')
             self._write_var(ncid, 'slope', 'f8', 'link', topology_data.slopes, 'Segment slope', 'm/m')
+            # HRU ids, so the runner can match runoff columns by id, not position.
+            self._write_var(ncid, 'hruId', 'i8', 'nhru', topology_data.hru_ids, 'Unique HRU ID')
             self._write_var(ncid, 'link_id_hru', 'i4', 'nhru', topology_data.hru_to_seg_ids, 'Segment ID for HRU discharge')
             self._write_var(ncid, 'hru_area_m2', 'f8', 'nhru', topology_data.hru_areas, 'HRU area', 'm^2')
 
             mannings_n = self.pp._get_config_value(
-                lambda: self.pp.config.model.troute.mannings_n, default=0.035
+                lambda: self.pp.config.model.troute.mannings_n,
+                dict_key='TROUTE_MANNINGS_N',
             )
             self._write_var(ncid, 'n', 'f8', 'link', np.full(topology_data.num_seg, float(mannings_n)), 'Mannings roughness coefficient')
 
@@ -176,10 +179,12 @@ class TRouteTopologyGenerator(BaseTopologyGenerator):
     def _write_channel_width(self, ncid, topology_data: TopologyData, shp_river=None) -> None:
         """Compute channel width from hydraulic geometry: W = a * A^b."""
         hg_a = float(self.pp._get_config_value(
-            lambda: self.pp.config.model.troute.hg_width_coeff, default=2.71
+            lambda: self.pp.config.model.troute.hg_width_coeff,
+            dict_key='TROUTE_HG_WIDTH_COEFF',
         ))
         hg_b = float(self.pp._get_config_value(
-            lambda: self.pp.config.model.troute.hg_width_exp, default=0.557
+            lambda: self.pp.config.model.troute.hg_width_exp,
+            dict_key='TROUTE_HG_WIDTH_EXP',
         ))
 
         da_km2 = None

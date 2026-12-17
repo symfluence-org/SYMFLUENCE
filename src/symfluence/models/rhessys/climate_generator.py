@@ -15,15 +15,17 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import xarray as xr
 
+from symfluence.core.exceptions import FileOperationError, ValidationError
+from symfluence.core.mixins.config import resolve_config_value
 from symfluence.core.mixins.project import resolve_data_subdir, resolve_forcing_basin_path
-from symfluence.data.utils.variable_utils import VariableHandler
+from symfluence.core.modeling.variable_utils import VariableHandler
 
 logger = logging.getLogger(__name__)
 
@@ -44,9 +46,12 @@ class RHESSysClimateGenerator:
         config: Dict[str, Any],
         project_dir: Path,
         domain_name: str,
-        logger: Optional[logging.Logger] = None
+        logger: Optional[logging.Logger] = None,
+        forcing_selector: Optional[Callable[[List[Path]], List[Path]]] = None,
     ):
         self.config = config
+        # Narrows basin forcing to this run's HRU set (issue #339).
+        self.forcing_selector = forcing_selector
         self.project_dir = Path(project_dir)
         self.domain_name = domain_name
         self.logger = logger or logging.getLogger(__name__)
@@ -57,7 +62,7 @@ class RHESSysClimateGenerator:
         self.forcing_raw_path = resolve_data_subdir(self.project_dir, 'forcing') / 'raw_data'
 
         # Get forcing dataset info
-        forcing_ds = config.get('FORCING_DATASET', 'ERA5')
+        forcing_ds = resolve_config_value(config, lambda: config.forcing.dataset, 'ERA5', 'FORCING_DATASET')
         self.forcing_dataset = forcing_ds.upper() if forcing_ds else 'ERA5'
 
     def generate_climate_files(
@@ -80,13 +85,9 @@ class RHESSysClimateGenerator:
         self.logger.info("Generating climate files...")
         self.climate_dir.mkdir(parents=True, exist_ok=True)
 
-        try:
-            ds = self._load_forcing_data(start_date, end_date)
-        except FileNotFoundError as e:
-            self.logger.warning(f"Could not load forcing data: {e}")
-            self.logger.info("Creating synthetic climate data for testing")
-            self._create_synthetic_climate(start_date, end_date)
-            return True
+        # No synthetic fallback: a missing forcing store raises (FileNotFoundError
+        # naming the searched directories) instead of writing invented climate.
+        ds = self._load_forcing_data(start_date, end_date)
 
         # Initialize variable handler
         VariableHandler(self.config, self.logger, self.forcing_dataset, 'RHESSys')
@@ -118,12 +119,9 @@ class RHESSysClimateGenerator:
         kdown = self._process_radiation(ds, swrad_var, dates, 'shortwave')
         ldown = self._process_radiation(ds, lwrad_var, dates, 'longwave')
 
-        # Compute rain duration from hourly precip data BEFORE daily aggregation
-        # daytime_rain_duration = hours per day with precipitation > 0
-        # RHESSys reads this in hours and converts to seconds internally
-        rain_duration_hourly = None
-        if precip is not None:
-            rain_duration_hourly = (precip > 0).astype(float)
+        # Compute rain duration from hourly precip data BEFORE daily aggregation.
+        # RHESSys reads this in hours and converts to seconds internally.
+        rain_duration_hourly = self._daytime_rain_flags(precip, kdown)
 
         # Aggregate to daily
         df = pd.DataFrame({
@@ -136,8 +134,7 @@ class RHESSysClimateGenerator:
             'kdown': kdown,
             'ldown': ldown,
         }, index=dates)
-        if rain_duration_hourly is not None:
-            df['rain_duration'] = rain_duration_hourly
+        df['rain_duration'] = rain_duration_hourly
 
         daily_df = self._aggregate_to_daily(df)
 
@@ -148,7 +145,8 @@ class RHESSysClimateGenerator:
         # RHESSys internally multiplies by 1000 to convert to mm
         # Daily aggregation produces mm/day, so divide by 1000 to get m/day
         precip_m_day = daily_df['precip'].values / 1000.0
-        self._write_climate_file(f"{base_name}.rain", daily_df.index, precip_m_day)
+        # m/day needs more than 4 decimals: '.4f' quantises rain to 0.1 mm/day.
+        self._write_climate_file(f"{base_name}.rain", daily_df.index, precip_m_day, decimals=8)
         self._write_climate_file(f"{base_name}.tmax", daily_df.index, daily_df['tmax'].values)
         self._write_climate_file(f"{base_name}.tmin", daily_df.index, daily_df['tmin'].values)
         self._write_climate_file(f"{base_name}.tavg", daily_df.index, daily_df['temp'].values)
@@ -171,7 +169,7 @@ class RHESSysClimateGenerator:
             ldown_kj = daily_df['ldown'].values * 86.4
             self._write_climate_file(f"{base_name}.Ldown", daily_df.index, ldown_kj)
 
-        # Write rain duration (hours/day with precipitation > 0)
+        # Write rain duration (daylight hours/day with more than trace precipitation)
         # RHESSys reads daytime_rain_duration in hours, converts to seconds internally
         # Without this, RHESSys defaults to 86400s (full day) on rainy days,
         # leaving zero time for transpiration
@@ -188,6 +186,95 @@ class RHESSysClimateGenerator:
         ds.close()
         self.logger.info(f"Climate files written to {self.climate_dir}")
         return True
+
+    def _select_forcing_files(self, forcing_files: List[Path]) -> List[Path]:
+        """Deterministically choose the forcing file(s) for this domain and mode.
+
+        The basin-averaged forcing store is a domain-shared product that can
+        accumulate several NetCDFs: a different forcing dataset (RDRS alongside
+        ERA5), or a remap produced under a different discretization. In
+        particular the ``--patched`` RHESSys binary builds a distributed
+        landscape and drops a multi-HRU remap into the same
+        ``{domain}_{forcing}_remapped_*`` namespace as the lumped 1-HRU basin
+        average. ``open_canonical_forcing`` merges/aligns everything it is
+        handed, so an incompatible file crashes on dimension alignment (the
+        observed ``hru {1, 12}`` mismatch). For the basin store,
+        ``_load_forcing_data`` first narrows to the files remapped onto this
+        run's HRU set (``forcing_selector``, issue #339); this method then
+        handles other forcing datasets, legacy untokened stores and the
+        fallback locations. Since ``_basin_average`` collapses
+        every non-time dimension anyway, RHESSys only needs one spatially
+        compatible representation — prefer the single-HRU lumped remap.
+
+        Selection reuses the framework's remap naming convention
+        ``{domain}_{forcing_dataset}_remapped_*`` (see
+        ``resampling.file_processor.determine_output_filename`` and mHM's
+        ``_select_forcing_files``). Genuine multi-file forcing of one shape
+        (e.g. per-period time chunks) is still merged; genuinely ambiguous,
+        incompatibly-shaped candidates raise a clear error listing them rather
+        than being merged blindly.
+
+        Raises:
+            FileOperationError: if more than one incompatibly-shaped candidate
+                remains after filtering.
+        """
+        files = sorted(forcing_files)
+        if len(files) == 1:
+            return files
+
+        domain = self.domain_name.lower()
+        dataset = self.forcing_dataset.lower()
+
+        # 1. Prefer the canonical remap naming for the active (domain, dataset).
+        #    Progressive fallbacks keep non-standard stores working.
+        candidates = [f for f in files if f.name.lower().startswith(f"{domain}_{dataset}_remapped")]
+        if not candidates and dataset:
+            candidates = [f for f in files if dataset in f.name.lower()]
+        if not candidates:
+            candidates = [f for f in files if f.name.lower().startswith(domain)]
+        if not candidates:
+            candidates = files
+        if len(candidates) == 1:
+            return candidates
+
+        # 2. A lumped domain must resolve to a single spatial point; drop any
+        #    candidate remapped onto a multi-HRU geofabric (e.g. the patched
+        #    distributed remap) when a single-HRU one is present. RHESSys
+        #    basin-averages regardless, so the 1-HRU file is always correct.
+        sizes = {f: self._forcing_spatial_size(f) for f in candidates}
+        method = str(resolve_config_value(self.config, lambda: self.config.domain.definition_method, 'lumped', 'DOMAIN_DEFINITION_METHOD')).lower()
+        if method != 'delineate':
+            lumped = [f for f in candidates if sizes[f] == 1]
+            if lumped:
+                candidates = lumped
+
+        # 3. Whatever remains must be spatially compatible to merge (e.g. genuine
+        #    per-period time chunks of one grid). Refuse to merge mixed shapes.
+        distinct = {sizes[f] for f in candidates}
+        if len(distinct) > 1:
+            listing = "\n".join(
+                f"  {f.name}: {sizes[f]} spatial point(s)" for f in candidates
+            )
+            raise FileOperationError(
+                f"Ambiguous RHESSys forcing in {self.forcing_basin_path}: "
+                f"{len(candidates)} files match (domain={self.domain_name}, "
+                f"forcing={self.forcing_dataset}) but have incompatible spatial "
+                f"shapes; refusing to merge them.\n"
+                f"{listing}\n"
+                "Remove the stale/incompatible forcing file(s), or set the "
+                "correct forcing dataset for this run."
+            )
+        return candidates
+
+    @staticmethod
+    def _forcing_spatial_size(path: Path) -> int:
+        """Return the number of spatial points (product of non-time dims)."""
+        with xr.open_dataset(path) as ds:
+            size = 1
+            for dim, length in ds.sizes.items():
+                if dim != 'time':
+                    size *= int(length)
+            return size
 
     def _load_forcing_data(
         self,
@@ -206,10 +293,12 @@ class RHESSysClimateGenerator:
         forcing_files = []
         for path in search_paths:
             if path.exists():
-                files = list(path.glob("*.nc"))
+                files = sorted(path.glob("*.nc"))
+                if path == self.forcing_basin_path and self.forcing_selector is not None:
+                    files = self.forcing_selector(files)
                 if files:
                     self.logger.info(f"Found {len(files)} forcing files in {path}")
-                    forcing_files = files
+                    forcing_files = self._select_forcing_files(files)
                     break
 
         if not forcing_files:
@@ -217,12 +306,16 @@ class RHESSysClimateGenerator:
 
         self.logger.info(f"Loading forcing from {len(forcing_files)} files")
 
-        from symfluence.data.model_ready.forcing_reader import (
+        from symfluence.core.modeling.model_ready.forcing_reader import (
             open_canonical_forcing,
             resample_canonical_forcing,
         )
+        # Scope to THIS run's discretization so a store holding more than one
+        # (e.g. lumped hru=1 beside elevation hru=12) does not collide (issue #339).
+        discretization = self.config.get(
+            'SUB_GRID_DISCRETIZATION', self.config.get('DOMAIN_DISCRETIZATION'))
         try:
-            ds = open_canonical_forcing(forcing_files)
+            ds = open_canonical_forcing(forcing_files, discretization=discretization)
         except (FileNotFoundError, OSError, ValueError, KeyError) as e:
             self.logger.warning(f"Canonical reader failed ({e}); falling back to open_mfdataset")
             ds = xr.open_mfdataset(
@@ -335,9 +428,10 @@ class RHESSysClimateGenerator:
                     precip = precip * 1000.0
 
             return precip
-        else:
-            self.logger.warning("No precipitation variable found, using zeros")
-            return np.zeros(len(dates))
+        raise ValidationError(
+            "RHESSys climate generation: no precipitation variable found in the forcing "
+            f"data (variables present: {sorted(str(v) for v in ds.data_vars)})."
+        )
 
     def _process_temperature(
         self,
@@ -355,8 +449,10 @@ class RHESSysClimateGenerator:
             if np.nanmean(temp) > 100:
                 temp = temp - 273.15
         else:
-            self.logger.warning("No temperature variable found")
-            temp = np.full(len(dates), 15.0)
+            raise ValidationError(
+                "RHESSys climate generation: no air temperature variable found in the "
+                f"forcing data (variables present: {sorted(str(v) for v in ds.data_vars)})."
+            )
 
         # Get tmax
         if tmax_var:
@@ -447,6 +543,36 @@ class RHESSysClimateGenerator:
             return rad
         return None
 
+    # Hourly precipitation at or below this depth (mm/h) is trace: reanalysis
+    # drizzle is non-zero almost every hour and must not count as a rain hour.
+    RAIN_TRACE_MM_PER_HOUR = 0.1
+    # Incoming shortwave above this (W/m²) marks a daylight hour.
+    DAYLIGHT_SW_W_M2 = 1.0
+
+    def _daytime_rain_flags(
+        self,
+        precip_mm_per_hour: np.ndarray,
+        kdown: Optional[np.ndarray],
+    ) -> np.ndarray:
+        """Hourly 0/1 flags whose daily sum is ``daytime_rain_duration`` (hours).
+
+        An hour counts when precipitation exceeds the trace threshold and the
+        hour is in daylight. Daylight is taken from the forcing's own incoming
+        shortwave (> ``DAYLIGHT_SW_W_M2``), which needs no latitude, longitude
+        or time-zone assumption. Without shortwave only the trace threshold is
+        applied (night hours are then included) and that is logged.
+        """
+        wet = np.asarray(precip_mm_per_hour, dtype=float) > self.RAIN_TRACE_MM_PER_HOUR
+        if kdown is not None and not np.all(np.isnan(kdown)):
+            wet = wet & (np.asarray(kdown, dtype=float) > self.DAYLIGHT_SW_W_M2)
+        else:
+            self.logger.warning(
+                "No shortwave radiation in the forcing: daytime_rain_duration counts "
+                "all hours (day and night) with precipitation above "
+                f"{self.RAIN_TRACE_MM_PER_HOUR} mm/h."
+            )
+        return wet.astype(float)
+
     def _aggregate_to_daily(self, df: pd.DataFrame) -> pd.DataFrame:
         """Aggregate sub-daily data to daily values."""
         agg_dict = {
@@ -493,7 +619,11 @@ class RHESSysClimateGenerator:
                 centroid_proj = gdf_proj.geometry.centroid.iloc[0]
                 centroid_ll = gpd.GeoSeries([centroid_proj], crs=utm_crs).to_crs("EPSG:4326").iloc[0]
                 lon, lat = float(centroid_ll.x), float(centroid_ll.y)
-                elev_col = self.config.get('CATCHMENT_SHP_ELEV', 'elev_mean')
+                elev_col = resolve_config_value(
+                    self.config,
+                    lambda: self.config.paths.catchment_elev,
+                    dict_key='CATCHMENT_SHP_ELEV',
+                )
                 if elev_col in gdf.columns:
                     elev = float(gdf[elev_col].iloc[0])
             except (FileNotFoundError, KeyError, IndexError, ValueError):
@@ -557,14 +687,18 @@ none\thourly_climate_prefix
         self,
         filename: str,
         dates: pd.DatetimeIndex,
-        values: np.ndarray
+        values: np.ndarray,
+        decimals: int = 4,
     ) -> None:
         """
         Write a single RHESSys climate file.
 
         Format:
         - Line 1: start date (year month day hour)
-        - Lines 2+: one value per line
+        - Lines 2+: one value per line (plain fixed-point floats)
+
+        ``decimals`` sets the fixed-point precision; variables stored in small
+        units (rain in m/day) need more than the default 4.
         """
         filepath = self.climate_dir / filename
 
@@ -576,31 +710,6 @@ none\thourly_climate_prefix
                 if np.isnan(value):
                     f.write("0.0000\n")
                 else:
-                    f.write(f"{value:.4f}\n")
+                    f.write(f"{value:.{decimals}f}\n")
 
         self.logger.debug(f"Climate file written: {filepath}")
-
-    def _create_synthetic_climate(
-        self,
-        start_date: datetime,
-        end_date: datetime
-    ) -> None:
-        """Create synthetic climate data for testing."""
-        self.climate_dir.mkdir(parents=True, exist_ok=True)
-
-        dates = pd.date_range(start_date, end_date, freq='D')
-
-        # Simple synthetic data
-        precip = np.random.exponential(2, len(dates))
-        temp = 10 + 10 * np.sin(2 * np.pi * np.arange(len(dates)) / 365) + np.random.normal(0, 2, len(dates))
-        tmax = temp + 5 + np.random.normal(0, 1, len(dates))
-        tmin = temp - 5 + np.random.normal(0, 1, len(dates))
-
-        base_name = f"{self.domain_name}_base"
-        self._write_base_station_file(base_name, 1, dates[0])
-        self._write_climate_file(f"{base_name}.rain", dates, precip)
-        self._write_climate_file(f"{base_name}.tmax", dates, tmax)
-        self._write_climate_file(f"{base_name}.tmin", dates, tmin)
-        self._write_climate_file(f"{base_name}.tavg", dates, temp)
-
-        self.logger.info("Synthetic climate files created")

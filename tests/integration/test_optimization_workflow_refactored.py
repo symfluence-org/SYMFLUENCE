@@ -49,7 +49,7 @@ class TestModelUtilitiesAccessible:
 
     def test_routing_decider_accessible_from_models(self):
         """Test routing_decider is accessible from new location."""
-        from symfluence.models.utilities.routing_decider import RoutingDecider
+        from symfluence.core.modeling.utilities.routing_decider import RoutingDecider
 
         decider = RoutingDecider()
         config = {'ROUTING_MODEL': 'mizuroute'}
@@ -100,7 +100,7 @@ class TestNoCircularDependencies:
     def test_models_utilities_independent(self):
         """Test models utilities can be used without optimization."""
         # Import only from models, not optimization
-        from symfluence.models.utilities import RoutingDecider
+        from symfluence.core.modeling.utilities import RoutingDecider
 
         # Should work without importing optimization
         decider = RoutingDecider()
@@ -124,9 +124,9 @@ class TestMigrationReadiness:
 
     def test_optimization_base_classes_available(self):
         """Test base classes for migration are available."""
-        from symfluence.optimization.core.base_parameter_manager import BaseParameterManager
-        from symfluence.optimization.optimizers.base_model_optimizer import BaseModelOptimizer
-        from symfluence.optimization.workers.base_worker import BaseWorker
+        from symfluence.core.calibration.optimizers.base_model_optimizer import BaseModelOptimizer
+        from symfluence.core.calibration.parameters.base_parameter_manager import BaseParameterManager
+        from symfluence.core.calibration.workers.base_worker import BaseWorker
 
         assert BaseModelOptimizer is not None
         assert BaseWorker is not None

@@ -16,19 +16,24 @@ from typing import Any, Dict, Optional, Tuple, Union
 import geopandas as gpd
 import numpy as np
 import rasterio
-import rasterstats
 from pyproj import CRS
-from rasterio.mask import mask
 from shapely.geometry import MultiPolygon, Polygon, shape
 from shapely.validation import make_valid
 
 from symfluence.core.exceptions import ShapefileError
+from symfluence.core.geometry_utils import clean_geometry
 from symfluence.core.path_resolver import PathResolverMixin
-from symfluence.geospatial.geometry_utils import clean_geometry
 from symfluence.geospatial.raster_utils import analyze_raster_values
+from symfluence.geospatial.zonal import fill_empty_zones, zonal_stats_covered
 
 from .artifacts import DiscretizationArtifacts
 from .attributes import aspect, combined, elevation, grus, landclass, radiation, soilclass
+from .hru_utils import (
+    check_area_conservation,
+    fill_nodata_from_nearest,
+    merge_small_hrus,
+    read_zone_window,
+)
 
 
 class DomainDiscretizer(PathResolverMixin):
@@ -122,13 +127,11 @@ class DomainDiscretizer(PathResolverMixin):
 
         self.catchment_path = self._get_config_value(
             lambda: self.config.paths.catchment_path,
-            default='default',
-            dict_key='CATCHMENT_PATH'
+            dict_key='CATCHMENT_PATH',
         )
         self.catchment_name = self._get_config_value(
             lambda: self.config.paths.catchment_name,
-            default='default',
-            dict_key='CATCHMENT_SHP_NAME'
+            dict_key='CATCHMENT_SHP_NAME',
         )
         if self.catchment_name == "default":
             discretization_method = self.domain_discretization
@@ -140,16 +143,8 @@ class DomainDiscretizer(PathResolverMixin):
             self.catchment_name = (
                 f"{self.domain_name}_HRUs_{method_suffix}.shp"
             )
-        self.gruId = self._get_config_value(
-            lambda: self.config.paths.catchment_gruid,
-            default='GRU_ID',
-            dict_key='CATCHMENT_SHP_GRUID'
-        )
-        self.hruId = self._get_config_value(
-            lambda: self.config.paths.catchment_hruid,
-            default='HRU_ID',
-            dict_key='CATCHMENT_SHP_HRUID'
-        )
+        self.gruId = self._get_config_value(lambda: self.config.paths.catchment_gruid, dict_key='CATCHMENT_SHP_GRUID')
+        self.hruId = self._get_config_value(lambda: self.config.paths.catchment_hruid, dict_key='CATCHMENT_SHP_HRUID')
 
         if self.catchment_path == "default":
             # Use backward-compatible path resolution
@@ -226,7 +221,9 @@ class DomainDiscretizer(PathResolverMixin):
 
         Note:
             - HRUs can be MultiPolygons (spatially disconnected areas with same attributes)
-            - Minimum HRU size controlled by MIN_HRU_SIZE config parameter
+            - Minimum HRU size controlled by MIN_HRU_SIZE config parameter (km²):
+              raster-derived HRUs below it are dissolved into the neighbouring
+              HRU of the same GRU sharing the longest boundary (0 = off)
             - Output shapefile includes: geometry, GRU_ID, HRU_ID, area, and attribute values
             - Files saved to: {project_dir}/shapefiles/catchment/{domain_name}_HRUs_{method}.shp
 
@@ -240,8 +237,7 @@ class DomainDiscretizer(PathResolverMixin):
             # Check if a custom catchment shapefile is provided
             catchment_name = self._get_config_value(
                 lambda: self.config.paths.catchment_name,
-                default='default',
-                dict_key='CATCHMENT_SHP_NAME'
+                dict_key='CATCHMENT_SHP_NAME',
             )
             if catchment_name != "default":
                 # Non-default name means the user is bringing their own HRU
@@ -251,8 +247,7 @@ class DomainDiscretizer(PathResolverMixin):
                 # raise a bare FileNotFoundError from deep inside geopandas.
                 catchment_path_cfg = self._get_config_value(
                     lambda: self.config.paths.catchment_path,
-                    default='default',
-                    dict_key='CATCHMENT_PATH'
+                    dict_key='CATCHMENT_PATH',
                 )
                 if catchment_path_cfg == "default":
                     catchment_subpath = self._get_catchment_subpath(catchment_name)
@@ -358,8 +353,16 @@ class DomainDiscretizer(PathResolverMixin):
 
         # Open the classification raster once and mask per GRU; reopening the
         # same file inside the loop is pure per-GRU overhead.
+        output_crs = gru_gdf.crs
         with rasterio.open(raster_path) as src:
             nodata_value = src.nodata
+
+            # Masking and the vectorised HRU shapes are in the raster's CRS,
+            # so the GRUs must be too; reprojected back to the GRU CRS below.
+            if src.crs is not None and gru_gdf.crs is not None and gru_gdf.crs != src.crs:
+                self.logger.info(
+                    f"Reprojecting GRUs from {gru_gdf.crs} to raster CRS {src.crs} for masking")
+                gru_gdf = gru_gdf.to_crs(src.crs)
 
             # Process each GRU individually
             for gru_idx, gru_row in gru_gdf.iterrows():
@@ -370,34 +373,30 @@ class DomainDiscretizer(PathResolverMixin):
 
                 # Extract raster data within this GRU
                 try:
-                    # Mask the raster to this GRU's geometry
-                    out_image, out_transform = mask(
-                        src,
-                        [gru_geometry],
-                        crop=True,
-                        all_touched=True,
-                        filled=False,
+                    out_image, inside_mask, valid_mask, out_transform = read_zone_window(
+                        src, gru_geometry, all_touched=True
                     )
-                    out_image = out_image[0]
                 except (rasterio.RasterioIOError, ValueError, RuntimeError) as e:
                     self.logger.warning(
                         f"Could not extract raster data for GRU {gru_id}: {str(e)}"
                     )
                     continue
 
-                # Create mask for valid pixels
-                if nodata_value is not None:
-                    valid_mask = out_image != nodata_value
-                else:
-                    valid_mask = (
-                        ~np.isnan(out_image)
-                        if out_image.dtype == np.float64
-                        else np.ones_like(out_image, dtype=bool)
-                    )
-
                 if not np.any(valid_mask):
                     self.logger.warning(f"No valid pixels found in GRU {gru_id}")
                     continue
+
+                # Nodata holes inside the GRU would be left out of every HRU
+                # (lost area); give them the nearest valid pixel's value.
+                out_image, n_filled = fill_nodata_from_nearest(out_image, valid_mask, inside_mask)
+                if n_filled:
+                    self.logger.warning(
+                        f"GRU {gru_id}: {n_filled} of {int(inside_mask.sum())} raster pixels "
+                        f"({100.0 * n_filled / inside_mask.sum():.1f}%) have no {attribute_name} "
+                        f"data (nodata={nodata_value}); assigned the nearest valid pixel's value "
+                        "so the HRUs cover the whole GRU."
+                    )
+                    valid_mask = inside_mask
 
                 # Find unique values within this GRU
                 valid_values = out_image[valid_mask]
@@ -432,7 +431,11 @@ class DomainDiscretizer(PathResolverMixin):
                 hru_id_counter += len(gru_hrus)
 
         self.logger.info(f"Created {len(all_hrus)} HRUs across all GRUs")
-        return gpd.GeoDataFrame(all_hrus, crs=gru_gdf.crs)
+        hrus = gpd.GeoDataFrame(all_hrus, geometry='geometry', crs=gru_gdf.crs) if all_hrus \
+            else gpd.GeoDataFrame(all_hrus, crs=gru_gdf.crs)
+        if output_crs is not None and hrus.crs is not None and hrus.crs != output_crs:
+            hrus = hrus.to_crs(output_crs)
+        return hrus
 
     def _create_hrus_from_bands(
         self,
@@ -608,95 +611,14 @@ class DomainDiscretizer(PathResolverMixin):
             )
             return None
 
-    def _create_single_multipolygon_hru(
-        self,
-        class_mask,
-        out_transform,
-        domain_boundary,
-        class_value,
-        out_image,
-        attribute_name,
-        gru_gdf,
-    ):
-        """
-        Create a single MultiPolygon HRU from a class mask.
-
-        Args:
-            class_mask: Boolean mask for the class
-            out_transform: Raster transform
-            domain_boundary: Boundary of the domain
-            class_value: Value of the class
-            out_image: Original raster data
-            attribute_name: Name of the attribute
-            gru_gdf: Original GRU GeoDataFrame
-
-        Returns:
-            Dictionary representing the HRU
-        """
-        try:
-            # Extract shapes from the mask
-            shapes = list(
-                rasterio.features.shapes(
-                    class_mask.astype(np.uint8),
-                    mask=class_mask,
-                    transform=out_transform,
-                    connectivity=8,
-                )
-            )
-
-            if not shapes:
-                return None
-
-            # Create polygons from shapes
-            polygons = []
-            for shp, _ in shapes:
-                geom = shape(shp)
-                if geom.is_valid and not geom.is_empty:
-                    # Intersect with domain boundary to ensure it's within the domain
-                    intersected = geom.intersection(domain_boundary)
-                    if not intersected.is_empty:
-                        if isinstance(intersected, (Polygon, MultiPolygon)):
-                            polygons.append(intersected)
-
-            if not polygons:
-                return None
-
-            # Create a single MultiPolygon from all polygons
-            if len(polygons) == 1:
-                multipolygon = polygons[0]
-            else:
-                multipolygon = MultiPolygon(polygons)
-
-            # Clean the geometry
-            multipolygon = make_valid(multipolygon)  # Fix any topology issues
-
-            if multipolygon.is_empty or not multipolygon.is_valid:
-                return None
-
-            # Calculate average attribute value
-            avg_value = np.mean(out_image[class_mask])
-
-            # Get a representative GRU for metadata (use the first one)
-            gru_gdf.iloc[0]
-
-            return {
-                "geometry": multipolygon,
-                "GRU_ID": 1,  # Single domain-wide unit
-                attribute_name: class_value,
-                f"avg_{attribute_name.lower()}": avg_value,
-                "HRU_ID": class_value,  # Use class value as HRU ID
-                "hru_type": f"{attribute_name}_multipolygon",
-            }
-
-        except (ValueError, TypeError, AttributeError, RuntimeError) as e:
-            self.logger.warning(
-                f"Error creating MultiPolygon HRU for class {class_value}: {str(e)}"
-            )
-            return None
-
-    def _clean_and_prepare_hru_gdf(self, hru_gdf):
+    def _clean_and_prepare_hru_gdf(self, hru_gdf, gru_gdf=None):
         """
         Clean and prepare the HRU GeoDataFrame for output.
+
+        Validates geometries, merges HRUs below ``MIN_HRU_SIZE`` (km²) into a
+        neighbouring HRU of the same GRU, computes area / centroid / mean
+        elevation, renumbers ``HRU_ID`` and — when *gru_gdf* is given — warns
+        if the HRUs of a GRU do not add up to the GRU's area.
         """
         # Ensure all geometries are valid
         hru_gdf["geometry"] = hru_gdf["geometry"].apply(lambda g: clean_geometry(g, self.logger))
@@ -724,6 +646,14 @@ class DomainDiscretizer(PathResolverMixin):
         hru_gdf = gpd.GeoDataFrame(valid_rows, crs=hru_gdf.crs)
 
         self.logger.info(f"Retained {len(hru_gdf)} HRUs after geometry validation")
+
+        # Merge undersized HRUs (MIN_HRU_SIZE, km²) before any per-HRU statistic
+        min_hru_size = float(self._get_config_value(lambda: self.config.domain.min_hru_size, dict_key='MIN_HRU_SIZE') or 0.0)
+        if min_hru_size > 0:
+            hru_gdf = merge_small_hrus(hru_gdf, min_hru_size, self.logger)
+
+        if gru_gdf is not None:
+            check_area_conservation(hru_gdf, gru_gdf, self.logger)
 
         # Calculate areas and centroids
         self.logger.info("Calculating HRU areas and centroids")
@@ -764,16 +694,29 @@ class DomainDiscretizer(PathResolverMixin):
             else:
                 hru_gdf_projected = hru_gdf.copy()
 
-            # Use rasterstats with the raster array and transform
-            zs = rasterstats.zonal_stats(
+            # Zonal mean; HRUs smaller than a DEM pixel are retried with every
+            # touched pixel and, failing that, filled from the nearest HRU of
+            # the same GRU (never silently -9999).
+            zs, empty = zonal_stats_covered(
                 hru_gdf_projected.geometry,
                 dem_array,
                 affine=dem_transform,
                 stats=["mean"],
                 nodata=dem_nodata if dem_nodata is not None else -9999,
+                logger=self.logger,
+                label="HRU mean elevation",
+            )
+            fill_empty_zones(
+                zs,
+                empty,
+                hru_gdf_projected.geometry,
+                group_ids=hru_gdf["GRU_ID"].tolist() if "GRU_ID" in hru_gdf.columns else None,
+                zone_ids=hru_gdf["HRU_ID"].tolist() if "HRU_ID" in hru_gdf.columns else None,
+                logger=self.logger,
+                label="HRU mean elevation",
             )
             hru_gdf["elev_mean"] = [
-                item["mean"] if item["mean"] is not None else -9999 for item in zs
+                item["mean"] if item.get("mean") is not None else -9999 for item in zs
             ]
 
         except (rasterio.RasterioIOError, ValueError, KeyError, RuntimeError) as e:
@@ -838,7 +781,7 @@ class DomainDiscretizationRunner:
         domain_method = self.discretizer.domain_definition_method
         routing_delineation = self.discretizer._get_config_value(
             lambda: self.discretizer.config.domain.delineation.routing,
-            default="lumped"
+            dict_key='ROUTING_DELINEATION',
         )
 
         if domain_method == "lumped" and routing_delineation == "river_network":
@@ -890,7 +833,10 @@ class DomainDiscretizationRunner:
             # For now, treat delineated subcatchments as HRUs
             # Add HRU_ID and other required fields
             delineated_gdf['HRU_ID'] = range(1, len(delineated_gdf) + 1)
-            delineated_gdf['GRU_ID'] = range(1, len(delineated_gdf) + 1)  # Each subcatchment gets its own ID
+            # Preserve the delineator's network IDs. Renumbering only polygons
+            # disconnects them from non-contiguous TauDEM segment IDs.
+            if 'GRU_ID' not in delineated_gdf or delineated_gdf['GRU_ID'].isna().any() or delineated_gdf['GRU_ID'].duplicated().any():
+                raise ValueError('Routing subcatchments require unique non-null GRU_ID values')
 
             # Calculate fractional areas (avg_subbas) - sum to 1.0
             utm_crs = delineated_gdf.estimate_utm_crs()

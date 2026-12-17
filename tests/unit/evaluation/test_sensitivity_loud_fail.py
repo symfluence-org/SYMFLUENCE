@@ -13,10 +13,11 @@ was silently swallowed by a surrounding error-handler context with
 
 These tests pin two behaviours:
 
-1. ``SensitivityAnalyzer.perform_sobol_analysis`` validates bounds
-   up front and raises a named, actionable ``ValueError`` (naming the
-   offending parameter and its bogus value) rather than letting
-   SALib's opaque message propagate.
+1. ``SensitivityAnalyzer`` never lets un-analysable columns crash the
+   step: stringified/non-numeric columns and zero-variance (constant)
+   columns are dropped at source by the parameter selector, so Sobol
+   runs on the parameters that actually varied instead of failing the
+   whole analysis.
 2. ``AnalysisManager.run_sensitivity_analysis`` raises
    ``EvaluationError`` when no configured model produces results,
    so the workflow step is marked FAILED instead of silently
@@ -59,7 +60,7 @@ def test_stringified_columns_are_filtered_not_crashed_on():
     """If the samples DataFrame has stringified / non-numeric
     columns (YAML round-trip artefact, ADAM's ``current_params``
     list, etc.), ``_parameter_columns_for_sa`` drops them at source.
-    Sobol then runs cleanly on only the genuine numeric parameters.
+    the analysis then runs cleanly on only the genuine numeric parameters.
 
     This used to be a raise-loudly assertion (bounds-are-not-legal
     with an actionable message), but the dtype-based filter
@@ -76,29 +77,37 @@ def test_stringified_columns_are_filtered_not_crashed_on():
     })
     analyzer = _make_analyzer()
     # Must not raise — param_a is filtered out, SA runs on param_b only.
-    result = analyzer.perform_sobol_analysis(samples, metric="RMSE")
+    result = analyzer.trajectory_correlation(samples, metric="RMSE")
     assert list(result.index) == ["param_b"], (
         f"stringified column leaked through filter; "
         f"parameters SA saw: {list(result.index)}"
     )
 
 
-def test_constant_parameter_raises_actionable_value_error():
-    """A parameter column with zero variance (min == max) has no
-    attributable sensitivity; SALib rejects it, but the current
-    silent-swallow made this look like success. Validate here and
-    point the user at the fix."""
+def test_constant_parameter_is_dropped_not_raised():
+    """A parameter column with zero variance (min == max) carries no
+    attributable sensitivity. Rather than failing the whole analysis
+    (which discards the perfectly good indices for every other
+    parameter), the constant column is dropped and the trajectory correlation runs on the
+    parameters that actually varied. This keeps a run's results usable
+    even when the optimiser pinned one parameter at a bound — the
+    behaviour the calibration ensemble needs across all 17 algorithms.
+
+    Previously this raised an actionable ValueError; the parameter
+    selector now excludes zero-variance columns at source, so the
+    degenerate-bounds validator is never reached for this case.
+    """
     samples = pd.DataFrame({
         "const_param": [0.5, 0.5, 0.5],
         "other_param": [1.0, 2.0, 3.0],
         "RMSE": [0.1, 0.2, 0.3],
     })
     analyzer = _make_analyzer()
-    with pytest.raises(ValueError) as excinfo:
-        analyzer.perform_sobol_analysis(samples, metric="RMSE")
-    msg = str(excinfo.value)
-    assert "const_param" in msg
-    assert "degenerate" in msg.lower() or "constant" in msg.lower() or "variance" in msg.lower()
+    result = analyzer.trajectory_correlation(samples, metric="RMSE")
+    assert list(result.index) == ["other_param"], (
+        f"constant column should be dropped, leaving only the varying "
+        f"parameter; SA saw: {list(result.index)}"
+    )
 
 
 def test_analysis_manager_raises_when_no_model_produces_results(monkeypatch, tmp_path):
@@ -110,7 +119,6 @@ def test_analysis_manager_raises_when_no_model_produces_results(monkeypatch, tmp
 
     cfg = MagicMock()
     cfg.model.hydrological_model = "SUMMA,FUSE"
-    cfg.analysis.run_sensitivity_analysis = True
     logger = logging.getLogger("test_sa_manager_loud")
     reporting = MagicMock()
 
@@ -119,7 +127,7 @@ def test_analysis_manager_raises_when_no_model_produces_results(monkeypatch, tmp
     mgr.logger = logger
     mgr.reporting_manager = reporting
     mgr._get_config_value = lambda getter, default=None, **_: (
-        getter() if callable(getter) else default
+        default if getter() is None else getter()
     )
 
     def fail_generic(model):
@@ -145,14 +153,13 @@ def _make_manager(hydrological_model):
 
     cfg = MagicMock()
     cfg.model.hydrological_model = hydrological_model
-    cfg.analysis.run_sensitivity_analysis = True
 
     mgr = AnalysisManager.__new__(AnalysisManager)
     mgr.config = cfg
     mgr.logger = logging.getLogger("test_sa_self_training")
     mgr.reporting_manager = MagicMock()
     mgr._get_config_value = lambda getter, default=None, **_: (
-        getter() if callable(getter) else default
+        default if getter() is None else getter()
     )
     return mgr
 

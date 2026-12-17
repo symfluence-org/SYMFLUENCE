@@ -7,20 +7,20 @@ from __future__ import annotations
 import configparser
 import math
 import shutil
-from datetime import datetime
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict
 
 import numpy as np
 import pandas as pd
 import xarray as xr
 
-from symfluence.core.registries import R
-from symfluence.data.model_ready.forcing_reader import (
+from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
+from symfluence.core.modeling.model_ready.forcing_reader import (
     forcing_timestep_seconds,
     open_canonical_forcing,
 )
-from symfluence.models.base.base_preprocessor import BaseModelPreProcessor
+from symfluence.core.process_exec import run as run_subprocess
+from symfluence.core.registries import R
 
 _OPENDAP_BASE = (
     "https://opendap.4tu.nl/thredds/dodsC/data2/"
@@ -49,7 +49,7 @@ class PCRGLOBWBPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         self.resolution = self._get_config_value(
             lambda: self.config.model.pcrglobwb.resolution,
-            default='05min', dict_key='PCRGLOBWB_RESOLUTION',
+            dict_key='PCRGLOBWB_RESOLUTION',
         )
 
     # USDA texture classes → hydraulic properties (Saxton & Rawls 2006)
@@ -91,31 +91,10 @@ class PCRGLOBWBPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         for d in [self.settings_dir, self.forcing_out_dir, self.output_dir, self.params_dir]:
             d.mkdir(parents=True, exist_ok=True)
 
-    def _get_simulation_dates(self) -> Tuple[datetime, datetime]:
-        start_str = self._get_config_value(lambda: self.config.domain.time_start)
-        end_str = self._get_config_value(lambda: self.config.domain.time_end)
-        return (
-            pd.to_datetime(start_str).to_pydatetime(),
-            pd.to_datetime(end_str).to_pydatetime(),
-        )
-
     def _get_catchment_properties(self) -> Dict:
-        props = {'lat': 51.17, 'lon': -115.57, 'area_m2': 2.21e9}
-        try:
-            import geopandas as gpd
-            catchment_path = self.get_catchment_path()
-            if catchment_path.exists():
-                gdf = gpd.read_file(catchment_path)
-                centroid = gdf.geometry.centroid.iloc[0]
-                props['lat'] = centroid.y
-                props['lon'] = centroid.x
-                utm_zone = int((centroid.x + 180) / 6) + 1
-                hemisphere = 'north' if centroid.y >= 0 else 'south'
-                epsg = 32600 + utm_zone if hemisphere == 'north' else 32700 + utm_zone
-                props['area_m2'] = gdf.to_crs(f"EPSG:{epsg}").geometry.area.sum()
-        except Exception as e:  # noqa: BLE001
-            self.logger.warning(f"Could not read catchment properties: {e}")
-        return props
+        # Raises if the catchment shapefile is missing; never fall back to a
+        # default location (that silently builds the model somewhere else).
+        return self.get_catchment_location()
 
     def _build_domain_grid(self) -> None:
         """Build the model grid from the catchment bounding box.
@@ -237,7 +216,7 @@ class PCRGLOBWBPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         """
         clone_map_cfg = self._get_config_value(
             lambda: self.config.model.pcrglobwb.clone_map,
-            default='clone.map', dict_key='PCRGLOBWB_CLONE_MAP',
+            dict_key='PCRGLOBWB_CLONE_MAP',
         )
         target = self.settings_dir / 'clone.map'
 
@@ -291,7 +270,7 @@ class PCRGLOBWBPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         pyver = f"{sys.version_info.major}{sys.version_info.minor}"
         for env_name in [f"pcraster{pyver}", "pcraster"]:
             try:
-                result = subprocess.run(
+                result = run_subprocess(
                     ["conda", "run", "-n", env_name, "mapattr", "-p", str(clone_path)],
                     capture_output=True, text=True, timeout=15,
                 )
@@ -330,7 +309,7 @@ class PCRGLOBWBPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         pyver = f"{sys.version_info.major}{sys.version_info.minor}"
         for env_name in [f"pcraster{pyver}", "pcraster"]:
             try:
-                result = subprocess.run(
+                result = run_subprocess(
                     ["conda", "run", "-n", env_name, "python", "-c", script],
                     capture_output=True, text=True, timeout=timeout,
                 )
@@ -402,6 +381,8 @@ class PCRGLOBWBPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         forcing_files = sorted(forcing_path.glob('*.nc'))
         if not forcing_files:
             forcing_files = sorted(forcing_path.glob('**/*.nc'))
+        # Only the forcing remapped onto this run's HRUs (issue #339).
+        forcing_files = self._select_run_forcing(forcing_files)
         if not forcing_files:
             raise FileNotFoundError(f"No forcing files found in {forcing_path}")
 
@@ -498,11 +479,11 @@ class PCRGLOBWBPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
     def _estimate_pet(self, temp_c, times, lat_deg):
         """Estimate PET and return values in m/day."""
-        from symfluence.models.mixins.pet_calculator import PETCalculatorMixin
+        from symfluence.core.modeling.mixins.pet_calculator import PETCalculatorMixin
 
         pet_method = self._get_config_value(
             lambda: self.config.model.pcrglobwb.pet_method,
-            default='hamon', dict_key='PCRGLOBWB_PET_METHOD',
+            dict_key='PCRGLOBWB_PET_METHOD',
         )
 
         doy = np.array([t.timetuple().tm_yday for t in times])
@@ -514,25 +495,17 @@ class PCRGLOBWBPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             )
             return pet_mm_day / 1000.0  # mm/day -> m/day
 
-        # Default: Hamon
-        self.logger.info(f"Using Hamon PET (method={pet_method})")
-        return self._estimate_pet_hamon(temp_c, times, lat_deg)
-
-    def _estimate_pet_hamon(self, temp_c, times, lat_deg):
-        doy = np.array([t.timetuple().tm_yday for t in times])
-        lat_rad = math.radians(lat_deg)
-        decl = 0.4093 * np.sin(2 * np.pi / 365 * doy - 1.405)
-        cos_omega = np.clip(-np.tan(lat_rad) * np.tan(decl), -1, 1)
-        day_length = 24 / np.pi * np.arccos(cos_omega)
-        es = 0.6108 * np.exp(17.27 * temp_c / (temp_c + 237.3))
-        pet_mm_day = np.maximum(
-            0.1651 * (day_length / 12.0) * es * 216.7 / (temp_c + 273.3), 0.0
+        # Shared Hamon (Lu et al. 2005 form). The private copy that lived here
+        # put kPa into the hPa formula and was about 10x too low.
+        pet_mm_day = PETCalculatorMixin.hamon_pet_numpy(temp_c, doy, lat_deg)
+        self.logger.info(
+            f"Hamon PET: annual mean = {pet_mm_day.mean() * 365.25:.0f} mm/yr"
         )
         return pet_mm_day / 1000.0  # mm/day -> m/day
 
     def _get_forcing_path(self) -> Path:
         forcing_path = self._get_config_value(
-            lambda: self.config.data.forcing_path,
+            lambda: self.config.paths.forcing_path,
             default=None, dict_key='FORCING_PATH',
         )
         if forcing_path and forcing_path != 'default':
@@ -928,7 +901,7 @@ class PCRGLOBWBPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         config_file = self._get_config_value(
             lambda: self.config.model.pcrglobwb.config_file,
-            default='setup.ini',
+            dict_key='PCRGLOBWB_CONFIG_FILE',
         )
         domain_name = self._get_config_value(
             lambda: self.config.domain.name,
@@ -951,7 +924,7 @@ class PCRGLOBWBPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         spinup_years = self._get_config_value(
             lambda: self.config.model.pcrglobwb.spinup_years,
-            default=0, dict_key='PCRGLOBWB_SPINUP_YEARS',
+            dict_key='PCRGLOBWB_SPINUP_YEARS',
         )
 
         p = self.params_dir  # shorthand for generated parameter paths

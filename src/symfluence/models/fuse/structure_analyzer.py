@@ -21,8 +21,8 @@ import pandas as pd
 import xarray as xr
 
 from symfluence.core.constants import UnitConversion
-from symfluence.evaluation.metrics import kge, kge_prime, mae, nse, rmse
-from symfluence.evaluation.structure_ensemble import BaseStructureEnsembleAnalyzer
+from symfluence.core.metrics import kge, kge_prime, mae, nse, rmse
+from symfluence.core.modeling.structure_ensemble import BaseStructureEnsembleAnalyzer
 from symfluence.models.fuse.runner import FUSERunner
 
 # Known bad decision combinations that cause 100% failure in FUSE.
@@ -186,7 +186,7 @@ class FuseStructureAnalyzer(BaseStructureEnsembleAnalyzer):
             Dict: Dictionary containing KGE, NSE, MAE, and RMSE.
         """
         obs_file_path = self._get_config_value(
-            lambda: self.config.paths.observations,
+            lambda: self.config.paths.observations_path,
             default=None,
             dict_key='OBSERVATIONS_PATH'
         )
@@ -197,11 +197,11 @@ class FuseStructureAnalyzer(BaseStructureEnsembleAnalyzer):
 
         # FUSE names output files using FUSE_FILE_ID (not experiment_id)
         # due to Fortran CHARACTER(LEN=6) limit in selectmodl.f90
-        sim_file_path = self.project_dir / 'simulations' / self.experiment_id / 'FUSE' / f"{self.domain_name}_{self.fuse_file_id}_runs_best.nc"
+        sim_file_path = self.get_simulation_dir('FUSE') / f"{self.domain_name}_{self.fuse_file_id}_runs_best.nc"
 
         if not sim_file_path.exists():
             # Try runs_def as fallback
-            sim_file_path = self.project_dir / 'simulations' / self.experiment_id / 'FUSE' / f"{self.domain_name}_{self.fuse_file_id}_runs_def.nc"
+            sim_file_path = self.get_simulation_dir('FUSE') / f"{self.domain_name}_{self.fuse_file_id}_runs_def.nc"
 
         # Load observations if not already cached
         if self.observed_streamflow is None:
@@ -274,11 +274,7 @@ class FuseStructureAnalyzer(BaseStructureEnsembleAnalyzer):
 
     def _calculate_catchment_area(self) -> float:
         """Calculate total catchment area in km2."""
-        basin_name = self._get_config_value(
-            lambda: self.config.paths.river_basins_name,
-            default='default',
-            dict_key='RIVER_BASINS_NAME'
-        )
+        basin_name = self._get_config_value(lambda: self.config.paths.river_basins_name, dict_key='RIVER_BASINS_NAME')
         if basin_name == 'default':
             definition_method = self._get_config_value(
                 lambda: self.config.domain.definition_method,

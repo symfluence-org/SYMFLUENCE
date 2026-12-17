@@ -11,8 +11,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict
 
+from symfluence.core.calibration.targets import create_calibration_target
+from symfluence.core.calibration.workers.base_worker import BaseWorker, WorkerResult, WorkerTask
+from symfluence.core.mixins.config import resolve_config_value
 from symfluence.models.lstm import LSTMRunner
-from symfluence.optimization.workers.base_worker import BaseWorker, WorkerResult, WorkerTask
 
 
 class LSTMWorker(BaseWorker):
@@ -39,7 +41,7 @@ class LSTMWorker(BaseWorker):
                 eval_config[key] = val
 
             # Override directories for isolation
-            eval_config['EXPERIMENT_ID'] = f"{task.config.get('EXPERIMENT_ID')}_eval_{task.proc_id}"
+            eval_config['EXPERIMENT_ID'] = f"{resolve_config_value(task.config, lambda: task.config.domain.experiment_id, None, 'EXPERIMENT_ID')}_eval_{task.proc_id}"
 
             # 2. Run model
             runner = LSTMRunner(eval_config, self.logger)
@@ -47,8 +49,11 @@ class LSTMWorker(BaseWorker):
 
             # 3. Calculate score
             # Optimization results are in output_dir (or sim_dir)
-            from symfluence.optimization.calibration_targets import StreamflowTarget
-            target = StreamflowTarget(eval_config, Path(eval_config.get('SYMFLUENCE_DATA_DIR')) / f"domain_{eval_config.get('DOMAIN_NAME')}", self.logger)
+            target = create_calibration_target(
+                'streamflow', eval_config,
+                Path(eval_config.get('SYMFLUENCE_DATA_DIR')) / f"domain_{eval_config.get('DOMAIN_NAME')}",
+                self.logger,
+            )
 
             # Determine output directory (if routing was used, score comes from routed output)
             sim_dir = runner.output_dir
@@ -112,11 +117,9 @@ class LSTMWorker(BaseWorker):
             Dictionary of metric names to values
         """
         try:
-            from symfluence.optimization.calibration_targets import StreamflowTarget
-
             # Determine the correct simulation directory
             sim_dir = output_dir
-            routing_model = config.get('ROUTING_MODEL', 'none').lower()
+            routing_model = resolve_config_value(config, lambda: config.model.routing_model, 'none', 'ROUTING_MODEL').lower()
             if routing_model and routing_model != 'none':
                 if 'droute' in routing_model:
                     potential_dir = output_dir.parent / 'dRoute'
@@ -128,11 +131,11 @@ class LSTMWorker(BaseWorker):
                         sim_dir = potential_dir
 
             # Use StreamflowTarget for metrics calculation
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-            domain_name = config.get('DOMAIN_NAME', '')
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
+            domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
             project_dir = data_dir / f"domain_{domain_name}"
 
-            target = StreamflowTarget(config, project_dir, self.logger)
+            target = create_calibration_target('streamflow', config, project_dir, self.logger)
             metrics = target.calculate_metrics(sim_dir)
 
             return metrics or {'KGE': self.penalty_score}

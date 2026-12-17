@@ -29,7 +29,6 @@ Configuration:
 """
 from __future__ import annotations
 
-import os
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -41,8 +40,8 @@ import requests
 import xarray as xr
 
 from symfluence.core.registries import R
-
-from .earthaccess_base import BaseEarthaccessAcquirer
+from symfluence.data.acquisition.earthaccess_base import BaseEarthaccessAcquirer
+from symfluence.data.acquisition.utils import atomic_write
 
 
 @R.acquisition_handlers.add('MOD16')
@@ -81,7 +80,10 @@ class MOD16ETAcquirer(BaseEarthaccessAcquirer):
         output_dir.mkdir(parents=True, exist_ok=True)
         processed_file = output_dir / f"{self.domain_name}_MOD16_ET.nc"
 
-        if processed_file.exists() and not self._get_config_value(lambda: self.config.data.force_download, default=False):
+        if processed_file.exists() and not self._get_config_value(
+            lambda: self.config.data.force_download,
+            dict_key='FORCE_DOWNLOAD',
+        ):
             self.logger.info(f"Using existing MOD16 ET file: {processed_file}")
             return processed_file
 
@@ -377,12 +379,9 @@ class MOD16ETAcquirer(BaseEarthaccessAcquirer):
 
     def _download_via_appeears(self, output_dir: Path, processed_file: Path) -> Path:
         """Download via AppEEARS API (legacy fallback)."""
-        username, password = self._get_earthdata_credentials()
-        if not username or not password:
-            raise RuntimeError(
-                "Earthdata credentials required. Set EARTHDATA_USERNAME and "
-                "EARTHDATA_PASSWORD environment variables or add to ~/.netrc"
-            )
+        username, password = self._earthdata_auth().require_credentials(
+            "MOD16 ET via AppEEARS"
+        )
 
         products = self._get_config_value(lambda: None, default=['MOD16A2.061'], dict_key='MOD16_PRODUCTS')
         if isinstance(products, str):
@@ -418,23 +417,6 @@ class MOD16ETAcquirer(BaseEarthaccessAcquirer):
 
         self._process_appeears_products(product_files, processed_file, variable)
         return processed_file
-
-    def _get_earthdata_credentials(self) -> Tuple[Optional[str], Optional[str]]:
-        """Get Earthdata credentials from environment or .netrc."""
-        username = os.environ.get('EARTHDATA_USERNAME')
-        password = os.environ.get('EARTHDATA_PASSWORD')
-
-        if not username or not password:
-            try:
-                import netrc
-                nrc = netrc.netrc()
-                auth = nrc.authenticators('urs.earthdata.nasa.gov')
-                if auth:
-                    username, _, password = auth
-            except (ImportError, OSError, ValueError, TypeError, AttributeError):
-                pass
-
-        return username, password
 
     def _appeears_login(self, username: str, password: str) -> Optional[str]:
         """Login to AppEEARS and get token."""
@@ -478,7 +460,10 @@ class MOD16ETAcquirer(BaseEarthaccessAcquirer):
 
         output_file = output_dir / f"{self.domain_name}_{product_name}_raw.nc"
 
-        if output_file.exists() and not self._get_config_value(lambda: self.config.data.force_download, default=False):
+        if output_file.exists() and not self._get_config_value(
+            lambda: self.config.data.force_download,
+            dict_key='FORCE_DOWNLOAD',
+        ):
             return output_file
 
         token = self._appeears_login(username, password)
@@ -630,7 +615,7 @@ class MOD16ETAcquirer(BaseEarthaccessAcquirer):
                 )
                 dl_response.raise_for_status()
 
-                with open(out_path, 'wb') as f:
+                with atomic_write(out_path) as _part, open(_part, 'wb') as f:
                     for chunk in dl_response.iter_content(chunk_size=1024*1024):
                         f.write(chunk)
 
@@ -708,10 +693,14 @@ class MOD16ETAcquirer(BaseEarthaccessAcquirer):
         for product, data_dict in datasets.items():
             da = data_dict['data'].copy()
 
-            if da.dtype in [np.int16, np.int32]:
-                da = da.astype(float) * self.SCALE_FACTOR
-
-            da = da.where(da != self.FILL_VALUE * self.SCALE_FACTOR)
+            # Mask fill AND special values (32761-32767: cloud, not processed,
+            # water, missing, barren, ice/snow) -- not just the 32767 fill.
+            # Raw integers are masked before scaling; already-scaled floats
+            # (xarray mask_and_scale) are masked above the scaled valid max.
+            if np.issubdtype(da.dtype, np.integer):
+                da = da.where(da < self.SPECIAL_VALUE_MIN).astype(float) * self.SCALE_FACTOR
+            else:
+                da = da.where(da < self.SPECIAL_VALUE_MIN * self.SCALE_FACTOR - 0.05)
 
             if qc_filter and 'qc' in data_dict:
                 qc = data_dict['qc']

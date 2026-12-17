@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from argparse import Namespace
 
+from symfluence.core.exceptions import OptionalDependencyError
+
 from ..exit_codes import ExitCode
 from .base import BaseCommand, cli_exception_handler
 
@@ -34,12 +36,7 @@ class TUICommands(BaseCommand):
         try:
             from symfluence.tui import launch_tui
         except ImportError as exc:
-            BaseCommand._console.error(
-                "TUI dependencies not installed. "
-                'Install them with:  pip install "symfluence[tui]"'
-            )
-            BaseCommand._console.indent(f"({exc})")
-            return ExitCode.DEPENDENCY_ERROR
+            raise OptionalDependencyError("The TUI", "tui", dependency=str(exc)) from exc
 
         config_path = BaseCommand.get_arg(args, 'config', None)
         demo = BaseCommand.get_arg(args, 'demo', None)
@@ -50,9 +47,14 @@ class TUICommands(BaseCommand):
         if config_path:
             BaseCommand._console.indent(f"Preloading config: {config_path}")
 
-        launch_tui(
+        result = launch_tui(
             config_path=config_path,
             demo=demo,
         )
 
-        return ExitCode.SUCCESS
+        # The Agent Command Center exits the TUI with a handoff request; the
+        # exec happens here, after Textual has restored the terminal.
+        from symfluence.agent.handoff import complete_handoff
+
+        code = complete_handoff(result)
+        return code if code is not None else ExitCode.SUCCESS

@@ -29,8 +29,13 @@ Usage:
 from __future__ import annotations
 
 import gc
+import importlib.abc
+import importlib.util
+import json
 import logging
 import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -65,6 +70,42 @@ THREAD_ENV_VARS: Dict[str, str] = {
 hdf5_library_conflict: bool = False
 
 
+def _apply_xarray_file_cache_limit(xr_module) -> None:
+    """Apply minimal xarray file cache size to prevent HDF5/Windows file locks."""
+    try:
+        xr_module.set_options(file_cache_maxsize=1)
+    except AttributeError:
+        pass
+
+
+class _XarrayOptionsFinder(importlib.abc.MetaPathFinder):
+    """One-shot import hook that configures xarray file caching on first import."""
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname != 'xarray':
+            return None
+        try:
+            sys.meta_path.remove(self)
+        except ValueError:
+            pass
+        spec = importlib.util.find_spec(fullname)
+        if spec is not None and spec.loader is not None:
+            orig_exec = spec.loader.exec_module
+
+            def _wrapped_exec(module):
+                orig_exec(module)
+                _apply_xarray_file_cache_limit(module)
+
+            spec.loader.exec_module = _wrapped_exec  # type: ignore[method-assign]
+        return spec
+
+
+def _install_xarray_import_hook() -> None:
+    """Install the one-shot xarray options hook if not already present."""
+    if not any(isinstance(f, _XarrayOptionsFinder) for f in sys.meta_path):
+        sys.meta_path.insert(0, _XarrayOptionsFinder())
+
+
 # =============================================================================
 # Configuration Functions
 # =============================================================================
@@ -95,14 +136,15 @@ def configure_hdf5_safety(disable_tqdm_monitor: bool = True) -> None:
         else:
             os.environ.setdefault(key, value)
 
-    # Configure xarray to minimize file caching
-    try:
-        import xarray as xr
-        xr.set_options(
-            file_cache_maxsize=1,  # Minimal file cache
-        )
-    except (ImportError, AttributeError):
-        pass  # xarray not yet imported or doesn't support this option
+    # Configure xarray to minimize file caching without eagerly importing it at
+    # startup (~235 ms of numpy/pandas/xarray overhead on CLI invocations like
+    # `symfluence --version`). When xarray is not yet loaded, install a one-shot
+    # meta_path hook so file_cache_maxsize=1 is applied the moment anything
+    # imports xarray (preventing Windows file-handle locks on NetCDF overwrites).
+    if 'xarray' in sys.modules:
+        _apply_xarray_file_cache_limit(sys.modules['xarray'])
+    else:
+        _install_xarray_import_hook()
 
     # Check for conflicting HDF5 library builds (e.g. pip h5py + pip netCDF4
     # each bundling their own libhdf5).  Must run BEFORE any h5py/h5netcdf
@@ -262,6 +304,90 @@ def _find_bundled_libhdf5(pkg_name: str) -> Optional[Path]:
     return None
 
 
+def _conflict_marker_path() -> Path:
+    """Path of the marker file recording an already-reported HDF5 conflict."""
+    cache_root = os.environ.get('XDG_CACHE_HOME')
+    base = Path(cache_root) if cache_root else Path.home() / '.cache'
+    return base / 'symfluence' / 'hdf5_conflict_reported'
+
+
+def _compatibility_cache_path() -> Path:
+    """Path of the cached out-of-process HDF5 probe result."""
+    cache_root = os.environ.get('XDG_CACHE_HOME')
+    base = Path(cache_root) if cache_root else Path.home() / '.cache'
+    return base / 'symfluence' / 'hdf5_compatibility.json'
+
+
+def _library_fingerprint(path: Path) -> dict[str, object]:
+    """Return a stable fingerprint that changes when a bundled wheel changes."""
+    try:
+        stat = path.stat()
+        return {"path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+    except OSError:
+        return {"path": str(path), "size": None, "mtime_ns": None}
+
+
+def _probe_bundled_hdf5_compatibility(h5py_lib: Path, nc4_lib: Path) -> bool:
+    """Return whether both HDF5-backed engines coexist in a clean subprocess."""
+    key = {
+        "python": str(Path(sys.executable).resolve()),
+        "h5py": _library_fingerprint(h5py_lib),
+        "netcdf4": _library_fingerprint(nc4_lib),
+    }
+    cache = _compatibility_cache_path()
+    try:
+        payload = json.loads(cache.read_text(encoding="utf-8"))
+        if payload.get("key") == key:
+            return bool(payload.get("compatible"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+
+    env = os.environ.copy()
+    env["SYMFLUENCE_HDF5_PROBE"] = "1"
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "symfluence.core.hdf5_probe"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        compatible = result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        compatible = False
+
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(
+            json.dumps({"key": key, "compatible": compatible}, sort_keys=True),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    return compatible
+
+
+def _conflict_already_reported(h5py_lib: Path, nc4_lib: Path) -> bool:
+    """Return True if this exact library conflict was already reported.
+
+    Persists a marker keyed by the two library paths so the (unchanging,
+    per-environment) warning is shown once rather than on every CLI
+    invocation.  If the marker cannot be read or written, err on the side
+    of warning again.
+    """
+    key = f"{h5py_lib}\n{nc4_lib}\n"
+    try:
+        marker = _conflict_marker_path()
+        if marker.is_file() and marker.read_text() == key:
+            return True
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(key)
+    except OSError:
+        pass
+    return False
+
+
 def _check_hdf5_library_conflict() -> None:
     """Detect conflicting libhdf5 builds between h5py and netCDF4.
 
@@ -271,14 +397,16 @@ def _check_hdf5_library_conflict() -> None:
     HDF5 global state and causing ``NetCDF: HDF error`` on every
     subsequent netcdf4 operation — even reads.
 
-    This check runs at startup (before any h5py import) by looking for
-    bundled libhdf5 files in pip wheel vendor directories — no Python
-    HDF5 modules are imported.
+    This check runs at startup by locating bundled libraries without importing
+    either C extension. When their paths differ, a cached round-trip probe runs
+    in a child process so an incompatible pair cannot poison the host process.
 
-    Sets the module-level ``hdf5_library_conflict`` flag and logs a
-    warning with clear fix instructions.
+    Sets the module-level ``hdf5_library_conflict`` flag and logs the
+    full fix instructions once per environment (DEBUG level on repeat
+    invocations, so ``--debug`` always shows them).
     """
     global hdf5_library_conflict
+    hdf5_library_conflict = False
 
     h5py_lib = _find_bundled_libhdf5('h5py')
     nc4_lib = _find_bundled_libhdf5('netCDF4')
@@ -291,8 +419,24 @@ def _check_hdf5_library_conflict() -> None:
     if h5py_lib == nc4_lib:
         return  # Same file — no conflict
 
+    # Different bundled paths are not sufficient evidence of a conflict.
+    # Verify the actual engine combination in a subprocess, which cannot
+    # poison this interpreter if the wheel pair is incompatible.
+    if os.environ.get("SYMFLUENCE_HDF5_PROBE") == "1":
+        return
+    if _probe_bundled_hdf5_compatibility(h5py_lib, nc4_lib):
+        logger.debug(
+            "h5py and netCDF4 use separate but compatible bundled HDF5 libraries"
+        )
+        return
+
     hdf5_library_conflict = True
-    logger.warning(
+    # This check runs at package import, before CLI parsing or logging setup,
+    # so peek at argv directly to let --debug force the full report.
+    force_report = '--debug' in sys.argv
+    already = _conflict_already_reported(h5py_lib, nc4_lib)
+    log = logger.warning if (force_report or not already) else logger.debug
+    log(
         "h5py and netCDF4 bundle DIFFERENT libhdf5 builds:\n"
         "  h5py    → %s\n"
         "  netCDF4 → %s\n"
@@ -302,8 +446,9 @@ def _check_hdf5_library_conflict() -> None:
         "  conda:  pip uninstall h5py netCDF4 -y && conda install h5py netcdf4\n"
         "  pip:    pip install --force-reinstall --no-binary h5py --no-binary "
         "netCDF4 h5py netCDF4\n"
-        "The h5netcdf engine fallback will be DISABLED for this session to "
-        "prevent the conflict from being triggered.",
+        "The h5netcdf engine fallback will be DISABLED to prevent the conflict "
+        "from being triggered. This warning is shown once; re-run with --debug "
+        "to see it again.",
         h5py_lib,
         nc4_lib,
     )

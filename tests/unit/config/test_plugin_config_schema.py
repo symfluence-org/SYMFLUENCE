@@ -33,12 +33,17 @@ class _FakePluginConfig(BaseModel):
 @pytest.fixture
 def fake_plugin():
     """Register a fake plugin's typed config via the real model_manifest path."""
+    from symfluence.core.config import transformers
+
     name = "FAKEPLUGIN"
     model_manifest(name, config_schema=_FakePluginConfig)
+    transformers._AUTO_GENERATED_MAP = None
     try:
         yield name
     finally:
         R.config_schemas.remove(name)
+        R.config_adapters.remove(name)
+        transformers._AUTO_GENERATED_MAP = None
 
 
 class TestPluginConfigSchema:

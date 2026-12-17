@@ -12,37 +12,43 @@ import logging
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import pandas as pd
 
-from symfluence.core.constants import ModelDefaults
+from symfluence.core.calibration.workers.base_worker import (
+    MACOS_MALLOC_QUIET_ENV,
+    run_worker_task,
+)
+from symfluence.core.calibration.workers.streamflow_worker import StreamflowWorker
+from symfluence.core.exceptions import ModelExecutionError
+from symfluence.core.mixins.config import resolve_config_value
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.evaluation.utilities import StreamflowMetrics
-from symfluence.optimization.workers.base_worker import BaseWorker, WorkerTask
 
 
 @R.workers.add('WATFLOOD')
-class WATFLOODWorker(BaseWorker):
+class WATFLOODWorker(StreamflowWorker):
     """Worker for WATFLOOD model calibration."""
 
     def __init__(self, config: Optional[Dict[str, Any]] = None, logger: Optional[logging.Logger] = None):
         super().__init__(config, logger)
-
-    _streamflow_metrics = StreamflowMetrics()
 
     def apply_parameters(self, params: Dict[str, float], settings_dir: Path, **kwargs) -> bool:
         """Apply parameters to WATFLOOD .par file."""
         import re
         try:
             config = kwargs.get('config', self.config) or {}
-            domain_name = config.get('DOMAIN_NAME', '')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
             original_dir = data_dir / f'domain_{domain_name}' / 'WATFLOOD_input' / 'settings'
 
-            par_file = config.get('WATFLOOD_PAR_FILE', 'bow.par')
+            par_file = resolve_config_value(
+                config,
+                lambda: config.model.watflood.par_file,
+                dict_key='WATFLOOD_PAR_FILE',
+            )
             if original_dir.exists() and original_dir.resolve() != settings_dir.resolve():
                 settings_dir.mkdir(parents=True, exist_ok=True)
                 # Copy the WATFLOOD settings tree (subdirectories included) when the
@@ -97,12 +103,16 @@ class WATFLOODWorker(BaseWorker):
     def run_model(self, config: Dict[str, Any], settings_dir: Path, output_dir: Path, **kwargs) -> bool:
         """Run WATFLOOD model (native binary or Wine for .exe)."""
         try:
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
             sim_dir = Path(kwargs.get('sim_dir', output_dir))
             sim_dir.mkdir(parents=True, exist_ok=True)
 
-            install_path = config.get('WATFLOOD_INSTALL_PATH', 'default')
-            exe_name = config.get('WATFLOOD_EXE', 'watflood')
+            install_path = resolve_config_value(
+                config,
+                lambda: config.model.watflood.install_path,
+                dict_key='WATFLOOD_INSTALL_PATH',
+            )
+            exe_name = resolve_config_value(config, lambda: config.model.watflood.exe, dict_key='WATFLOOD_EXE')
             if install_path == 'default':
                 install_dir = data_dir / "installs" / "watflood" / "bin"
             else:
@@ -141,7 +151,7 @@ class WATFLOODWorker(BaseWorker):
             env['MallocStackLogging'] = '0'
             if not is_native:
                 env['WINEDEBUG'] = '-all'
-            timeout = config.get('WATFLOOD_TIMEOUT', 3600)
+            timeout = resolve_config_value(config, lambda: config.model.watflood.timeout, dict_key='WATFLOOD_TIMEOUT')
 
             try:
                 with open(sim_dir / 'watflood_stdout.log', 'w') as out, \
@@ -150,7 +160,7 @@ class WATFLOODWorker(BaseWorker):
                     # prompt on the first event (sub.f, id<=1). With no stdin it
                     # hits EOF and the read crashes; feed blank lines so it
                     # continues non-interactively.
-                    result = subprocess.run(
+                    result = run_subprocess(
                         cmd, cwd=str(settings_dir), env=env,
                         input=b'\n' * 256, stdout=out, stderr=err,
                         timeout=timeout
@@ -190,7 +200,7 @@ class WATFLOODWorker(BaseWorker):
         """Find Wine executable."""
         for candidate in ['wine', '/opt/homebrew/bin/wine', '/usr/local/bin/wine']:
             try:
-                subprocess.run(
+                run_subprocess(
                     [candidate, '--version'],
                     capture_output=True, timeout=10
                 )
@@ -199,56 +209,30 @@ class WATFLOODWorker(BaseWorker):
                 continue
         return None
 
-    def calculate_metrics(self, output_dir: Path, config: Dict[str, Any], **kwargs) -> Dict[str, Any]:
-        """Calculate metrics from WATFLOOD output."""
-        try:
-            sim_dir = Path(kwargs.get('sim_dir', output_dir))
+    def read_simulated_streamflow(
+        self,
+        output_dir: Path,
+        config: Dict[str, Any],
+        **kwargs
+    ) -> Optional[pd.Series]:
+        """Simulated streamflow (m3/s) from this trial's WATFLOOD output."""
+        sim_dir = Path(kwargs.get('sim_dir', output_dir))
 
-            # Prioritize CHARM daily CSV and numbered streamflow tb0 files
-            charm_csv = sim_dir / 'CHARM_dly.csv'
-            str_tb0 = sorted(sim_dir.glob('[0-9]*_str.tb0'))
-            if charm_csv.exists():
-                output_files = [charm_csv]
-            elif str_tb0:
-                output_files = str_tb0
-            else:
-                tb0_files = list(sim_dir.glob('spl*.tb0')) + list(sim_dir.glob('resin*.tb0'))
-                csv_files = list(sim_dir.glob('*.csv'))
-                output_files = tb0_files + csv_files
+        # Prioritize CHARM daily CSV and numbered streamflow tb0 files
+        charm_csv = sim_dir / 'CHARM_dly.csv'
+        str_tb0 = sorted(sim_dir.glob('[0-9]*_str.tb0'))
+        if charm_csv.exists():
+            output_files = [charm_csv]
+        elif str_tb0:
+            output_files = str_tb0
+        else:
+            tb0_files = list(sim_dir.glob('spl*.tb0')) + list(sim_dir.glob('resin*.tb0'))
+            csv_files = list(sim_dir.glob('*.csv'))
+            output_files = tb0_files + csv_files
 
-            if not output_files:
-                return {'kge': self.penalty_score, 'error': 'No output files'}
-
-            sim_series = self._extract_streamflow(output_files[0])
-            if sim_series is None or len(sim_series) == 0:
-                return {'kge': self.penalty_score, 'error': 'No streamflow data'}
-
-            domain_name = config.get('DOMAIN_NAME')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-            project_dir = data_dir / f'domain_{domain_name}'
-
-            obs_values, obs_index = self._streamflow_metrics.load_observations(
-                config, project_dir, domain_name, resample_freq='D'
-            )
-            if obs_values is None:
-                return {'kge': self.penalty_score, 'error': 'No observations'}
-
-            obs_series = pd.Series(obs_values, index=obs_index)
-            cal_period_str = config.get('CALIBRATION_PERIOD', '')
-            cal_period_tuple = None
-            if cal_period_str and ',' in str(cal_period_str):
-                parts = str(cal_period_str).split(',')
-                cal_period_tuple = (parts[0].strip(), parts[1].strip())
-
-            obs_aligned, sim_aligned = self._streamflow_metrics.align_timeseries(
-                sim_series, obs_series, calibration_period=cal_period_tuple
-            )
-            return self._streamflow_metrics.calculate_metrics(
-                obs_aligned, sim_aligned, metrics=['kge', 'nse']
-            )
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error calculating WATFLOOD metrics: {e}", exc_info=True)
-            return {'kge': self.penalty_score, 'error': str(e)}
+        if not output_files:
+            raise ModelExecutionError(f"No WATFLOOD output files found in {sim_dir}")
+        return self._extract_streamflow(output_files[0])
 
     def _extract_streamflow(self, output_file: Path) -> Optional[pd.Series]:
         """Extract streamflow from WATFLOOD output."""
@@ -292,37 +276,10 @@ class WATFLOODWorker(BaseWorker):
 
 
 def _evaluate_watflood_parameters_worker(task_data: Dict[str, Any]) -> Dict[str, Any]:
-    """Module-level worker function for process pool execution."""
-    import os
-    import random
-    import signal
-    import time
-    import traceback
-
-    def signal_handler(signum, frame):
-        sys.exit(1)
-    try:
-        signal.signal(signal.SIGTERM, signal_handler)
-        signal.signal(signal.SIGINT, signal_handler)
-    except ValueError:
-        pass
-
-    os.environ.update({
-        'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1',
-        'OPENBLAS_NUM_THREADS': '1', 'MallocStackLogging': '0',
-    })
-    time.sleep(random.uniform(0.1, 0.5))
-
-    try:
-        worker = WATFLOODWorker(config=task_data.get('config'))
-        task = WorkerTask.from_legacy_dict(task_data)
-        result = worker.evaluate(task)
-        return result.to_legacy_dict()
-    except Exception as e:  # noqa: BLE001 — calibration resilience
-        return {
-            'individual_id': task_data.get('individual_id', -1),
-            'params': task_data.get('params', {}),
-            'score': ModelDefaults.PENALTY_SCORE,
-            'error': f'WATFLOOD worker exception: {str(e)}\n{traceback.format_exc()}',
-            'proc_id': task_data.get('proc_id', -1)
-        }
+    """Module-level worker function for process pool execution (delegates to ``run_worker_task``)."""
+    return run_worker_task(
+        WATFLOODWorker,
+        task_data,
+        model_name='WATFLOOD',
+        extra_env=MACOS_MALLOC_QUIET_ENV,
+    )

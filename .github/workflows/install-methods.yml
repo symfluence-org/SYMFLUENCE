@@ -2,7 +2,8 @@ name: Install Methods
 
 # Review item 16: build SYMFLUENCE via each documented install method in a clean
 # environment and smoke-test it (`symfluence --version` + `import symfluence`).
-# Tiered (not on PRs): runs after merge to develop, weekly, and on demand.
+# Tiered (not on PRs): nightly, on demand, and after merges to develop/main that
+# touch install-relevant paths (see on.push.paths).
 #
 # Methods proven to work in CI gate the matrix; methods that still hit the §8
 # install gaps (G1–G7) are marked experimental (continue-on-error) so the grid
@@ -11,9 +12,28 @@ name: Install Methods
 on:
   push:
     branches: [ main, develop ]
+    # Only when something that affects installation changed; everything else
+    # is covered nightly. (Running on every develop push added ~13 jobs and the
+    # 2 h ARM build to each merge regardless of what changed.)
+    paths:
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'pixi.toml'
+      - 'pixi.lock'
+      - 'MANIFEST.in'
+      - 'scripts/**'
+      - 'npm/**'
+      - 'src/symfluence/cli/services/**'
+      - 'src/symfluence/core/build/**'
+      - 'src/symfluence/models/**/build_instructions*.py'
+      - 'src/symfluence/models/**/patches/**'
+      - '.github/workflows/install-methods.yml'
   schedule:
-    - cron: '0 4 * * 0'  # weekly (Sundays)
+    - cron: '0 4 * * *'  # nightly
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: install-methods-${{ github.head_ref || github.ref_name }}
@@ -57,28 +77,35 @@ jobs:
           sudo apt-get clean
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
 
       - name: Set up Python
         if: matrix.method != 'conda'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
 
       - name: Set up Node (npm method)
         if: matrix.method == 'npm'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20'
 
       - name: Set up Miniconda (conda method)
         if: matrix.method == 'conda'
-        uses: conda-incubator/setup-miniconda@v3
+        uses: conda-incubator/setup-miniconda@fc2d68f6413eb2d87b895e92f8584b5b94a10167 # v3
         with:
+          # Install into a named environment rather than `base`. `python-version`
+          # only governs the environment this action provisions; `base` keeps
+          # whatever interpreter the Miniconda image ships. Once that image moved
+          # to Python 3.14, `pip install .` into `base` failed against
+          # requires-python = ">=3.11,<3.14" with "requires a different Python:
+          # 3.14.6" (run 31116230252), even though 3.11 was requested right here.
+          activate-environment: symfluence
           python-version: '3.11'
-          auto-activate-base: true
+          auto-activate-base: false
           channels: conda-forge
 
       - name: Install documented system dependencies
@@ -125,14 +152,15 @@ jobs:
               ;;
             conda)
               source "$CONDA/etc/profile.d/conda.sh"
-              conda activate base
+              conda activate symfluence
               conda install -y -c conda-forge gdal netcdf4 || true
               pip install .
               ;;
             npm)
-              # Local npm packaging path (publishes the prebuilt-binary distribution).
-              npm pack 2>/dev/null || true
-              npm install -g . || npm install . || true
+              # Meta-installer path: postinstall downloads the released binary
+              # bundle and pip-installs the version-pinned Python package onto
+              # this job's ambient Python, which the smoke test then imports from.
+              npm install -g ./npm
               ;;
             source)
               chmod +x scripts/symfluence-bootstrap
@@ -157,9 +185,13 @@ jobs:
               "${UV_TOOLS}/symfluence/bin/python" -c "import symfluence; print('uv-tool venv import OK:', symfluence.__file__)"
               ;;
             npm)
-              # npm ships a prebuilt CLI/binary distribution, not an importable
-              # Python module — CLI smoke only.
+              # The postinstall pip-installs the pinned Python package, so this
+              # is no longer a CLI-shim-only path: exercise a forwarded
+              # (Python-backed) command and the import, not just the built-ins.
               symfluence --version
+              symfluence info
+              symfluence binary --help
+              python3 -c "import symfluence; print('import OK:', symfluence.__file__)"
               ;;
             uv-pip)
               source "$VENV/bin/activate"
@@ -167,7 +199,7 @@ jobs:
               python -c "import symfluence; print('import OK:', symfluence.__file__)"
               ;;
             conda)
-              source "$CONDA/etc/profile.d/conda.sh"; conda activate base
+              source "$CONDA/etc/profile.d/conda.sh"; conda activate symfluence
               symfluence --version
               python -c "import symfluence; print('import OK:', symfluence.__file__)"
               ;;

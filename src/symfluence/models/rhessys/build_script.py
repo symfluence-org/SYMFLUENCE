@@ -125,6 +125,15 @@ echo "FLEX_LDFLAGS: $FLEX_LDFLAGS"
 echo "GEOS_CFLAGS: $GEOS_CFLAGS, PROJ_CFLAGS: $PROJ_CFLAGS"
 
 # Force gcc compiler (RHESSys Makefile defaults to clang which may not be available)
+# Drop a preset CC that names a compiler which is not installed. An inherited
+# CC=clang (common on machines where only gcc exists, e.g. native Windows/MSYS2)
+# would otherwise flow into "make CC=$CC" and die with
+# "clang: No such file or directory". ${CC%% *} takes the first word so wrappers
+# like "ccache gcc" are still validated correctly.
+if [ -n "$CC" ] && ! command -v "${CC%% *}" >/dev/null 2>&1; then
+    echo "Configured CC='$CC' is not on PATH; falling back to gcc"
+    CC=""
+fi
 # Use system gcc if CC not already set
 if [ -z "$CC" ]; then
     if [ -x /usr/bin/gcc ]; then
@@ -133,7 +142,40 @@ if [ -z "$CC" ]; then
         export CC=$(command -v gcc || echo gcc)
     fi
 fi
+export CC
 echo "Using C compiler: $CC"
+
+# Guarantee a writable temp directory (native Windows). The perl helpers below
+# are written with "cat > $TMPDIR/rhessys_*.pl", and native gcc/as write scratch
+# files to $TMP/$TEMP during compilation. On native Windows the inherited values
+# are unreliable: TMPDIR can arrive as a Windows path with backslashes (which the
+# msys bash mangles, so "cat >" writes to a broken path and the patch step dies),
+# and TMP/TEMP can be the unwritable C:\Windows (native gcc then fails with
+# "Cannot create temporary file in C:\Windows\: Permission denied", masked by the
+# installer as "make: *** Error 1"). Pin all three to a writable POSIX temp dir
+# (/tmp, or a build-local fallback) and hand native tools its Windows form. Only
+# on Windows — Linux/WSL/macOS/HPC keep their existing (working) TMPDIR.
+case "$(uname -s 2>/dev/null)" in
+    MSYS*|MINGW*|CYGWIN*)
+        _symf_tmp=""
+        for _cand in /tmp "$(pwd)/.symfluence_build_tmp"; do
+            if mkdir -p "$_cand" 2>/dev/null && ( : > "$_cand/.symf_wtest.$$" ) 2>/dev/null; then
+                rm -f "$_cand/.symf_wtest.$$" 2>/dev/null
+                _symf_tmp="$_cand"
+                break
+            fi
+        done
+        if [ -n "$_symf_tmp" ]; then
+            export TMPDIR="$_symf_tmp"
+            _symf_wtmp="$(cygpath -m "$_symf_tmp" 2>/dev/null || echo "$_symf_tmp")"
+            export TMP="$_symf_wtmp"
+            export TEMP="$_symf_wtmp"
+            echo "Using writable temp dir: TMPDIR=$TMPDIR TMP=$TMP"
+        else
+            echo "WARNING: could not find a writable temp dir; build may fail on native gcc temp files"
+        fi
+        ;;
+esac
 
 # Apply patches for compiler compatibility
 
@@ -534,6 +576,17 @@ fi
 echo "Patching makefile to skip test dependency..."
 sed -i.bak 's/^rhessys: \$(OBJECTS) test$/rhessys: $(OBJECTS)/' makefile
 
+# RHESSys' makefile hardcodes "CC = clang". clang is frequently absent (notably
+# on native Windows/MSYS2, where only gcc is installed), so any make invocation
+# that does not pass CC explicitly fails with
+# "make: clang: No such file or directory" ... Error 127. Rewrite the default to
+# gcc. Invocations that DO pass CC=... (this script's own build does) still
+# override it; on macOS gcc resolves to the system clang shim, so this is safe
+# cross-platform.
+echo "Patching makefile: CC = clang -> gcc..."
+sed -i.bak 's/^CC[[:space:]]*=[[:space:]]*clang/CC = gcc/' makefile
+grep -q '^CC = gcc' makefile && echo "Makefile CC default set to gcc" || echo "Warning: makefile CC patch may not have applied"
+
 # On Windows, python3 triggers the Microsoft Store stub; conda provides 'python'
 # Also add strndup polyfill (not in MinGW C runtime)
 case "$(uname -s 2>/dev/null)" in
@@ -566,7 +619,7 @@ grep -q "^rhessys: \$(OBJECTS)$" makefile && echo "Makefile patched successfully
 # that reference non-existent struct members (x, y, lat, lon in base_station_object)
 # IMPORTANT: Use CMD_OPTS for extra flags, NOT CFLAGS override - the makefile's CFLAGS
 # includes $(DEFINES) with -DLIU_NETCDF_READER which is required for is_approximately()
-COMPAT_FLAGS="-Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration"
+COMPAT_FLAGS="-Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration -Wno-error=parentheses"
 
 # Check for WMFire library and enable fire spread support if available
 WMFIRE_FLAG=""
@@ -648,8 +701,122 @@ if [ -z "$WMFIRE_FLAG" ]; then
     echo "To enable WMFire: install Boost headers and build WMFire first"
 fi
 
-# Build RHESSys with optional WMFire support
-make V=1 CC="$CC" netcdf=T $WMFIRE_FLAG CMD_OPTS="$COMPAT_FLAGS $GEOS_CFLAGS $PROJ_CFLAGS $GEOS_LDFLAGS $PROJ_LDFLAGS $NETCDF_LDFLAGS $FLEX_LDFLAGS $WMFIRE_LDFLAGS"
+# Build RHESSys with optional WMFire support.
+#
+# Select the make program and temp handling. On native Windows the MSYS2
+# /usr/bin/make POSIX-converts TMP/TEMP before spawning the native mingw64 gcc,
+# so the assembler falls back to the unwritable C:\Windows ("Cannot create
+# temporary file ... Permission denied", masked by the installer as "make
+# Error 1"). The native mingw32-make hands the Windows-style temp path straight
+# through, so prefer it on Windows. We still pass the temp dir as make
+# command-line variables (placed in every recipe's environment by make itself)
+# as a belt-and-braces measure for the plain-make path.
+MAKE_TMP_ARGS=()
+MAKE_CMD="make"
+IS_WINDOWS=0
+case "$(uname -s 2>/dev/null)" in
+    MSYS*|MINGW*|CYGWIN*)
+        IS_WINDOWS=1
+        _wtmp="$(cygpath -m "${TMPDIR:-/tmp}" 2>/dev/null || echo '')"
+        if [ -n "$_wtmp" ] && [ -d "$_wtmp" ]; then
+            MAKE_TMP_ARGS=("TMPDIR=$_wtmp" "TMP=$_wtmp" "TEMP=$_wtmp")
+        fi
+        if command -v mingw32-make >/dev/null 2>&1; then
+            MAKE_CMD="mingw32-make"
+            echo "Windows build: using native mingw32-make (avoids MSYS TMP POSIX-conversion)"
+        else
+            echo "Windows build: mingw32-make not found; falling back to make (TMP handling may fail)"
+        fi
+        ;;
+esac
+
+# Run the build. On Windows mingw32-make spawns the final link recipe through
+# cmd.exe, whose 8191-character command-line limit truncates the ~10k-char link
+# line (319 objects), silently dropping the tail objects and producing bogus
+# "undefined reference" errors for RHESSys's own functions. Do not let that
+# abort the script (set -e) -- every object still compiles fine, and we relink
+# below in bash (which has no such limit).
+set +e
+"$MAKE_CMD" V=1 CC="$CC" netcdf=T $WMFIRE_FLAG "${MAKE_TMP_ARGS[@]}" CMD_OPTS="$COMPAT_FLAGS $GEOS_CFLAGS $PROJ_CFLAGS $GEOS_LDFLAGS $PROJ_LDFLAGS $NETCDF_LDFLAGS $FLEX_LDFLAGS $WMFIRE_LDFLAGS"
+_make_rc=$?
+set -e
+echo "make ($MAKE_CMD) returned: $_make_rc"
+
+# Return success if ANY candidate binary exists. Note: `ls a b c` exits
+# nonzero when *any* argument is missing, so it cannot be used here -- it would
+# report failure whenever rhessys7* (etc.) has no match even though rhessys.exe
+# was produced. Test each candidate individually instead.
+_have_rhessys_bin() {
+    local f
+    for f in rhessys.exe rhessys rhessys7*.exe rhessys7*; do
+        [ -f "$f" ] && return 0
+    done
+    return 1
+}
+
+if [ "$IS_WINDOWS" = "1" ] && ! _have_rhessys_bin; then
+    echo "Windows: no binary from make (link truncated by cmd.exe 8191-char limit); relinking in bash..."
+
+    # Rewrite -L<posix> tokens to Windows paths so the native gcc/ld can resolve
+    # them (notably the MSYS libfl at /usr/lib -> C:/msys64/usr/lib, which a
+    # native gcc otherwise reads as C:/usr/lib and cannot find). -l and other
+    # tokens pass through unchanged.
+    _win_lflags() {
+        local out="" tok
+        for tok in $1; do
+            case "$tok" in
+                -L/*) out="$out -L$(cygpath -m "${tok#-L}" 2>/dev/null || echo "${tok#-L}")" ;;
+                *)    out="$out $tok" ;;
+            esac
+        done
+        printf '%s' "$out"
+    }
+
+    # execute_firespread_event.o is always compiled and references WMFire(), so
+    # libwmfire is required to link even without fire-spread support. Build it
+    # from ../FIRE if it is not already present.
+    if [ ! -f "../lib/libwmfire.dll" ] && [ -f "../FIRE/WMFire.cpp" ]; then
+        echo "Building libwmfire.dll for the link..."
+        ( cd ../FIRE
+          _cxx=${CXX:-g++}
+          _boost=""
+          _clp="${CONDA_LIB_PREFIX:-$CONDA_PREFIX}"
+          for d in "$_clp/include" "$CONDA_PREFIX/include" /mingw64/include /usr/include; do
+              [ -d "$d/boost" ] && { _boost="-I$d"; break; }
+          done
+          $_cxx -c -fPIC $_boost -O2 -o RanNums.o RanNums.cpp 2>/dev/null || true
+          $_cxx -c -fPIC $_boost -O2 -o WMFire.o WMFire.cpp 2>/dev/null || true
+          if [ -f RanNums.o ] && [ -f WMFire.o ]; then
+              mkdir -p ../lib
+              $_cxx -shared -fPIC -o libwmfire.dll RanNums.o WMFire.o && mv -f libwmfire.dll ../lib/
+          fi
+          rm -f RanNums.o WMFire.o
+        )
+    fi
+
+    _wmf=""
+    [ -f "../lib/libwmfire.dll" ] && _wmf="../lib/libwmfire.dll"
+
+    _link_libs="$(_win_lflags "$NETCDF_LDFLAGS $GEOS_LDFLAGS $PROJ_LDFLAGS $FLEX_LDFLAGS")"
+    echo "relink libs: $_link_libs   wmfire: ${_wmf:-<none>}"
+
+    # Objects first, then libraries (ld resolves left-to-right).
+    set +e
+    "$CC" -Wall -std=c99 -fno-stack-protector -O2 $COMPAT_FLAGS $GEOS_CFLAGS $PROJ_CFLAGS \
+        objects/*.o -I include $_wmf $_link_libs -lm -o rhessys.exe
+    _relink_rc=$?
+    set -e
+    echo "bash relink exit: $_relink_rc"
+    if [ "$_relink_rc" -ne 0 ] || ! _have_rhessys_bin; then
+        echo "ERROR: Windows bash relink failed to produce rhessys.exe"
+        exit 1
+    fi
+    ls -la rhessys.exe 2>/dev/null || true
+elif [ "$IS_WINDOWS" != "1" ] && [ "$_make_rc" -ne 0 ]; then
+    # Non-Windows: a make failure is a real error.
+    echo "ERROR: make failed with code $_make_rc"
+    exit "$_make_rc"
+fi
 
 mkdir -p ../bin
 # Try multiple possible locations for rhessys binary (handles .exe and versioned names)
@@ -664,6 +831,19 @@ for candidate in rhessys.exe rhessys rhessys7*.exe rhessys7* rhessys/rhessys.exe
 done
 
 if [ -n "$RHESSYS_BIN" ]; then
+    # A --patched build MUST contain the SYMFLUENCE patches: if any patch
+    # no-ops against a drifted upstream source, the sed/perl substitutions
+    # succeed with 0 changes and a reduced-physics binary would ship
+    # silently (the P3 campaign shipped one; calibration ceilinged at
+    # KGE ~0.15 while the patched binary reaches 0.85).
+    if [ "${SYMFLUENCE_PATCHED:-}" = "1" ]; then
+        if ! strings "$RHESSYS_BIN" | grep -q "subsurfacegw"; then
+            echo "ERROR: --patched build does not contain -subsurfacegw;"
+            echo "the SYMFLUENCE patch failed to apply to this RHESSys source."
+            exit 1
+        fi
+        echo "Verified: -subsurfacegw present in patched binary"
+    fi
     cp -f "$RHESSYS_BIN" ../bin/rhessys
     echo "Staged: $RHESSYS_BIN -> ../bin/rhessys"
 else
@@ -676,6 +856,12 @@ case "$(uname -s 2>/dev/null)" in
     MSYS*|MINGW*|CYGWIN*)
         if [ ! -f ../bin/rhessys.exe ] && [ -f ../bin/rhessys ]; then
             cp ../bin/rhessys ../bin/rhessys.exe
+        fi
+        # Windows resolves DLLs from the exe's own directory, not ../lib,
+        # so a WMFire-enabled binary needs libwmfire.dll next to it or it
+        # dies at load time with "error while loading shared libraries".
+        if [ -f "../lib/$WMFIRE_LIB_NAME" ]; then
+            cp -f "../lib/$WMFIRE_LIB_NAME" ../bin/
         fi
         ;;
 esac

@@ -13,8 +13,8 @@ import logging
 from pathlib import Path
 from typing import Any, Dict
 
+from symfluence.core.calibration.workers.base_worker import BaseWorker, run_worker_task
 from symfluence.core.registries import R
-from symfluence.optimization.workers.base_worker import BaseWorker, WorkerTask
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +57,10 @@ class CLMParFlowWorker(BaseWorker):
             pfidb_path = pfidb_files[0]
             entries = _read_pfidb(pfidb_path)
 
+            # Shared FORCING_CORRECTION: FC_* values correct the forcing, not the .pfidb keys
+            from ..forcing_correction import BC_RECORD, split_params
+            params, forcing_values = split_params(params)
+
             # Separate routing, Snow-17, and subsurface params
             routing_params = {k: v for k, v in params.items() if k in ROUTING_PARAM_NAMES}
             snow_params = {k: v for k, v in params.items() if k in SNOW17_PARAM_NAMES}
@@ -83,7 +87,22 @@ class CLMParFlowWorker(BaseWorker):
                     entries[key] = f'{value:g}'
 
             # If Snow-17 params changed, regenerate forcing
-            if snow_params:
+            if forcing_values or (settings_dir / BC_RECORD).exists():
+                from ..forcing_correction import correct_overland_bc, write_snow_params
+                from .parameter_manager import CLMParFlowParameterManager
+                pm = CLMParFlowParameterManager(
+                    kwargs.get('config', self.config or {}),
+                    self.logger,
+                    settings_dir,
+                )
+                cache = pm.forcing_input_dir / 'hourly_forcing_cache.npz'
+                if not cache.exists():
+                    cache = settings_dir / 'hourly_forcing_cache.npz'
+                correct_overland_bc(entries, settings_dir, cache, forcing_values, snow_params)
+                if snow_params:
+                    write_snow_params(settings_dir, snow_params)
+            elif snow_params:
+                from ..forcing_correction import write_snow_params
                 from .parameter_manager import CLMParFlowParameterManager
                 pm = CLMParFlowParameterManager(
                     kwargs.get('config', self.config or {}),
@@ -91,6 +110,7 @@ class CLMParFlowWorker(BaseWorker):
                     settings_dir,
                 )
                 pm._update_snow17_forcing(entries, snow_params)
+                write_snow_params(settings_dir, snow_params)
 
             _write_pfidb(pfidb_path, entries)
             return True
@@ -119,6 +139,11 @@ class CLMParFlowWorker(BaseWorker):
 
             from symfluence.models.clmparflow.runner import CLMParFlowRunner
             runner = CLMParFlowRunner(config, self.logger)
+            if params:
+                from ..forcing_correction import split_params
+                _, forcing_values = split_params(params)
+                if forcing_values:
+                    runner.forcing_correction_values = forcing_values
 
             # Override settings and output directories for worker isolation
             runner.settings_dir = settings_dir
@@ -139,32 +164,12 @@ class CLMParFlowWorker(BaseWorker):
         config: Dict[str, Any],
         **kwargs,
     ) -> Dict[str, Any]:
-        """Calculate performance metrics from CLMParFlow output."""
-        try:
-            from .targets import CLMParFlowStreamflowTarget
-
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-            domain_name = config.get('DOMAIN_NAME')
-            project_dir = data_dir / f"domain_{domain_name}"
-
-            settings_dir = kwargs.get('settings_dir')
-            target = CLMParFlowStreamflowTarget(
-                config, project_dir, self.logger,
-                settings_dir=settings_dir,
-            )
-            metrics = target.calculate_metrics(output_dir, calibration_only=True)
-
-            if metrics:
-                return metrics
-            else:
-                self.logger.warning("CLMParFlow target returned empty metrics")
-                return {'kge': self.penalty_score}
-
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error calculating CLMParFlow metrics: {e}", exc_info=True)
-            import traceback
-            self.logger.debug(traceback.format_exc())
-            return {'kge': self.penalty_score}
+        """Calculate performance metrics from CLMParFlow output via CLMParFlowStreamflowTarget."""
+        from .targets import CLMParFlowStreamflowTarget
+        return self.calculate_metrics_via_target(
+            CLMParFlowStreamflowTarget, output_dir, config,
+            label='CLMParFlow', settings_dir=kwargs.get('settings_dir'),
+        )
 
     @staticmethod
     def evaluate_worker_function(task_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -173,8 +178,10 @@ class CLMParFlowWorker(BaseWorker):
 
 
 def _evaluate_clmparflow_parameters_worker(task_data: Dict[str, Any]) -> Dict[str, Any]:
-    """Module-level worker function for MPI execution."""
-    worker = CLMParFlowWorker(config=task_data.get('config'))
-    task = WorkerTask.from_legacy_dict(task_data)
-    result = worker.evaluate(task)
-    return result.to_legacy_dict()
+    """Module-level worker function for MPI execution (delegates to ``run_worker_task``)."""
+    return run_worker_task(
+        CLMParFlowWorker,
+        task_data,
+        isolate=False,
+        catch_exceptions=False,
+    )

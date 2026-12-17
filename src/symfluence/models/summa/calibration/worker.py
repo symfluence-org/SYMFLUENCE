@@ -13,9 +13,18 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+import numpy as np
+
+from symfluence.core.calibration.workers.base_worker import BaseWorker, WorkerTask
+from symfluence.core.logging_utils import get_worker_logger
+from symfluence.core.metrics import StreamflowMetrics
+from symfluence.core.mixins.config import resolve_config_value
+from symfluence.core.modeling.utilities.periods import split_period
+from symfluence.core.path_resolver import resolve_install_dir
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.evaluation.utilities import StreamflowMetrics
-from symfluence.optimization.workers.base_worker import BaseWorker, WorkerTask
+
+from .parameter_files import resolve_settings_file_names
 
 logger = logging.getLogger(__name__)
 
@@ -54,13 +63,21 @@ class SUMMAWorker(BaseWorker):
         Returns:
             True if routing is needed
         """
-        calibration_var = config.get('CALIBRATION_VARIABLE', 'streamflow')
+        calibration_var = resolve_config_value(
+            config,
+            lambda: config.optimization.calibration_variable,
+            dict_key='CALIBRATION_VARIABLE',
+        )
 
         if calibration_var != 'streamflow':
             return False
 
-        domain_method = config.get('DOMAIN_DEFINITION_METHOD', 'lumped')
-        routing_delineation = config.get('ROUTING_DELINEATION', 'lumped')
+        domain_method = resolve_config_value(config, lambda: config.domain.definition_method, 'lumped', 'DOMAIN_DEFINITION_METHOD')
+        routing_delineation = resolve_config_value(
+            config,
+            lambda: config.domain.delineation.routing,
+            dict_key='ROUTING_DELINEATION',
+        )
 
         if domain_method not in ['point', 'lumped']:
             return True
@@ -89,19 +106,28 @@ class SUMMAWorker(BaseWorker):
                 if not hasattr(self, '_cached_pm') or self._cached_pm is None:  # type: ignore[has-type]
                     from symfluence.models.summa.calibration.parameter_manager import SUMMAParameterManager
                     self._cached_pm = SUMMAParameterManager(config, self.logger, settings_dir)
+                # The task carries the layer depths read before any trial rescaled
+                # them; the copy in this worker's coldState may already be scaled.
+                task_depths = (kwargs.get('task_data') or kwargs).get('original_depths')
+                if task_depths is not None and self._cached_pm.depth_params:
+                    self._cached_pm.original_depths = np.asarray(task_depths)
                 return self._cached_pm.update_model_files(params)
 
             # No coefficients — use standard worker path
-            from symfluence.optimization.workers.summa import _apply_parameters_worker
+            from .worker_impl import _apply_parameters_worker
 
             task_data = kwargs.get('task_data', {}).copy() if kwargs.get('task_data') else kwargs.copy()
             if 'config' not in task_data:
                 task_data['config'] = self.config
             if 'params' not in task_data:
                 task_data['params'] = params
+            # Final evaluation does not go through TaskBuilder. Resolve the
+            # same sibling routing directory used by run_model in that path.
+            task_data.setdefault('mizuroute_settings_dir', str(Path(settings_dir).parent / 'mizuRoute'))
 
-            internal_logger = logging.getLogger('summa_worker_apply')
-            internal_logger.setLevel(logging.WARNING)
+            # Worker logger at the root's effective level (no hard-coded
+            # WARNING gate — that used to hide parameter-application detail)
+            internal_logger = get_worker_logger(int(task_data.get('proc_id', 0) or 0))
 
             debug_info = {'stage': 'apply_parameters', 'files_checked': [], 'errors': []}
 
@@ -137,10 +163,10 @@ class SUMMAWorker(BaseWorker):
             import netCDF4 as nc
 
             # Find trial parameter file
-            trial_param_file = settings_dir / 'trialParams.nc'
+            trial_param_file = settings_dir / resolve_settings_file_names(config, settings_dir).trialparams
             if not trial_param_file.exists():
                 # Try alternate name
-                experiment_id = config.get('EXPERIMENT_ID', 'default')
+                experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, 'default', 'EXPERIMENT_ID')
                 trial_param_file = settings_dir / f'{experiment_id}_trialParams.nc'
 
             if not trial_param_file.exists():
@@ -182,29 +208,29 @@ class SUMMAWorker(BaseWorker):
         """
         try:
             # Import existing functions
-            from symfluence.optimization.workers.summa import _run_mizuroute_worker, _run_summa_worker
+            from .worker_impl import _run_mizuroute_worker, _run_summa_worker
 
-            summa_install_path = config.get('SUMMA_INSTALL_PATH', 'default')
-            summa_exe = config.get("SUMMA_EXE", "summa_sundials.exe")
-            if summa_install_path == 'default':
-                data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-                summa_exe = data_dir / 'installs' / 'summa' / 'bin' / summa_exe
-            else:
-                summa_install_path = Path(summa_install_path)
-                summa_exe = summa_install_path / summa_exe
+            summa_install_path = resolve_config_value(
+                config,
+                lambda: config.model.summa.install_path,
+                dict_key='SUMMA_INSTALL_PATH',
+            )
+            summa_exe = resolve_config_value(config, lambda: config.model.summa.exe, dict_key='SUMMA_EXE')
+            data_dir = resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR')
+            summa_exe = resolve_install_dir(summa_install_path, data_dir, 'installs/summa/bin') / summa_exe
 
             file_manager = settings_dir / 'fileManager.txt'
             if not file_manager.exists():
                 # Try alternate names
-                experiment_id = config.get('EXPERIMENT_ID', 'default')
+                experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, 'default', 'EXPERIMENT_ID')
                 file_manager = settings_dir / f'{experiment_id}_fileManager.txt'
 
             summa_dir = output_dir
             sim_dir = kwargs.get('sim_dir', output_dir)
 
-            # Create minimal logger
-            internal_logger = logging.getLogger('summa_worker_run')
-            internal_logger.setLevel(logging.WARNING)
+            # Worker logger at the root's effective level (no hard-coded
+            # WARNING gate — that used to hide model-run detail)
+            internal_logger = get_worker_logger(int(kwargs.get('proc_id', 0) or 0))
 
             debug_info = {
                 'stage': 'model_run',
@@ -214,7 +240,11 @@ class SUMMAWorker(BaseWorker):
             }
 
             # Run SUMMA
-            summa_timeout = int(config.get('SUMMA_TIMEOUT', 7200))
+            summa_timeout = int(resolve_config_value(
+                config,
+                lambda: config.model.summa.timeout,
+                dict_key='SUMMA_TIMEOUT',
+            ))
             success = _run_summa_worker(
                 summa_exe, file_manager, summa_dir, internal_logger, debug_info, settings_dir,
                 timeout=summa_timeout, config=config
@@ -295,15 +325,15 @@ class SUMMAWorker(BaseWorker):
             True if successful
         """
         try:
-            import subprocess
 
-            summa_install_path = config.get('SUMMA_INSTALL_PATH', 'default')
-            summa_exe_name = config.get('SUMMA_EXE', 'summa_sundials.exe')
-            if summa_install_path == 'default':
-                data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-                summa_exe = data_dir / 'installs' / 'summa' / 'bin' / summa_exe_name
-            else:
-                summa_exe = Path(summa_install_path) / summa_exe_name
+            summa_install_path = resolve_config_value(
+                config,
+                lambda: config.model.summa.install_path,
+                dict_key='SUMMA_INSTALL_PATH',
+            )
+            summa_exe_name = resolve_config_value(config, lambda: config.model.summa.exe, dict_key='SUMMA_EXE')
+            data_dir = resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR')
+            summa_exe = resolve_install_dir(summa_install_path, data_dir, 'installs/summa/bin') / summa_exe_name
 
             file_manager = settings_dir / 'fileManager.txt'
 
@@ -312,11 +342,11 @@ class SUMMAWorker(BaseWorker):
 
             # Run SUMMA
             cmd = [str(summa_exe), '-m', str(file_manager)]
-            result = subprocess.run(
+            result = run_subprocess(
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=config.get('SUMMA_TIMEOUT', 600)
+                timeout=resolve_config_value(config, lambda: config.model.summa.timeout, dict_key='SUMMA_TIMEOUT')
             )
 
             return result.returncode == 0
@@ -343,7 +373,7 @@ class SUMMAWorker(BaseWorker):
             Dictionary of metric names to values
         """
         try:
-            multi_gauge_enabled = config.get('MULTI_GAUGE_CALIBRATION', False)
+            multi_gauge_enabled = resolve_config_value(config, lambda: config.optimization.multi_gauge.calibration, False, 'MULTI_GAUGE_CALIBRATION')
             if multi_gauge_enabled and self.needs_routing(config):
                 mizuroute_dir = kwargs.get('mizuroute_dir')
                 if not mizuroute_dir:
@@ -351,8 +381,8 @@ class SUMMAWorker(BaseWorker):
                     mizuroute_dir = sim_dir / 'mizuRoute'
                 mizuroute_output = self._find_mizuroute_output(Path(mizuroute_dir))
                 if mizuroute_output is not None:
-                    data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-                    domain_name = config.get('DOMAIN_NAME', '')
+                    data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
+                    domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
                     project_dir = data_dir / f'domain_{domain_name}'
                     return self._calculate_multi_gauge_metrics(
                         config=config,
@@ -362,7 +392,7 @@ class SUMMAWorker(BaseWorker):
                     )
 
             # Import existing function
-            from symfluence.optimization.workers.summa import _calculate_metrics_with_target
+            from .worker_impl import _calculate_metrics_with_target
 
             # Resolve mizuroute_dir if needed
             mizuroute_dir = kwargs.get('mizuroute_dir')
@@ -373,9 +403,9 @@ class SUMMAWorker(BaseWorker):
                 # optimization-dir path has no output (e.g. final evaluation
                 # redirects SUMMA output but mizuRoute still writes to simulations/)
                 if not list(mizuroute_dir.glob('*.nc')):
-                    experiment_id = config.get('EXPERIMENT_ID', '')
-                    data_dir = config.get('SYMFLUENCE_DATA_DIR', '')
-                    domain_name = config.get('DOMAIN_NAME', '')
+                    experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, '', 'EXPERIMENT_ID')
+                    data_dir = resolve_config_value(config, lambda: config.system.data_dir, '', 'SYMFLUENCE_DATA_DIR')
+                    domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
                     if experiment_id and data_dir and domain_name:
                         fallback = Path(data_dir) / f"domain_{domain_name}" / 'simulations' / experiment_id / 'mizuRoute'
                         if list(fallback.glob('*.nc')):
@@ -387,7 +417,9 @@ class SUMMAWorker(BaseWorker):
 
             # Ensure return is a dict
             if isinstance(metrics, (int, float)):
-                metric_name = config.get('CALIBRATION_METRIC', 'KGE').lower()
+                metric_name = str(resolve_config_value(
+                    config, lambda: config.optimization.metric, 'KGE', 'OPTIMIZATION_METRIC'
+                ) or 'KGE').lower()
                 return {metric_name: float(metrics)}
 
             return metrics or {'kge': self.penalty_score}
@@ -418,14 +450,23 @@ class SUMMAWorker(BaseWorker):
         LaMAH-Ice gauge observations.
         """
         try:
-            from symfluence.optimization.multi_gauge.metrics import MultiGaugeMetrics
+            from symfluence.core.calibration.multi_gauge.metrics import MultiGaugeMetrics
 
-            gauge_mapping_path = config.get('GAUGE_SEGMENT_MAPPING')
-            obs_dir = config.get('MULTI_GAUGE_OBS_DIR')
-            gauge_ids = config.get('MULTI_GAUGE_IDS')
-            exclude_ids = config.get('MULTI_GAUGE_EXCLUDE_IDS', [])
-            aggregation = config.get('MULTI_GAUGE_AGGREGATION', 'mean')
-            min_gauges = config.get('MULTI_GAUGE_MIN_GAUGES', 5)
+            gauge_mapping_path = resolve_config_value(config, lambda: config.optimization.multi_gauge.gauge_segment_mapping, None, 'GAUGE_SEGMENT_MAPPING')
+            obs_dir = resolve_config_value(config, lambda: config.optimization.multi_gauge.obs_dir, None, 'MULTI_GAUGE_OBS_DIR')
+            gauge_ids = resolve_config_value(config, lambda: config.optimization.multi_gauge.gauge_ids, None, 'MULTI_GAUGE_IDS')
+            exclude_ids = resolve_config_value(config, lambda: config.optimization.multi_gauge.exclude_ids, [], 'MULTI_GAUGE_EXCLUDE_IDS')
+            aggregation = resolve_config_value(
+                config,
+                lambda: config.optimization.multi_gauge.aggregation,
+                dict_key='MULTI_GAUGE_AGGREGATION',
+            )
+            min_gauges = resolve_config_value(
+                config,
+                lambda: config.optimization.multi_gauge.min_gauges,
+                default=5,
+                dict_key='MULTI_GAUGE_MIN_GAUGES',
+            )
 
             # Auto-generate gauge mapping if not configured
             if not gauge_mapping_path:
@@ -442,14 +483,12 @@ class SUMMAWorker(BaseWorker):
 
             if 'D_gauges' in obs_dir.parts and not obs_dir.exists():
                 try:
-                    from symfluence.data.observation.handlers.lamah_ice import (
-                        ensure_lamah_ice_streamflow,
-                    )
+                    from symfluence.core.registries import R
                     lamah_root = obs_dir
                     while lamah_root.name != 'D_gauges' and lamah_root.parent != lamah_root:
                         lamah_root = lamah_root.parent
                     lamah_root = lamah_root.parent
-                    ensure_lamah_ice_streamflow(lamah_root, self.logger)
+                    R.observation_handlers.get('lamah_ice_streamflow').ensure_streamflow(lamah_root, self.logger)
                 except Exception as exc:  # noqa: BLE001
                     self.logger.warning(f"LaMAH-Ice auto-download skipped: {exc}")
 
@@ -474,8 +513,12 @@ class SUMMAWorker(BaseWorker):
                 if val is not None:
                     filter_config[key] = float(val)
 
-            min_overlap = int(config.get('MULTI_GAUGE_MIN_OVERLAP_DAYS', 10))
-            kge_floor = config.get('MULTI_GAUGE_KGE_FLOOR')
+            min_overlap = int(resolve_config_value(
+                config,
+                lambda: config.optimization.multi_gauge.min_overlap_days,
+                dict_key='MULTI_GAUGE_MIN_OVERLAP_DAYS',
+            ))
+            kge_floor = resolve_config_value(config, lambda: config.optimization.multi_gauge.kge_floor, None, 'MULTI_GAUGE_KGE_FLOOR')
             if kge_floor is not None:
                 kge_floor = float(kge_floor)
 
@@ -519,22 +562,22 @@ class SUMMAWorker(BaseWorker):
         project_dir: Path,
     ) -> Optional[Path]:
         """Auto-generate gauge-segment mapping if it doesn't exist."""
-        lamah_path = config.get('LAMAH_ICE_PATH')
+        lamah_path = resolve_config_value(config, lambda: config.evaluation.lamah_ice.path, None, 'LAMAH_ICE_PATH')
         if not lamah_path:
-            data_dir = config.get('SYMFLUENCE_DATA_DIR')
+            data_dir = resolve_config_value(config, lambda: config.system.data_dir, None, 'SYMFLUENCE_DATA_DIR')
             if data_dir:
                 lamah_path = Path(data_dir) / 'lamah_ice'
         if not lamah_path:
             return None
         lamah_path = Path(lamah_path)
         if lamah_path.name == 'default':
-            data_dir = config.get('SYMFLUENCE_DATA_DIR')
+            data_dir = resolve_config_value(config, lambda: config.system.data_dir, None, 'SYMFLUENCE_DATA_DIR')
             if data_dir:
                 lamah_path = Path(data_dir) / 'lamah_ice'
 
-        domain_name = config.get('DOMAIN_NAME', '')
+        domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
         try:
-            from symfluence.optimization.multi_gauge.gauge_mapping import ensure_gauge_mapping
+            from symfluence.core.calibration.multi_gauge.gauge_mapping import ensure_gauge_mapping
             return ensure_gauge_mapping(
                 project_dir, lamah_path, domain_name,
                 output_subdir='mizuRoute',
@@ -570,12 +613,12 @@ class SUMMAWorker(BaseWorker):
 
     def _parse_calibration_period(self, config: Dict[str, Any]) -> tuple:
         """Parse calibration period from config."""
-        cal_period = config.get('CALIBRATION_PERIOD', '')
-        if isinstance(cal_period, str) and ',' in cal_period:
-            parts = [p.strip() for p in cal_period.split(',')]
-            return parts[0], parts[1]
-        start = config.get('EXPERIMENT_TIME_START', '')
-        end = config.get('EXPERIMENT_TIME_END', '')
+        cal_period = resolve_config_value(config, lambda: config.domain.calibration_period, '', 'CALIBRATION_PERIOD')
+        parts = split_period(cal_period, allow_extra=True) if isinstance(cal_period, str) else None
+        if parts is not None:
+            return parts
+        start = resolve_config_value(config, lambda: config.domain.time_start, '', 'EXPERIMENT_TIME_START')
+        end = resolve_config_value(config, lambda: config.domain.time_end, '', 'EXPERIMENT_TIME_END')
         return str(start).strip(), str(end).strip()
 
     def _calculate_metrics_direct(
@@ -596,7 +639,7 @@ class SUMMAWorker(BaseWorker):
         try:
             import xarray as xr
 
-            from symfluence.evaluation.metrics import kge, nse
+            from symfluence.core.metrics import kge, nse
 
             # Find output file
             output_files = list(output_dir.glob('*_day.nc')) + list(output_dir.glob('*_output.nc'))
@@ -613,11 +656,12 @@ class SUMMAWorker(BaseWorker):
                     return {'kge': self.penalty_score, 'error': 'No runoff variable found'}
 
             # Convert runoff depth (m/s) to discharge (m³/s) using catchment area
-            domain_name = config.get('DOMAIN_NAME')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
 
             # Try to get area from SUMMA attributes file first (more reliable)
-            attrs_file = data_dir / f'domain_{domain_name}' / 'settings' / 'SUMMA' / 'attributes.nc'
+            project_settings = data_dir / f'domain_{domain_name}' / 'settings' / 'SUMMA'
+            attrs_file = project_settings / resolve_settings_file_names(config, project_settings).attributes
             if attrs_file.exists():
                 with xr.open_dataset(attrs_file) as attrs:
                     if 'HRUarea' in attrs.data_vars:
@@ -676,7 +720,7 @@ class SUMMAWorker(BaseWorker):
         """
         try:
             # Use existing safe wrapper for full functionality
-            from symfluence.optimization.workers.summa import _evaluate_parameters_worker_safe
+            from .worker_impl import _evaluate_parameters_worker_safe
             return _evaluate_parameters_worker_safe(task_data)
 
         except ImportError:

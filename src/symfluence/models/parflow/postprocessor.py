@@ -21,8 +21,8 @@ from typing import Dict, Optional, Tuple
 
 import pandas as pd
 
+from symfluence.core.modeling.base.standard_postprocessor import StandardModelPostProcessor
 from symfluence.core.registries import R
-from symfluence.models.base.standard_postprocessor import StandardModelPostProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +63,7 @@ class ParFlowPostProcessor(StandardModelPostProcessor):
             Tuple of (streamflow Series in m3/s, metadata dict)
         """
         if output_dir is None:
-            output_dir = (
-                self.project_dir / "simulations"
-                / self.config.domain.experiment_id / "PARFLOW"
-            )
+            output_dir = self.get_simulation_dir('PARFLOW', self.config.domain.experiment_id)
 
         # Get ParFlow output
         try:
@@ -75,7 +72,6 @@ class ParFlowPostProcessor(StandardModelPostProcessor):
 
             timestep_hours = self._get_config_value(
                 lambda: self.config.model.parflow.timestep_hours,
-                default=1.0,
                 dict_key='PARFLOW_TIMESTEP_HOURS',
             )
 
@@ -85,29 +81,15 @@ class ParFlowPostProcessor(StandardModelPostProcessor):
                 dict_key='EXPERIMENT_TIME_START',
             )
 
-            k_sat = self._get_config_value(
-                lambda: self.config.model.parflow.k_sat,
-                default=5.0,
-                dict_key='PARFLOW_K_SAT',
-            )
-            dx = self._get_config_value(
-                lambda: self.config.model.parflow.dx,
-                default=1000.0,
-                dict_key='PARFLOW_DX',
-            )
-            dy = self._get_config_value(
-                lambda: self.config.model.parflow.dy,
-                default=1000.0,
-                dict_key='PARFLOW_DY',
-            )
-            dz = self._get_config_value(
-                lambda: self.config.model.parflow.dz,
-                default=100.0,
-                dict_key='PARFLOW_DZ',
-            )
+            k_sat = self._get_config_value(lambda: self.config.model.parflow.k_sat, dict_key='PARFLOW_K_SAT')
+            dx = self._get_config_value(lambda: self.config.model.parflow.dx, dict_key='PARFLOW_DX')
+            dy = self._get_config_value(lambda: self.config.model.parflow.dy, dict_key='PARFLOW_DY')
+            dz = self._get_config_value(lambda: self.config.model.parflow.dz, dict_key='PARFLOW_DZ')
 
+            from symfluence.models.parflow.extractor import resolve_dump_interval_hours
             common_kwargs = dict(
                 timestep_hours=float(timestep_hours),
+                dump_interval_hours=resolve_dump_interval_hours(self.config, 'parflow'),
                 start_date=str(start_date),
                 k_sat=float(k_sat),
                 dx=float(dx),
@@ -207,10 +189,7 @@ class ParFlowPostProcessor(StandardModelPostProcessor):
             coupler = SUMMAToParFlowCoupler(self.config_dict, self.logger)
 
             # Find SUMMA output
-            summa_output_dir = (
-                self.project_dir / "simulations"
-                / self.config.domain.experiment_id / "SUMMA"
-            )
+            summa_output_dir = self.get_simulation_dir('SUMMA', self.config.domain.experiment_id)
 
             if not summa_output_dir.exists():
                 logger.warning(
@@ -272,22 +251,13 @@ class ParFlowPostProcessor(StandardModelPostProcessor):
             logger.debug(f"Could not generate ParFlow coupling plot: {e}", exc_info=True)
 
     def _get_catchment_area(self) -> float:
-        """Get catchment area in km2."""
+        """Get catchment area in km2 (config, else domain shapefile; raises if neither)."""
         area = self._get_config_value(
             lambda: self.config.domain.catchment_area,
             default=None,
             dict_key='CATCHMENT_AREA',
         )
-        if area:
-            return float(area)
-
-        try:
-            from symfluence.evaluation.utilities.streamflow_metrics import StreamflowMetrics
-            metrics = StreamflowMetrics()
-            return metrics.get_catchment_area(
-                self.config_dict, self.project_dir, self.domain_name,
-                source='shapefile'
-            )
-        except Exception:  # noqa: BLE001 — model execution resilience
-            logger.warning("Could not determine catchment area, using default 2210 km2", exc_info=True)
-            return 2210.0
+        from symfluence.core.metrics.streamflow_metrics import require_catchment_area_km2
+        return require_catchment_area_km2(
+            self.config_dict, self.project_dir, self.domain_name, configured_km2=area,
+        )

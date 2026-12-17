@@ -16,9 +16,11 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from symfluence.core.calibration.parameters.base_parameter_manager import BaseParameterManager
+from symfluence.core.calibration.parameters.parameter_bounds_registry import get_hype_bounds
+from symfluence.core.exceptions import ConfigurationError
+from symfluence.core.mixins.config import resolve_config_value
 from symfluence.core.registries import R
-from symfluence.optimization.core.base_parameter_manager import BaseParameterManager
-from symfluence.optimization.core.parameter_bounds_registry import get_hype_bounds
 
 
 @R.parameter_managers.add('HYPE')
@@ -29,20 +31,20 @@ class HYPEParameterManager(BaseParameterManager):
         super().__init__(config, logger, hype_settings_dir)
 
         # HYPE-specific setup
-        self.domain_name = config.get('DOMAIN_NAME')
-        self.experiment_id = config.get('EXPERIMENT_ID')
+        self.domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
+        self.experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, None, 'EXPERIMENT_ID')
 
         # Parse HYPE parameters to calibrate from config
         # Default includes critical baseflow/groundwater parameter (rcgrw)
         # This is essential for snow-dominated and cold-region basins to generate winter baseflow
-        hype_params_str = config.get('HYPE_PARAMS_TO_CALIBRATE')
+        hype_params_str = resolve_config_value(config, lambda: config.model.hype.params_to_calibrate, None, 'HYPE_PARAMS_TO_CALIBRATE')
         if hype_params_str is None:
             hype_params_str = 'ttmp,cmlt,cevp,lp,epotdist,rrcs1,rrcs2,rcgrw,rivvel,damp,wcwp,wcfc,wcep,srrcs'
 
         self.hype_params = [p.strip() for p in str(hype_params_str).split(',') if p.strip()]
 
         # Path to par.txt file
-        self.data_dir = Path(config.get('SYMFLUENCE_DATA_DIR'))
+        self.data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, None, 'SYMFLUENCE_DATA_DIR'))
         self.project_dir = self.data_dir / f"domain_{self.domain_name}"
         self.hype_setup_dir = self.project_dir / 'settings' / 'HYPE'
         self.par_file_path = self.hype_setup_dir / 'par.txt'
@@ -112,9 +114,15 @@ class HYPEParameterManager(BaseParameterManager):
     def _load_raw_bounds(self) -> Dict[str, Dict[str, Any]]:
         """Load raw bounds without regionalization override."""
         bounds = get_hype_bounds()
-        config_bounds = self.config.get('HYPE_PARAM_BOUNDS', {})
+        config_bounds = self._get_config_value(lambda: self.config.model.hype.param_bounds, default={}, dict_key='HYPE_PARAM_BOUNDS')
         if config_bounds:
             self._apply_config_bounds_override(bounds, config_bounds)
+        missing = [name for name in self.hype_params if name not in bounds]
+        if missing:
+            raise ConfigurationError(
+                f"No calibration bounds for requested HYPE parameters: {missing}. "
+                "Register their bounds or supply HYPE_PARAM_BOUNDS."
+            )
         return bounds
 
     @property
@@ -193,6 +201,15 @@ class HYPEParameterManager(BaseParameterManager):
     # HYPE-SPECIFIC METHODS
     # ========================================================================
 
+    @staticmethod
+    def _format_value(value: Any) -> str:
+        """Full-precision text for par.txt, as HYPEConfigManager writes it.
+
+        Fixed-point ``.6f`` turned small rate constants into something else
+        (1.4e-5 -> 0.000014, 4e-7 -> 0.000000).
+        """
+        return repr(float(value))
+
     def update_par_file(self, params: Dict[str, Any]) -> bool:
         """
         Update par.txt file with new parameter values.
@@ -209,9 +226,10 @@ class HYPEParameterManager(BaseParameterManager):
                 content = f.read()
 
             updated = 0
+            missing: List[str] = []
             for param_name, value in params.items():
                 if isinstance(value, (list, tuple)):
-                    val_str = '\t'.join(f'{v:.6f}' for v in value)
+                    val_str = '\t'.join(self._format_value(v) for v in value)
                     new_content = re.sub(
                         rf'^({param_name}\s+)[^\!\n]*',
                         rf'\g<1>{val_str}\t',
@@ -223,19 +241,25 @@ class HYPEParameterManager(BaseParameterManager):
                     content = new_content
                     continue
 
-                # Match parameter line and replace first numeric value
-                # Pattern: param_name + whitespace + numeric value(s)
-                pattern = rf'^({param_name}\s+)([\d\.\-\+eE]+)'
+                # A scalar applies to every class column on the line (land-use
+                # and soil parameters have one column per class); replacing only
+                # the first column would calibrate class 1 alone.
+                pattern = rf'^({param_name}[ \t]+)([\d\.\-\+eE]+(?:[ \t]+[\d\.\-\+eE]+)*)'
 
                 def replacer(match, _value=value):
-                    nonlocal updated
-                    updated += 1
-                    return f"{match.group(1)}{_value:.6f}"
+                    count = len(match.group(2).split())
+                    return match.group(1) + '\t'.join([self._format_value(_value)] * count)
 
                 content, n = re.subn(pattern, replacer, content, count=1, flags=re.MULTILINE)
-
                 if n == 0:
-                    self.logger.warning(f"Parameter {param_name} not found in par.txt")
+                    missing.append(param_name)
+                updated += n
+
+            if missing:
+                # A calibrated parameter absent from par.txt would be silently inert.
+                self.logger.error(f"Parameters not found in par.txt: {missing} "
+                                  "(add them with HYPE_EXTRA_PARAMETERS)")
+                return False
 
             # Write updated content
             with open(self.par_file_path, 'w', encoding='utf-8') as f:
@@ -254,7 +278,7 @@ class HYPEParameterManager(BaseParameterManager):
         If INITIAL_PARAMETERS is provided in config, use those values
         instead of midpoints for a warm-start.
         """
-        config_initial = self.config.get('INITIAL_PARAMETERS') if isinstance(self.config, dict) else None
+        config_initial = self._get_config_value(lambda: self.config.optimization.initial_parameters, dict_key='INITIAL_PARAMETERS') if isinstance(self.config, dict) else None
         if config_initial and isinstance(config_initial, dict):
             params = {}
             for name in self.all_param_names:

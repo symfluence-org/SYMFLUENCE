@@ -15,9 +15,10 @@ from typing import Any, Dict, Optional
 
 from pydantic import BaseModel as PydanticBaseModel
 
+from symfluence.core.calibration.workers.base_worker import BaseWorker, run_worker_task
+from symfluence.core.metrics import StreamflowMetrics
+from symfluence.core.mixins.config import resolve_config_value
 from symfluence.core.registries import R
-from symfluence.evaluation.utilities import StreamflowMetrics
-from symfluence.optimization.workers.base_worker import BaseWorker, WorkerTask
 
 logger = logging.getLogger(__name__)
 
@@ -201,8 +202,8 @@ class NgenWorker(BaseWorker):
                 config = kwargs.get('config', self.config)
                 if config:
                     import shutil
-                    data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-                    domain_name = config.get('DOMAIN_NAME', '')
+                    data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
+                    domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
                     source_ngen = data_dir / f"domain_{domain_name}" / 'settings' / 'NGEN'
                     if source_ngen.exists():
                         self.logger.warning(
@@ -228,8 +229,8 @@ class NgenWorker(BaseWorker):
                 # Sync critical config files if source has updates
                 config = kwargs.get('config', self.config)
                 if config:
-                    data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-                    domain_name = config.get('DOMAIN_NAME', '')
+                    data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
+                    domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
                     source_ngen = data_dir / f"domain_{domain_name}" / 'settings' / 'NGEN'
 
                     # Sync realization_config.json if source has updated forcing mappings
@@ -339,7 +340,7 @@ class NgenWorker(BaseWorker):
             if isinstance(config, PydanticBaseModel):
                 experiment_id = getattr(getattr(config, 'domain', None), 'experiment_id', None)
             else:
-                experiment_id = config.get('EXPERIMENT_ID')
+                experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, None, 'EXPERIMENT_ID')
 
             # Initialize runner with isolated directories as constructor kwargs
             runner = NgenRunner(
@@ -377,11 +378,11 @@ class NgenWorker(BaseWorker):
         """
         try:
             # Try to use calibration target
-            from symfluence.optimization.calibration_targets import NgenStreamflowTarget
+            from symfluence.models.ngen.calibration.targets import NgenStreamflowTarget
 
-            domain_name = config.get('DOMAIN_NAME')
-            experiment_id = config.get('EXPERIMENT_ID')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
+            experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, None, 'EXPERIMENT_ID')
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
             project_dir = data_dir / f"domain_{domain_name}"
 
             # Create calibration target
@@ -392,7 +393,8 @@ class NgenWorker(BaseWorker):
             metrics = target.calculate_metrics(experiment_id=experiment_id, output_dir=output_dir)  # type: ignore[call-arg]
 
             # Normalize metric keys to lowercase
-            return {k.lower(): float(v) for k, v in metrics.items()}
+            # Non-numeric entries (e.g. the evaluator's 'period_warning') are dropped
+            return {k.lower(): float(v) for k, v in metrics.items() if not isinstance(v, str)}
 
         except ImportError:
             # Fallback: Calculate metrics directly
@@ -420,9 +422,9 @@ class NgenWorker(BaseWorker):
         try:
             import pandas as pd
 
-            from symfluence.evaluation.metrics import kge, nse
+            from symfluence.core.metrics import kge, nse
 
-            domain_name = config.get('DOMAIN_NAME')
+            domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
 
             # Find ngen output in isolated output_dir
             output_files = list(output_dir.glob('*.csv')) + list(output_dir.glob('*.nc'))
@@ -445,7 +447,7 @@ class NgenWorker(BaseWorker):
                     sim = ds[var].values.flatten()
 
             # Load observations — store-first via the shared loader, CSV fallback.
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
             project_dir = data_dir / f"domain_{domain_name}"
             obs_values, obs_index = StreamflowMetrics().load_observations(
                 config, project_dir, domain_name, resample_freq=None,
@@ -481,7 +483,10 @@ class NgenWorker(BaseWorker):
             kge_val = kge(obs_vals, sim_vals, transfo=1)
             nse_val = nse(obs_vals, sim_vals, transfo=1)
 
-            return {'kge': float(kge_val), 'nse': float(nse_val)}
+            metrics = {'kge': float(kge_val), 'nse': float(nse_val)}
+            # Configured objective beyond KGE/NSE (LOGLIK_BC_AR1, KGE_LOG, ...)
+            metrics.update(self._objective_extras(obs_vals, sim_vals, metrics, config))
+            return metrics
 
         except Exception as e:  # noqa: BLE001 — calibration resilience
             self.logger.error(f"Error in direct ngen metrics calculation: {e}", exc_info=True)
@@ -502,16 +507,10 @@ class NgenWorker(BaseWorker):
 
 
 def _evaluate_ngen_parameters_worker(task_data: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Module-level worker function for MPI/ProcessPool execution.
-
-    Args:
-        task_data: Task dictionary
-
-    Returns:
-        Result dictionary
-    """
-    worker = NgenWorker(config=task_data.get('config'))
-    task = WorkerTask.from_legacy_dict(task_data)
-    result = worker.evaluate(task)
-    return result.to_legacy_dict()
+    """Module-level worker function for MPI/ProcessPool execution (delegates to ``run_worker_task``)."""
+    return run_worker_task(
+        NgenWorker,
+        task_data,
+        isolate=False,
+        catch_exceptions=False,
+    )

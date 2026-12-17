@@ -21,8 +21,8 @@ from typing import Dict, Optional, Tuple
 
 import pandas as pd
 
+from symfluence.core.modeling.base.standard_postprocessor import StandardModelPostProcessor
 from symfluence.core.registries import R
-from symfluence.models.base.standard_postprocessor import StandardModelPostProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +63,7 @@ class MODFLOWPostProcessor(StandardModelPostProcessor):
             Tuple of (streamflow Series in m3/s, metadata dict)
         """
         if output_dir is None:
-            output_dir = (
-                self.project_dir / "simulations"
-                / self.config.domain.experiment_id / "MODFLOW"
-            )
+            output_dir = self.get_simulation_dir('MODFLOW', self.config.domain.experiment_id)
 
         # Get MODFLOW drain discharge
         try:
@@ -75,7 +72,6 @@ class MODFLOWPostProcessor(StandardModelPostProcessor):
 
             sp_length = self._get_config_value(
                 lambda: self.config.model.modflow.stress_period_length,
-                default=1.0,
                 dict_key='MODFLOW_STRESS_PERIOD_LENGTH',
             )
 
@@ -107,23 +103,30 @@ class MODFLOWPostProcessor(StandardModelPostProcessor):
 
         if coupling_source and str(coupling_source).upper() == 'SUMMA':
             return self._extract_coupled_streamflow(
-                drain_discharge, output_dir
+                drain_discharge, output_dir, stress_period_length=float(sp_length),
             )
         else:
-            return self._extract_standalone_baseflow(drain_discharge)
+            return self._extract_standalone_baseflow(
+                drain_discharge, stress_period_length=float(sp_length),
+            )
 
     def _extract_standalone_baseflow(
-        self, drain_discharge: pd.Series
+        self,
+        drain_discharge: pd.Series,
+        stress_period_length: Optional[float] = None,
     ) -> Tuple[pd.Series, Dict]:
         """Extract baseflow-only streamflow from standalone MODFLOW run."""
-        # Convert m3/d → m3/s
-        baseflow_m3s = drain_discharge / 86400.0
+        from .coupling import periods_to_daily
+
+        # m3/d → m3/s, then spread each stress period's rate over its days so
+        # the result is daily like the observations it is compared against.
+        baseflow_m3s = periods_to_daily(drain_discharge / 86400.0, stress_period_length)
         baseflow_m3s.name = 'streamflow_m3s'
 
         metadata = {
             'units': 'm3/s',
             'source': 'MODFLOW6 drain discharge',
-            'conversion': 'drain(m3/d) / 86400',
+            'conversion': 'drain(m3/d) / 86400, stress periods spread to days',
             'mode': 'standalone',
         }
 
@@ -144,6 +147,7 @@ class MODFLOWPostProcessor(StandardModelPostProcessor):
         self,
         drain_discharge: pd.Series,
         modflow_output_dir: Path,
+        stress_period_length: Optional[float] = None,
     ) -> Optional[Tuple[pd.Series, Dict]]:
         """Extract combined SUMMA surface runoff + MODFLOW baseflow."""
         try:
@@ -152,17 +156,16 @@ class MODFLOWPostProcessor(StandardModelPostProcessor):
             coupler = SUMMAToMODFLOWCoupler(self.config_dict, self.logger)
 
             # Find SUMMA output
-            summa_output_dir = (
-                self.project_dir / "simulations"
-                / self.config.domain.experiment_id / "SUMMA"
-            )
+            summa_output_dir = self.get_simulation_dir('SUMMA', self.config.domain.experiment_id)
 
             if not summa_output_dir.exists():
                 logger.warning(
                     f"SUMMA output directory not found: {summa_output_dir}. "
                     "Falling back to standalone baseflow."
                 )
-                return self._extract_standalone_baseflow(drain_discharge)
+                return self._extract_standalone_baseflow(
+                    drain_discharge, stress_period_length=stress_period_length,
+                )
 
             # Extract surface runoff from SUMMA
             surface_runoff = coupler.extract_surface_runoff(summa_output_dir)
@@ -172,7 +175,8 @@ class MODFLOWPostProcessor(StandardModelPostProcessor):
 
             # Combine flows
             total_streamflow = coupler.combine_flows(
-                surface_runoff, drain_discharge, area_m2
+                surface_runoff, drain_discharge, area_m2,
+                stress_period_length=stress_period_length,
             )
 
             metadata = {
@@ -198,7 +202,9 @@ class MODFLOWPostProcessor(StandardModelPostProcessor):
 
         except Exception as e:  # noqa: BLE001 — model execution resilience
             logger.error(f"Coupled extraction failed: {e}. Falling back to standalone.", exc_info=True)
-            return self._extract_standalone_baseflow(drain_discharge)
+            return self._extract_standalone_baseflow(
+                drain_discharge, stress_period_length=stress_period_length,
+            )
 
     def _try_generate_plot(self) -> None:
         """Attempt to generate coupling diagnostics plot if reporting is available."""
@@ -217,22 +223,13 @@ class MODFLOWPostProcessor(StandardModelPostProcessor):
             logger.debug(f"Could not generate MODFLOW coupling plot: {e}", exc_info=True)
 
     def _get_catchment_area(self) -> float:
-        """Get catchment area in km2."""
+        """Get catchment area in km2 (config, else domain shapefile; raises if neither)."""
         area = self._get_config_value(
             lambda: self.config.domain.catchment_area,
             default=None,
             dict_key='CATCHMENT_AREA',
         )
-        if area:
-            return float(area)
-
-        try:
-            from symfluence.evaluation.utilities.streamflow_metrics import StreamflowMetrics
-            metrics = StreamflowMetrics()
-            return metrics.get_catchment_area(
-                self.config_dict, self.project_dir, self.domain_name,
-                source='shapefile'
-            )
-        except Exception:  # noqa: BLE001 — model execution resilience
-            logger.warning("Could not determine catchment area, using default 2210 km2", exc_info=True)
-            return 2210.0
+        from symfluence.core.metrics.streamflow_metrics import require_catchment_area_km2
+        return require_catchment_area_km2(
+            self.config_dict, self.project_dir, self.domain_name, configured_km2=area,
+        )

@@ -14,11 +14,14 @@ from typing import Any, Dict, Optional
 
 import pandas as pd
 
+from symfluence.core.calibration.workers.base_worker import BaseWorker, run_worker_task
+from symfluence.core.logging_utils import log_once
+from symfluence.core.metrics import StreamflowMetrics, kge, nse
+from symfluence.core.mixins.config import resolve_config_value
+from symfluence.core.modeling.utilities.periods import parse_period
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.evaluation.metrics import kge, nse
-from symfluence.evaluation.utilities import StreamflowMetrics
 from symfluence.models.hype.preprocessor import HYPEPreProcessor
-from symfluence.optimization.workers.base_worker import BaseWorker, WorkerTask
 
 
 @R.workers.add('HYPE')
@@ -51,10 +54,10 @@ class HYPEWorker(BaseWorker):
         if self._regionalization_cache is not None:
             return self._regionalization_cache
 
+        from symfluence.core.calibration.parameters.parameter_bounds_registry import get_hype_bounds
         from symfluence.models.hype.calibration.hype_regionalization import (
             create_hype_regionalization,
         )
-        from symfluence.optimization.core.parameter_bounds_registry import get_hype_bounds
 
         geoclass_path = settings_dir / 'GeoClass.txt'
         if not geoclass_path.exists():
@@ -92,7 +95,8 @@ class HYPEWorker(BaseWorker):
         try:
             reg = self._get_regionalization(config, settings_dir)
             if reg is None:
-                self.logger.warning("GeoClass.txt not found for coefficient expansion")
+                log_once(self.logger, logging.WARNING, key='hype-geoclass-missing',
+                         message="GeoClass.txt not found for coefficient expansion")
                 return None
             return reg.expand_to_par_values(params)
         except Exception as e:  # noqa: BLE001
@@ -112,7 +116,7 @@ class HYPEWorker(BaseWorker):
         elif hasattr(self.config, 'model_dump'):
             cfg = self.config.model_dump()
 
-        exe_name = cfg.get('HYPE_EXE', 'hype')
+        exe_name = resolve_config_value(cfg, lambda: self.config.model.hype.exe, dict_key='HYPE_EXE')
 
         if Path(exe_name).is_absolute() and Path(exe_name).exists():
             return exe_name
@@ -120,7 +124,11 @@ class HYPEWorker(BaseWorker):
         # Honor the explicitly configured install path (as runner.py does).
         # Without this the worker ignores HYPE_INSTALL_PATH and falls through to
         # the bare exe name -> FileNotFoundError -> 100% calibration crashes.
-        install_path = cfg.get('HYPE_INSTALL_PATH', '')
+        install_path = resolve_config_value(
+            cfg,
+            lambda: self.config.model.hype.install_path,
+            dict_key='HYPE_INSTALL_PATH',
+        )
         if install_path and install_path != 'default':
             ip = Path(install_path)
             for candidate in (ip / exe_name, ip):
@@ -143,7 +151,7 @@ class HYPEWorker(BaseWorker):
                     return str(candidate)
 
         # Try PATH
-        resolved = shutil.which(exe_name)
+        resolved: Optional[str] = shutil.which(exe_name)
         if resolved:
             return resolved
 
@@ -278,7 +286,8 @@ class HYPEWorker(BaseWorker):
                     if param_name in par_content:
                         self.logger.debug(f"Parameter {param_name} found in par.txt")
                     else:
-                        self.logger.warning(f"Parameter {param_name} NOT found in par.txt")
+                        log_once(self.logger, logging.WARNING, key=f'hype-param-missing-{param_name}',
+                                 message=f"Parameter {param_name} NOT found in par.txt")
 
             return True
 
@@ -287,6 +296,29 @@ class HYPEWorker(BaseWorker):
             import traceback
             self.logger.error(traceback.format_exc())
             return False
+
+    #: HYPE result files (written to info.txt ``resultdir``).
+    _OUTPUT_PATTERNS = ('time*.txt', 'map*.txt', 'subass*.txt', 'simass.txt')
+
+    def _clear_stale_outputs(self, output_dir: Path, settings_dir: Path) -> None:
+        """Delete the previous trial's HYPE result files before a run.
+
+        Without this a run that fails to (re)write timeCOUT.txt -- or exits 0
+        after an early abort -- is scored on the previous trial's output.
+        Skipped when the result dir is the settings dir, where these globs
+        could match inputs.
+        """
+        try:
+            if output_dir.resolve() == settings_dir.resolve():
+                return
+        except OSError:
+            return
+        for pattern in self._OUTPUT_PATTERNS:
+            for stale in output_dir.glob(pattern):
+                try:
+                    stale.unlink()
+                except OSError as e:
+                    self.logger.debug(f"Could not remove stale HYPE output {stale}: {e}")
 
     def run_model(
         self,
@@ -308,16 +340,16 @@ class HYPEWorker(BaseWorker):
             True if model ran successfully
         """
         try:
-            import subprocess
 
             settings_dir = Path(settings_dir) if not isinstance(settings_dir, Path) else settings_dir
             output_dir = Path(output_dir) if not isinstance(output_dir, Path) else output_dir
             output_dir.mkdir(parents=True, exist_ok=True)
+            self._clear_stale_outputs(output_dir, settings_dir)
 
             hype_exe = self._hype_exe
 
             cmd = [str(hype_exe), str(settings_dir).rstrip('/') + '/']
-            result = subprocess.run(
+            result = run_subprocess(
                 cmd, capture_output=True, text=True, timeout=7200
             )
 
@@ -397,7 +429,7 @@ class HYPEWorker(BaseWorker):
                 subbasin_means = sim_df[subbasin_cols].mean()
                 outlet_col = str(subbasin_means.idxmax())
                 sim_series = sim_df[outlet_col]
-                self.logger.info(
+                self.logger.debug(
                     f"Auto-selected outlet '{outlet_col}' from {len(subbasin_cols)} subbasins "
                     f"(highest mean discharge: {subbasin_means[outlet_col]:.3f} m³/s)"
                 )
@@ -453,21 +485,35 @@ class HYPEWorker(BaseWorker):
             sim_series.index = sim_series.index.normalize()
             obs_daily.index = obs_daily.index.normalize()
 
-            # Apply calibration period if configured
-            calib_period = None
-            try:
-                calib_period = config.optimization.calibration_period
-            except (AttributeError, TypeError):
-                pass
+            # Restrict scoring to the calibration period.
+            #
+            # This used to read config.optimization.calibration_period, which
+            # does not exist — the field lives on the domain section
+            # (CALIBRATION_PERIOD). The AttributeError was swallowed silently,
+            # so every HYPE calibration scored the whole overlapping record,
+            # evaluation period included: the optimizer trained on held-out
+            # data and its reported score covered a different window than the
+            # Calib_* metrics written at final evaluation. Resolve it through
+            # the canonical key, exactly as _calculate_multi_gauge_metrics does.
+            calib_period = self._resolve_config_value('CALIBRATION_PERIOD', config)
+            if not calib_period:
+                try:
+                    calib_period = config.domain.calibration_period
+                except (AttributeError, TypeError):
+                    calib_period = None
             if calib_period:
                 try:
-                    start_str, end_str = [s.strip() for s in calib_period.split(',')]
-                    calib_start = pd.to_datetime(start_str)
-                    calib_end = pd.to_datetime(end_str)
+                    calib_start, calib_end = parse_period(calib_period, strict=True)
                     sim_series = sim_series[(sim_series.index >= calib_start) & (sim_series.index <= calib_end)]
                     obs_daily = obs_daily[(obs_daily.index >= calib_start) & (obs_daily.index <= calib_end)]
                 except Exception as e:  # noqa: BLE001 — calibration resilience
                     self.logger.warning(f"Could not apply calibration period: {e}", exc_info=True)
+            else:
+                # Silence here is what hid the original bug; say so loudly.
+                self.logger.warning(
+                    "No CALIBRATION_PERIOD resolved for HYPE — scoring the whole "
+                    "overlapping record, which includes any evaluation period."
+                )
 
             # Find common dates
             common_idx = sim_series.index.intersection(obs_daily.index)
@@ -498,9 +544,13 @@ class HYPEWorker(BaseWorker):
             obs_nan_count = pd.isna(obs_aligned).sum()
             sim_nan_count = pd.isna(sim_aligned).sum()
             if obs_nan_count > 0 or sim_nan_count > 0:
-                self.logger.warning(
-                    f"NaN values detected: {obs_nan_count} in observations, {sim_nan_count} in simulation. "
-                    f"Removing NaN pairs for metric calculation."
+                log_once(
+                    self.logger, logging.WARNING,
+                    key='hype-nan-pairs',
+                    message=(
+                        f"NaN values detected: {obs_nan_count} in observations, {sim_nan_count} in simulation. "
+                        f"Removing NaN pairs for metric calculation."
+                    ),
                 )
                 # Remove NaN pairs
                 valid_mask = ~(pd.isna(obs_aligned) | pd.isna(sim_aligned))
@@ -512,7 +562,8 @@ class HYPEWorker(BaseWorker):
 
             # Check for all-zero simulations (model didn't produce discharge)
             if sim_aligned.sum() == 0:
-                self.logger.warning("HYPE simulation produced zero discharge - check model parameters")
+                log_once(self.logger, logging.WARNING, key='hype-zero-discharge',
+                     message="HYPE simulation produced zero discharge - check model parameters")
                 return {'kge': self.penalty_score, 'error': 'Zero discharge from model'}
 
             kge_val = kge(obs_aligned, sim_aligned, transfo=1)
@@ -524,7 +575,16 @@ class HYPEWorker(BaseWorker):
             if pd.isna(nse_val):
                 nse_val = self.penalty_score
 
-            return {'kge': float(kge_val), 'nse': float(nse_val)}
+            metrics = {'kge': float(kge_val), 'nse': float(nse_val)}
+            # Configured objective beyond KGE/NSE (LOGLIK_BC_AR1, KGE_LOG, ...)
+            metrics.update(self._objective_extras(obs_aligned, sim_aligned, metrics, config))
+            if self._resolve_config_value('HYPE_CRYOSPHERE_CONSTRAINTS', config, False):
+                from ..cryosphere import calculate_constraints
+                metrics.update(calculate_constraints(
+                    output_dir, project_dir, calib_period,
+                    self._resolve_config_value('HYPE_SNOW_COVER_ERROR_SCALE', config, 0.2),
+                    self._resolve_config_value('HYPE_GLACIER_MB_ERROR_SCALE', config, 1.0)))
+            return metrics
 
         except Exception as e:  # noqa: BLE001 — calibration resilience
             self.logger.error(f"Error calculating HYPE metrics: {e}", exc_info=True)
@@ -566,7 +626,7 @@ class HYPEWorker(BaseWorker):
         discharge from ``timeCOUT.txt`` and compare against LamaH-ICE
         observations at each gauge.
         """
-        from symfluence.data.observation.handlers.lamah_ice import ensure_lamah_ice_streamflow
+        from symfluence.core.registries import R
 
         from .multi_gauge_metrics import HYPEMultiGaugeMetrics, ensure_hype_gauge_mapping
 
@@ -584,7 +644,7 @@ class HYPEWorker(BaseWorker):
         else:
             lamah_root = Path(data_dir) / 'lamah_ice'
 
-        lamah_root = ensure_lamah_ice_streamflow(lamah_root, self.logger)
+        lamah_root = R.observation_handlers.get('lamah_ice_streamflow').ensure_streamflow(lamah_root, self.logger)
         obs_daily_dir = lamah_root / 'D_gauges' / '2_timeseries' / 'daily'
 
         # Gauge→subbasin mapping
@@ -666,55 +726,9 @@ class HYPEWorker(BaseWorker):
 
 
 def _evaluate_hype_parameters_worker(task_data: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Module-level worker function for MPI/ProcessPool execution.
-
-    Args:
-        task_data: Task dictionary
-
-    Returns:
-        Result dictionary
-    """
-    import os
-    import random
-    import signal
-    import sys
-    import time
-    import traceback
-
-    from symfluence.core.constants import ModelDefaults
-
-    # Set up signal handler for clean termination
-    def signal_handler(signum, frame):
-        sys.exit(1)
-
-    try:
-        signal.signal(signal.SIGTERM, signal_handler)
-        signal.signal(signal.SIGINT, signal_handler)
-    except ValueError:
-        pass  # Signal handling not available in this context
-
-    # Force single-threaded execution for parallel workers
-    os.environ.update({
-        'OMP_NUM_THREADS': '1',
-        'MKL_NUM_THREADS': '1',
-        'OPENBLAS_NUM_THREADS': '1',
-    })
-
-    # Add small random delay to prevent file system contention
-    initial_delay = random.uniform(0.1, 0.5)
-    time.sleep(initial_delay)
-
-    try:
-        worker = HYPEWorker(config=task_data.get('config'))
-        task = WorkerTask.from_legacy_dict(task_data)
-        result = worker.evaluate(task)
-        return result.to_legacy_dict()
-    except Exception as e:  # noqa: BLE001 — calibration resilience
-        return {
-            'individual_id': task_data.get('individual_id', -1),
-            'params': task_data.get('params', {}),
-            'score': ModelDefaults.PENALTY_SCORE,
-            'error': f'Critical HYPE worker exception: {str(e)}\n{traceback.format_exc()}',
-            'proc_id': task_data.get('proc_id', -1)
-        }
+    """Module-level worker function for MPI/ProcessPool execution (delegates to ``run_worker_task``)."""
+    return run_worker_task(
+        HYPEWorker,
+        task_data,
+        error_prefix='Critical HYPE worker exception',
+    )

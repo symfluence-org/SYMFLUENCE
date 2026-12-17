@@ -19,7 +19,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from symfluence.core.calibration.optimizers.lifecycle import adjust_end_time_for_forcing
 from symfluence.core.exceptions import FileOperationError
+from symfluence.core.modeling.utilities.periods import split_period
+
+from .parameter_files import (
+    DEFAULT_ATTRIBUTES_FILE,
+    DEFAULT_COLDSTATE_FILE,
+    DEFAULT_TRIALPARAMS_FILE,
+    SummaSettingsFiles,
+    read_file_manager_names,
+)
 
 if TYPE_CHECKING:
     pass
@@ -100,9 +110,9 @@ class SUMMAOptimizerMixin:
         """Copy necessary SUMMA settings files from project to optimization directory.
 
         Copies SUMMA configuration and control files needed for model runs.
-        Handles two modes:
-        1. **Regular mode**: Uses standard attributes.nc and coldState.nc
-        2. **Glacier mode**: Tries glacier-specific files first, falls back to regular
+        The attributes, coldState and trialParams files are the ones the file
+        manager names (e.g. attributes_glac.nc / coldState_glac.nc in a glacier
+        setup), falling back to the configured names.
 
         Files Copied:
             Required (all must exist):
@@ -112,9 +122,9 @@ class SUMMAOptimizerMixin:
             - basinParamInfo.txt: Basin parameter definitions
             - fileManager.txt (or custom): SUMMA file manager
 
-            Conditional (glacier mode):
-            - attributes.nc or attributes_glac.nc: Domain attributes
-            - coldState.nc or coldState_glac.nc: Initial conditions
+            Named by the file manager:
+            - attributeFile (required): Domain attributes
+            - initConditionFile: Initial conditions
 
             Optional (copy if exists):
             - *.TBL files: Parameter tables (GENPARM, MPTABLE, SOILPARM, VEGPARM)
@@ -132,7 +142,6 @@ class SUMMAOptimizerMixin:
         if not source_settings_dir.exists():
             raise FileOperationError(f"Source SUMMA settings directory not found: {source_settings_dir}")
 
-        glacier_mode = self._is_glacier_mode()
         summa_fm = self._get_summa_file_manager_name()
 
         required_files = [
@@ -146,17 +155,25 @@ class SUMMAOptimizerMixin:
         else:
             required_files.append('fileManager.txt')
 
-        # Add attributes and coldState files based on glacier mode
-        if glacier_mode:
-            attr_files = ['attributes_glac.nc', 'attributes.nc']
-            cold_files = ['coldState_glac.nc', 'coldState.nc']
-        else:
-            attr_files = ['attributes.nc']
-            cold_files = ['coldState.nc']
+        # Attributes / coldState / trialParams: the files the file manager
+        # points SUMMA at -- also the ones the calibration writers update (see
+        # resolve_settings_file_names). Config names (SETTINGS_SUMMA_ATTRIBUTES
+        # / _COLDSTATE / _TRIALPARAMS) fill in what the file manager leaves out.
+        # Glacier mode used to be guessed from 'glac' in the file manager name
+        # and then copied attributes_glac.nc / coldState_glac.nc whenever they
+        # existed, whichever files the file manager actually named.
+        configured = SummaSettingsFiles(
+            attributes=self._get_config_value_safe('SETTINGS_SUMMA_ATTRIBUTES', DEFAULT_ATTRIBUTES_FILE),
+            coldstate=self._get_config_value_safe('SETTINGS_SUMMA_COLDSTATE', DEFAULT_COLDSTATE_FILE),
+            trialparams=self._get_config_value_safe('SETTINGS_SUMMA_TRIALPARAMS', DEFAULT_TRIALPARAMS_FILE),
+        )
+        names = configured._replace(**read_file_manager_names(source_settings_dir / required_files[-1]))
+        attr_files = [names.attributes]
+        cold_files = [names.coldstate]
 
         optional_files = [
             'TBL_GENPARM.TBL', 'TBL_MPTABLE.TBL', 'TBL_SOILPARM.TBL', 'TBL_VEGPARM.TBL',
-            'trialParams.nc', 'forcingFileList.txt',
+            names.trialparams, 'forcingFileList.txt',
         ]
 
         # Copy required files
@@ -170,7 +187,7 @@ class SUMMAOptimizerMixin:
             else:
                 raise FileOperationError(f"Required SUMMA settings file not found: {source_path}")
 
-        # Copy attributes files (glacier mode tries glacier files first)
+        # Copy the attributes file
         attr_copied = False
         for attr_file in attr_files:
             source_path = source_settings_dir / attr_file
@@ -181,9 +198,10 @@ class SUMMAOptimizerMixin:
                 attr_copied = True
                 break
         if not attr_copied:
-            raise FileOperationError(f"No attributes file found in {source_settings_dir}")
+            raise FileOperationError(
+                f"Attributes file {names.attributes} (named by {required_files[-1]}) not found in {source_settings_dir}")
 
-        # Copy coldState files (glacier mode tries glacier files first)
+        # Copy the coldState file
         cold_copied = False
         for cold_file in cold_files:
             source_path = source_settings_dir / cold_file
@@ -194,7 +212,7 @@ class SUMMAOptimizerMixin:
                 cold_copied = True
                 break
         if not cold_copied:
-            self.logger.warning("coldState.nc not found, depth calibration may fail if enabled.")
+            self.logger.warning(f"{names.coldstate} not found, depth calibration may fail if enabled.")
 
         # Copy optional files
         for file_name in optional_files:
@@ -284,24 +302,17 @@ class SUMMAOptimizerMixin:
 
             if calibration_period_str and spinup_period_str:
                 try:
-                    spinup_dates = [d.strip() for d in spinup_period_str.split(',')]
-                    cal_dates = [d.strip() for d in calibration_period_str.split(',')]
+                    spinup_dates = split_period(spinup_period_str, allow_extra=True)
+                    cal_dates = split_period(calibration_period_str, allow_extra=True)
 
-                    if len(spinup_dates) >= 2 and len(cal_dates) >= 2:
+                    if spinup_dates is not None and cal_dates is not None:
                         spinup_start = datetime.strptime(spinup_dates[0], '%Y-%m-%d').replace(hour=1, minute=0)
 
                         forcing_timestep_seconds = self._get_config_value_safe('FORCING_TIME_STEP_SIZE', 3600)
-                        if forcing_timestep_seconds >= 3600:
-                            forcing_timestep_hours = forcing_timestep_seconds / 3600
-                            last_hour = int(24 - (24 % forcing_timestep_hours)) - forcing_timestep_hours
-                            if last_hour < 0:
-                                last_hour = 0
-                            cal_end = datetime.strptime(cal_dates[1], '%Y-%m-%d').replace(hour=int(last_hour), minute=0)
-                        else:
-                            cal_end = datetime.strptime(cal_dates[1], '%Y-%m-%d').replace(hour=23, minute=0)
+                        cal_end_day = datetime.strptime(cal_dates[1], '%Y-%m-%d').strftime('%Y-%m-%d')
 
                         sim_start = spinup_start.strftime('%Y-%m-%d %H:%M')
-                        sim_end = cal_end.strftime('%Y-%m-%d %H:%M')
+                        sim_end = adjust_end_time_for_forcing(f'{cal_end_day} 23:00', forcing_timestep_seconds)
 
                         self.logger.info(f"Using spinup + calibration period: {sim_start} to {sim_end}")
                         return sim_start, sim_end
@@ -324,6 +335,9 @@ class SUMMAOptimizerMixin:
         'EXPERIMENT_TIME_START': lambda c: str(c.domain.time_start) if c.domain.time_start else None,
         'EXPERIMENT_TIME_END': lambda c: str(c.domain.time_end) if c.domain.time_end else None,
         'SETTINGS_SUMMA_FILEMANAGER': lambda c: c.model.summa.filemanager,
+        'SETTINGS_SUMMA_ATTRIBUTES': lambda c: c.model.summa.attributes,
+        'SETTINGS_SUMMA_COLDSTATE': lambda c: c.model.summa.coldstate,
+        'SETTINGS_SUMMA_TRIALPARAMS': lambda c: c.model.summa.trialparams,
     }
 
     def _get_config_value_safe(self, key: str, default: Any) -> Any:
@@ -338,21 +352,15 @@ class SUMMAOptimizerMixin:
         """Adjust end time to align with forcing data timestep."""
         try:
             forcing_timestep_seconds = self._get_config_value_safe('FORCING_TIME_STEP_SIZE', 3600)
-
-            if forcing_timestep_seconds >= 3600:
-                end_time = datetime.strptime(end_time_str, '%Y-%m-%d %H:%M')
-                forcing_timestep_hours = forcing_timestep_seconds / 3600
-                last_hour = int(24 - (24 % forcing_timestep_hours)) - forcing_timestep_hours
-                if last_hour < 0:
-                    last_hour = 0
-
-                if end_time.hour > last_hour or (end_time.hour == 23 and last_hour < 23):
-                    end_time = end_time.replace(hour=int(last_hour), minute=0)
-                    adjusted_str = end_time.strftime('%Y-%m-%d %H:%M')
-                    self.logger.info(f"Adjusted end time from {end_time_str} to {adjusted_str} for {forcing_timestep_hours}h forcing")
-                    return adjusted_str
-
-            return end_time_str
+            adjusted = adjust_end_time_for_forcing(end_time_str, forcing_timestep_seconds)
+            if adjusted != end_time_str:
+                self.logger.info(
+                    "Adjusted end time from %s to %s for %sh forcing",
+                    end_time_str,
+                    adjusted,
+                    forcing_timestep_seconds / 3600,
+                )
+            return adjusted
 
         except Exception as e:  # noqa: BLE001 — calibration resilience
             self.logger.warning(f"Could not adjust end time: {e}", exc_info=True)

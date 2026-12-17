@@ -13,23 +13,53 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import numpy as np
 import pandas as pd
 
-from symfluence.core.constants import ModelDefaults
+from symfluence.core.calibration.workers.base_worker import run_worker_task
+from symfluence.core.calibration.workers.streamflow_worker import StreamflowWorker
+from symfluence.core.exceptions import ModelExecutionError
+from symfluence.core.mixins.config import resolve_config_value
+from symfluence.core.path_resolver import resolve_install_executable
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.evaluation.utilities import StreamflowMetrics
-from symfluence.optimization.workers.base_worker import BaseWorker, WorkerTask
 
 from ..parameters import PARAM_CHANGE_METHOD, PARAM_FILE_MAP
 
 
+def _fsync_directory(target_dir: Path) -> None:
+    """Best-effort flush of a directory's entries to disk.
+
+    Opening a directory with ``os.open(..., O_RDONLY)`` and calling
+    ``os.fsync`` is a POSIX-only technique used to guarantee that files
+    freshly copied into ``target_dir`` are durable before the Fortran
+    executable reads them (this prevents a SIGBUS on arm64).
+
+    On Windows a directory cannot be opened this way — ``os.open`` raises
+    ``PermissionError`` ([Errno 13]) on a directory path — and the durability
+    concern does not apply, so this is a no-op there.  Any other platform
+    that cannot fsync a directory (e.g. some network filesystems) is also
+    tolerated silently.
+    """
+    if os.name == 'nt':
+        return
+    try:
+        fd = os.open(str(target_dir), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 @R.workers.add('SWAT')
-class SWATWorker(BaseWorker):
+class SWATWorker(StreamflowWorker):
     """
     Worker for SWAT model calibration.
 
@@ -52,7 +82,6 @@ class SWATWorker(BaseWorker):
         super().__init__(config, logger)
 
     # Shared utilities
-    _streamflow_metrics = StreamflowMetrics()
 
     def apply_parameters(
         self,
@@ -79,8 +108,8 @@ class SWATWorker(BaseWorker):
 
             # Copy fresh files from settings + forcing into worker dir
             config = kwargs.get('config', self.config) or {}
-            domain_name = config.get('DOMAIN_NAME', '')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
             project_dir = data_dir / f'domain_{domain_name}'
             swat_settings = project_dir / 'settings' / 'SWAT'
             swat_forcing = project_dir / 'data' / 'forcing' / 'SWAT_input'
@@ -429,8 +458,8 @@ class SWATWorker(BaseWorker):
                     if f.is_file():
                         shutil.copy2(f, work_dir / f.name)
                 # Also copy forcing files if not already present in settings_dir
-                domain_name = config.get('DOMAIN_NAME', '')
-                data_dir_path = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+                domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
+                data_dir_path = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
                 project_dir = data_dir_path / f'domain_{domain_name}'
                 swat_forcing = project_dir / 'data' / 'forcing' / 'SWAT_input'
                 if not swat_forcing.exists():
@@ -443,7 +472,7 @@ class SWATWorker(BaseWorker):
                                 shutil.copy2(f, dest)
 
             # Get executable (check once before retry loop)
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
             swat_exe = self._get_swat_executable(config, data_dir)
 
             if not swat_exe.exists():
@@ -467,7 +496,7 @@ class SWATWorker(BaseWorker):
                 'OPENBLAS_NUM_THREADS': '1',
             })
 
-            timeout = config.get('SWAT_TIMEOUT', 300)
+            timeout = resolve_config_value(config, lambda: config.model.swat.timeout, dict_key='SWAT_TIMEOUT')
             stdout_file = work_dir / 'swat_stdout.log'
             stderr_file = work_dir / 'swat_stderr.log'
 
@@ -477,16 +506,12 @@ class SWATWorker(BaseWorker):
 
                 # Fsync the working directory so all copied files are flushed
                 # before the Fortran executable reads them (prevents SIGBUS on arm64)
-                fd = os.open(str(work_dir), os.O_RDONLY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
+                _fsync_directory(work_dir)
 
                 try:
                     with open(stdout_file, 'w', encoding='utf-8') as stdout_f, \
                          open(stderr_file, 'w', encoding='utf-8') as stderr_f:
-                        result = subprocess.run(
+                        result = run_subprocess(
                             cmd,
                             cwd=str(work_dir),
                             env=env,
@@ -546,16 +571,14 @@ class SWATWorker(BaseWorker):
 
     def _get_swat_executable(self, config: Dict[str, Any], data_dir: Path) -> Path:
         """Get SWAT executable path."""
-        install_path = config.get('SWAT_INSTALL_PATH', 'default')
-        exe_name = config.get('SWAT_EXE', 'swat_rel.exe')
+        install_path = resolve_config_value(
+            config,
+            lambda: config.model.swat.install_path,
+            dict_key='SWAT_INSTALL_PATH',
+        )
+        exe_name = resolve_config_value(config, lambda: config.model.swat.exe, dict_key='SWAT_EXE')
 
-        if install_path == 'default':
-            return data_dir / "installs" / "swat" / "bin" / exe_name
-
-        install_path = Path(install_path)
-        if install_path.is_dir():
-            return install_path / exe_name
-        return install_path
+        return resolve_install_executable(install_path, data_dir, 'installs/swat/bin', exe_name)
 
     def _cleanup_stale_output(self, output_dir: Path) -> None:
         """Remove stale SWAT output files."""
@@ -567,93 +590,51 @@ class SWATWorker(BaseWorker):
                     except (OSError, IOError):
                         pass
 
-    def calculate_metrics(
+    def read_simulated_streamflow(
         self,
         output_dir: Path,
         config: Dict[str, Any],
         **kwargs
-    ) -> Dict[str, Any]:
-        """
-        Calculate metrics from SWAT output.rch.
+    ) -> Optional[pd.Series]:
+        """Daily outlet discharge (m3/s) from this trial's SWAT output.rch."""
+        sim_dir = Path(kwargs.get('sim_dir', output_dir))
+        output_rch = sim_dir / 'output.rch'
 
-        Parses the fixed-width output.rch file, extracts FLOW_OUTcms
-        for the outlet reach, and computes KGE/NSE against observations.
+        if not output_rch.exists():
+            self.logger.error(f"output.rch not found in {sim_dir}")
+            raise ModelExecutionError('No output.rch')
 
-        Args:
-            output_dir: Directory containing model outputs
-            config: Configuration dictionary
-            **kwargs: Additional arguments
+        # Parse output.rch for outlet reach streamflow
+        flow_data = self._parse_output_rch(output_rch, reach_id=1)
 
-        Returns:
-            Dictionary of metric names to values
-        """
+        if flow_data is None or len(flow_data) == 0:
+            raise ModelExecutionError('No flow data parsed')
+
+        # Get simulation start date
         try:
-            sim_dir = Path(kwargs.get('sim_dir', output_dir))
-            output_rch = sim_dir / 'output.rch'
-
-            if not output_rch.exists():
-                self.logger.error(f"output.rch not found in {sim_dir}")
-                return {'kge': self.penalty_score, 'error': 'No output.rch'}
-
-            # Parse output.rch for outlet reach streamflow
-            flow_data = self._parse_output_rch(output_rch, reach_id=1)
-
-            if flow_data is None or len(flow_data) == 0:
-                return {'kge': self.penalty_score, 'error': 'No flow data parsed'}
-
-            # Get simulation start date
-            try:
-                start_str = (
-                    config.get('EXPERIMENT_TIME_START')
-                    or config.get('TIME_START')
-                )
-                if start_str is None and hasattr(config, 'domain'):
-                    start_str = config.domain.time_start
-                start_date = pd.to_datetime(start_str).normalize() if start_str else pd.to_datetime('2000-01-01')
-            except (AttributeError, TypeError):
-                start_date = pd.to_datetime('2000-01-01')
-
-            # Build time series
-            # SWAT output.rch already starts AFTER the NYSKIP warmup period
-            # (file.cio NYSKIP is set to warmup_years by the preprocessor).
-            # We must NOT skip warmup again; just offset the start date.
-            warmup_years = int(config.get('SWAT_WARMUP_YEARS', 2))
-            output_start_date = start_date + pd.DateOffset(years=warmup_years)
-            dates = pd.date_range(start=output_start_date, periods=len(flow_data), freq='D')
-            sim_series = pd.Series(flow_data, index=dates)
-            self.logger.debug(
-                f"SWAT output dates: {sim_series.index[0]} to {sim_series.index[-1]} "
-                f"({len(sim_series)} days, warmup={warmup_years}yr already skipped by NYSKIP)"
+            start_str = (
+                resolve_config_value(config, lambda: config.domain.time_start, None, 'EXPERIMENT_TIME_START')
+                or config.get('TIME_START')
             )
+            if start_str is None and hasattr(config, 'domain'):
+                start_str = config.domain.time_start
+            start_date = pd.to_datetime(start_str).normalize() if start_str else pd.to_datetime('2000-01-01')
+        except (AttributeError, TypeError):
+            start_date = pd.to_datetime('2000-01-01')
 
-            # Load observations
-            domain_name = config.get('DOMAIN_NAME')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-            project_dir = data_dir / f'domain_{domain_name}'
-
-            obs_values, obs_index = self._streamflow_metrics.load_observations(
-                config, project_dir, domain_name, resample_freq='D'
-            )
-            if obs_values is None:
-                return {'kge': self.penalty_score, 'error': 'No observations'}
-
-            obs_series = pd.Series(obs_values, index=obs_index)
-
-            # Align and calculate metrics
-            obs_aligned, sim_aligned = self._streamflow_metrics.align_timeseries(
-                sim_series, obs_series
-            )
-
-            results = self._streamflow_metrics.calculate_metrics(
-                obs_aligned, sim_aligned, metrics=['kge', 'nse']
-            )
-            return results
-
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error calculating SWAT metrics: {e}", exc_info=True)
-            import traceback
-            self.logger.debug(traceback.format_exc())
-            return {'kge': self.penalty_score, 'error': str(e)}
+        # Build time series
+        # SWAT output.rch already starts AFTER the NYSKIP warmup period
+        # (file.cio NYSKIP is set to warmup_years by the preprocessor).
+        # We must NOT skip warmup again; just offset the start date.
+        warmup_years = int(resolve_config_value(config, lambda: config.model.swat.warmup_years, dict_key='SWAT_WARMUP_YEARS'))
+        output_start_date = start_date + pd.DateOffset(years=warmup_years)
+        dates = pd.date_range(start=output_start_date, periods=len(flow_data), freq='D')
+        sim_series = pd.Series(flow_data, index=dates)
+        self.logger.debug(
+            f"SWAT output dates: {sim_series.index[0]} to {sim_series.index[-1]} "
+            f"({len(sim_series)} days, warmup={warmup_years}yr already skipped by NYSKIP)"
+        )
+        return sim_series
 
     def _parse_output_rch(
         self,
@@ -721,51 +702,9 @@ class SWATWorker(BaseWorker):
 
 
 def _evaluate_swat_parameters_worker(task_data: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Module-level worker function for MPI/ProcessPool execution.
-
-    Args:
-        task_data: Task dictionary
-
-    Returns:
-        Result dictionary
-    """
-    import os
-    import random
-    import signal
-    import time
-    import traceback
-
-    # Set up signal handler
-    def signal_handler(signum, frame):
-        sys.exit(1)
-
-    try:
-        signal.signal(signal.SIGTERM, signal_handler)
-        signal.signal(signal.SIGINT, signal_handler)
-    except ValueError:
-        pass
-
-    # Force single-threaded execution
-    os.environ.update({
-        'OMP_NUM_THREADS': '1',
-        'MKL_NUM_THREADS': '1',
-        'OPENBLAS_NUM_THREADS': '1',
-    })
-
-    # Small random delay
-    time.sleep(random.uniform(0.1, 0.5))
-
-    try:
-        worker = SWATWorker(config=task_data.get('config'))
-        task = WorkerTask.from_legacy_dict(task_data)
-        result = worker.evaluate(task)
-        return result.to_legacy_dict()
-    except Exception as e:  # noqa: BLE001 — calibration resilience
-        return {
-            'individual_id': task_data.get('individual_id', -1),
-            'params': task_data.get('params', {}),
-            'score': ModelDefaults.PENALTY_SCORE,
-            'error': f'SWAT worker exception: {str(e)}\n{traceback.format_exc()}',
-            'proc_id': task_data.get('proc_id', -1)
-        }
+    """Module-level worker function for MPI/ProcessPool execution (delegates to ``run_worker_task``)."""
+    return run_worker_task(
+        SWATWorker,
+        task_data,
+        model_name='SWAT',
+    )

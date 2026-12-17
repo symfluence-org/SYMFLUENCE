@@ -52,17 +52,14 @@ class SNODASHandler(BaseObservationHandler):
         Returns:
             Path to directory containing SNODAS files
         """
-        data_access = self._get_config_value(
-            lambda: self.config.domain.data_access,
-            default='local'
-        )
+        data_access = self._get_config_value(lambda: self.config.domain.data_access, dict_key='DATA_ACCESS')
         if isinstance(data_access, str):
             data_access = data_access.lower()
 
         # Determine data directory
         snodas_path = self._get_config_value(
-            lambda: self.config.evaluation.snodas.path,
-            default='default'
+            lambda: None,
+            default='default', dict_key='SNODAS_PATH'
         )
         if isinstance(snodas_path, str) and snodas_path.lower() == 'default':
             snodas_dir = self.project_observations_dir / "snow" / "snodas"
@@ -72,10 +69,7 @@ class SNODASHandler(BaseObservationHandler):
         snodas_dir.mkdir(parents=True, exist_ok=True)
 
         # Check for existing files
-        force_download = self._get_config_value(
-            lambda: self.config.data.force_download,
-            default=False
-        )
+        force_download = self._get_config_value(lambda: self.config.data.force_download, dict_key='FORCE_DOWNLOAD')
 
         existing_files = list(snodas_dir.glob("*.nc")) + list(snodas_dir.glob("*.tar"))
         if existing_files and not force_download:
@@ -105,8 +99,8 @@ class SNODASHandler(BaseObservationHandler):
 
         # Get variable from config
         variable = self._get_config_value(
-            lambda: self.config.evaluation.snodas.variable,
-            default='swe'
+            lambda: None,
+            default='swe', dict_key='SNODAS_VARIABLE'
         )
         if isinstance(variable, str):
             variable = variable.lower()

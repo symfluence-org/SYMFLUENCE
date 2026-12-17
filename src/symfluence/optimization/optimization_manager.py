@@ -9,6 +9,7 @@ optimizers. Keeps orchestration lean; algorithm details and examples are in
 """
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional, cast
 
@@ -16,6 +17,7 @@ import pandas as pd
 
 from symfluence.core.base_manager import BaseManager
 from symfluence.core.constants import SupportedModels
+from symfluence.core.exceptions import OptimizationError
 from symfluence.core.registries import R
 from symfluence.optimization.core import TransformationManager
 from symfluence.optimization.optimization_results_manager import OptimizationResultsManager
@@ -29,6 +31,40 @@ if TYPE_CHECKING:
 # optimizer/worker and are skipped by the registry calibration path. Canonical
 # definition lives in SupportedModels so the sensitivity-analysis path shares it.
 _SELF_TRAINING_MODELS = SupportedModels.SELF_TRAINING
+
+
+def find_calibration_results(
+    project_dir: Path,
+    experiment_id: str,
+    algorithm: str,
+) -> Optional[Path]:
+    """Locate the results of a finished calibration, or None.
+
+    ``BaseModelOptimizer`` writes to
+    ``optimization/{MODEL}/{algorithm}_{experiment_id}/`` (MODEL may also be
+    COUPLED / COUPLED_GW); self-training models write their final evaluation
+    there too. Older releases used ``optimization/{algorithm}_{experiment_id}/``
+    and the flat ``optimization/{experiment_id}_parallel_iteration_results.csv``.
+    """
+    opt_dir = Path(project_dir) / "optimization"
+    if not opt_dir.is_dir():
+        return None
+    run_dir_name = f"{str(algorithm).lower()}_{experiment_id}"
+    candidates = [opt_dir / run_dir_name] + sorted(opt_dir.glob(f"*/{run_dir_name}"))
+    patterns = (
+        f"{experiment_id}_parallel_iteration_results.csv",
+        f"{experiment_id}_*_best_params.json",
+        f"{experiment_id}_*_final_evaluation.json",
+    )
+    for run_dir in candidates:
+        if not run_dir.is_dir():
+            continue
+        for pattern in patterns:
+            found = sorted(run_dir.glob(pattern))
+            if found:
+                return found[0]
+    legacy = opt_dir / f"{experiment_id}_parallel_iteration_results.csv"
+    return legacy if legacy.exists() else None
 
 
 class OptimizationManager(BaseManager):
@@ -56,23 +92,22 @@ class OptimizationManager(BaseManager):
     @property
     def optimizers(self) -> Any:
         """Backward compatibility: expose registered optimizers/algorithms."""
-        # Return a dict-like object that satisfies 'in' and '[]' for algorithms expected by tests
+        # Return a dict-like object backed by ALGORITHM_REGISTRY
         class OptimizerMapper:
-            """Maps algorithm names for backward compatibility with test assertions.
+            """Maps algorithm names from ALGORITHM_REGISTRY for backward compatibility."""
 
-            Provides dict-like interface supporting 'in' and '[]' operators
-            for checking algorithm availability without instantiation.
-            """
             def __init__(self):
-                self.algorithms = {
-                    'DDS', 'DE', 'PSO', 'SCE-UA', 'NSGA-II', 'ASYNC-DDS', 'POP-DDS',
-                    'ADAM', 'LBFGS'
+                from symfluence.core.calibration.optimizers.algorithms import ALGORITHM_REGISTRY
+                self.algorithms = {k.upper() for k in ALGORITHM_REGISTRY} | {
+                    'SCE-UA', 'NSGA-II', 'ASYNC-DDS', 'POP-DDS',
                 }
+
             def __contains__(self, item):
-                return item in self.algorithms
+                return str(item).upper() in self.algorithms
+
             def __getitem__(self, item):
-                if item in self.algorithms:
-                    return True # Return something truthy
+                if str(item).upper() in self.algorithms:
+                    return True
                 raise KeyError(item)
         return OptimizerMapper()
 
@@ -222,22 +257,20 @@ class OptimizationManager(BaseManager):
                 model.hydrological_model: Comma-separated model names
 
             Algorithm-Specific (if applicable):
-                optimization.adam_steps: Number of steps (default: 100)
-                optimization.adam_learning_rate: Learning rate (default: 0.01)
-                optimization.lbfgs_steps: Max steps (default: 50)
-                optimization.lbfgs_learning_rate: Step size (default: 0.1)
+                ADAM_STEPS / LBFGS_STEPS: Step count (falls back to NUMBER_OF_ITERATIONS)
+                ADAM_LR (optimization.adam.lr): Adam learning rate (default: 0.01)
+                LBFGS_LR (optimization.lbfgs.lr): L-BFGS initial step size (default: 0.1)
 
         Returns:
-            Optional[Path]: Path to last completed calibration results file
-            - None if: disabled, no models configured, or all failed
-            - Path if: at least one model calibration completed successfully
-            - Typically: project_dir/optimization/{model}_{algorithm}_results.csv
+            Optional[Path]: Path to the last completed calibration results
+            file, or None if calibration is disabled (no 'iteration' method)
+            or handled internally by the model (FUSE built-in SCE).
 
         Raises:
-            (Caught internally, returns None instead):
-            - Registry lookup failures
-            - Optimizer instantiation errors
-            - Algorithm execution failures
+            OptimizationError: no optimizer registered, unsupported algorithm,
+                optimizer failure, or no results file produced. Failures are
+                no longer swallowed, so the workflow records the step as
+                failed and writes no stage marker.
 
         Side Effects:
             - Creates project_dir/optimization/ directory
@@ -263,8 +296,7 @@ class OptimizationManager(BaseManager):
 
         Notes:
             - Disabled silently returns None (no error)
-            - Registry lookup errors logged and skipped
-            - Execution errors caught and logged (non-fatal)
+            - Registry lookup and execution errors raise OptimizationError
             - Multiple models: Last result returned (not aggregated)
 
         See Also:
@@ -274,6 +306,7 @@ class OptimizationManager(BaseManager):
             BaseModelOptimizer: Base class for model optimizers
         """
         self.logger.info("Starting model calibration")
+        calibration_started = time.time()
 
         # Check if iterative optimization is enabled
         optimization_methods = self._get_config_value(
@@ -287,7 +320,7 @@ class OptimizationManager(BaseManager):
         # Get the optimization algorithm from config
         opt_algorithm = self._get_config_value(
             lambda: self.config.optimization.algorithm,
-            'PSO'
+            dict_key='ITERATIVE_OPTIMIZATION_ALGORITHM',
         )
 
         try:
@@ -304,11 +337,10 @@ class OptimizationManager(BaseManager):
             if 'FUSE' in hydrological_models:
                 use_internal = self._get_config_value(
                     lambda: self.config.model.fuse.run_internal_calibration,
-                    default=True,
-                    dict_key='FUSE_RUN_INTERNAL_CALIBRATION'
+                    dict_key='FUSE_RUN_INTERNAL_CALIBRATION',
                 )
                 multi_gauge = self._get_config_value(
-                    lambda: self.config.calibration.multi_gauge,
+                    lambda: self.config.optimization.multi_gauge.calibration,
                     default=False,
                     dict_key='MULTI_GAUGE_CALIBRATION'
                 )
@@ -322,20 +354,28 @@ class OptimizationManager(BaseManager):
                     if not hydrological_models:
                         return None
 
-            # Skip external optimization for self-training models (ML).
-            # LSTM/GNN learn their weights during the run step (run_lstm/run_gnn)
-            # via gradient descent — there are no physical parameters for the
-            # DDS/PSO loop to calibrate, so they register no optimizer/worker.
+            # Self-training models (ML): no external parameter search — LSTM/GNN
+            # learn their weights during the run step (run_lstm/run_gnn) via
+            # gradient descent and register no optimizer/worker. Their trained
+            # simulation still gets the standard split-sample final evaluation
+            # so calibration/evaluation-period KGE is reported like every other
+            # member.
             self_training = [m for m in hydrological_models if m in _SELF_TRAINING_MODELS]
+            self_training_result: Optional[Path] = None
             if self_training:
                 self.logger.info(
                     "Skipping external optimization for %s — these models train "
-                    "internally during run_model; no parameter calibration is performed.",
+                    "internally during run_model; evaluating the trained simulation instead.",
                     ', '.join(self_training),
                 )
+                for m in self_training:
+                    result = self._evaluate_self_training_model(m, opt_algorithm)
+                    if result:
+                        self_training_result = result
                 hydrological_models = [m for m in hydrological_models if m not in _SELF_TRAINING_MODELS]
                 if not hydrological_models:
-                    return None
+                    self._write_calibrated_run_metrics(calibration_started)
+                    return self_training_result
 
             # Detect coupled groundwater calibration — when a GROUNDWATER_MODEL
             # is configured alongside the land-surface model, route to the
@@ -375,7 +415,9 @@ class OptimizationManager(BaseManager):
                     results.append(result)
 
             if not results:
-                return None
+                raise OptimizationError(
+                    f"Calibration produced no results for {', '.join(hydrological_models)}"
+                )
 
             if len(results) > 1:
                 self.logger.info(f"Completed calibration for {len(results)} model(s)")
@@ -387,13 +429,54 @@ class OptimizationManager(BaseManager):
                     context='calibrate_model'
                 )
 
+            self._write_calibrated_run_metrics(calibration_started)
             return results[-1]
 
+        except OptimizationError:
+            raise
         except (ValueError, KeyError, TypeError, AttributeError, RuntimeError) as e:
+            # Propagate: returning None here made a failed calibration look
+            # like a successful (disabled) one, so the workflow wrote a stage
+            # marker and exited 0.
             self.logger.error(f"Error during model calibration: {str(e)}")
-            import traceback
-            self.logger.error(traceback.format_exc())
+            raise OptimizationError(f"Model calibration failed: {e}") from e
+
+    def _write_calibrated_run_metrics(self, since: float) -> Optional[Path]:
+        """Write ``results/<exp>/metrics.json`` from this calibration's final evaluation(s).
+
+        Collects every ``optimization/<MODEL>/**/<exp>_*_final_evaluation.json``
+        written since ``since`` (epoch seconds), so the run summary describes
+        the calibrated model. Best-effort: never fails the calibration step.
+        """
+        from symfluence.core.metrics import run_metrics as rm
+
+        opt_dir = Path(self.project_dir) / 'optimization'
+        found = []
+        if opt_dir.is_dir():
+            for path in sorted(opt_dir.rglob(f"{self.experiment_id}_*_final_evaluation.json")):
+                try:
+                    if path.stat().st_mtime + 1.0 < since:
+                        continue
+                except OSError:
+                    continue
+                model = path.relative_to(opt_dir).parts[0]
+                found.append((model, path))
+        if not found:
+            self.logger.warning(
+                "No final evaluation was written by this calibration; "
+                f"results/{self.experiment_id}/metrics.json keeps the postprocessed scores."
+            )
             return None
+        try:
+            doc = rm.build_calibration_metrics(self.config, self.project_dir, found)
+            for message in doc['warnings']:
+                self.logger.warning(f"Run metrics: {message}")
+            path = rm.write_metrics(doc, rm.run_results_dir(self.project_dir, self.experiment_id))
+        except (OSError, ValueError, TypeError, KeyError) as e:
+            self.logger.warning(f"Could not write calibrated run metrics: {e}")
+            return None
+        self.logger.info(f"Calibrated run metrics written to {path}")
+        return path
 
     def _coupled_routing_requested(self) -> bool:
         """True when a calibratable dCoupler routing model is coupled to the land model.
@@ -410,10 +493,38 @@ class OptimizationManager(BaseManager):
         if R.parameter_managers.get(routing_model) is None:
             return False
         calibrate = self._get_config_value(
-            lambda: self.config.calibration.calibrate_routing, default=True,
+            lambda: None, default=True,
             dict_key='CALIBRATE_ROUTING',
         )
         return bool(calibrate)
+
+    def _evaluate_self_training_model(self, model_name: str, algorithm: str) -> Optional[Path]:
+        """Split-sample evaluation of a self-training model's trained simulation.
+
+        Self-training models (LSTM/GNN) have no external calibration loop, so
+        this scores the run step's saved streamflow against observations for
+        the calibration and evaluation windows and writes the standard
+        ``*_final_evaluation.json`` under ``optimization/<MODEL>/`` — the same
+        artifact every externally calibrated model produces.
+
+        Returns:
+            Path to the saved final-evaluation JSON, or None if the run output
+            or observations are unavailable.
+        """
+        from symfluence.core.calibration.optimizers.final_evaluation.self_training import (
+            evaluate_self_training_model,
+        )
+
+        try:
+            return evaluate_self_training_model(
+                self.config, self.config_dict, self.project_dir, self.experiment_id,
+                self.domain_name, model_name, algorithm, self.logger,
+            )
+        except Exception as e:  # noqa: BLE001 — calibration resilience
+            self.logger.error(
+                f"Error evaluating self-training model {model_name}: {e}", exc_info=True
+            )
+            return None
 
     def _calibrate_with_registry(self, model_name: str, algorithm: str) -> Optional[Path]:
         """
@@ -440,9 +551,10 @@ class OptimizationManager(BaseManager):
         optimizer_cls = R.optimizers.get(model_name)
 
         if optimizer_cls is None:
-            self.logger.error(f"No optimizer registered for model: {model_name}")
-            self.logger.info(f"Registered models: {R.optimizers.keys()}")
-            return None
+            raise OptimizationError(
+                f"No optimizer registered for model: {model_name}. "
+                f"Registered models: {sorted(R.optimizers.keys())}"
+            )
 
         # Create optimization directory
         opt_dir = self.project_dir / "optimization"
@@ -453,75 +565,25 @@ class OptimizationManager(BaseManager):
             self.logger.debug(f"Using {algorithm} optimization for {model_name} (registry-based)")
             optimizer = optimizer_cls(self.config, self.logger, None, reporting_manager=self.reporting_manager)
 
-            # Map algorithm name to method
-            algorithm_methods = {
-                'DDS': optimizer.run_dds,
-                'ASYNC-DDS': optimizer.run_async_dds,
-                'ASYNCDDS': optimizer.run_async_dds,
-                'ASYNC_DDS': optimizer.run_async_dds,
-                'PSO': optimizer.run_pso,
-                'SCE-UA': optimizer.run_sce,
-                'DE': optimizer.run_de,
-                'NSGA-II': optimizer.run_nsga2,
-                'ADAM': lambda: optimizer.run_adam(
-                    steps=self._get_config_value(
-                        lambda: self.config.optimization.adam_steps,
-                        100
-                    ),
-                    lr=self._get_config_value(
-                        lambda: self.config.optimization.adam_learning_rate,
-                        0.01
-                    )
-                ),
-                'LBFGS': lambda: optimizer.run_lbfgs(
-                    steps=self._get_config_value(
-                        lambda: self.config.optimization.lbfgs_steps,
-                        50
-                    ),
-                    lr=self._get_config_value(
-                        lambda: self.config.optimization.lbfgs_learning_rate,
-                        0.1
-                    )
-                ),
-                'CMA-ES': optimizer.run_cmaes,
-                'CMAES': optimizer.run_cmaes,
-                'DREAM': optimizer.run_dream,
-                'GLUE': optimizer.run_glue,
-                'BASIN-HOPPING': optimizer.run_basin_hopping,
-                'BASINHOPPING': optimizer.run_basin_hopping,
-                'BH': optimizer.run_basin_hopping,
-                'NELDER-MEAD': optimizer.run_nelder_mead,
-                'NELDERMEAD': optimizer.run_nelder_mead,
-                'NM': optimizer.run_nelder_mead,
-                'SIMPLEX': optimizer.run_nelder_mead,
-                'GA': optimizer.run_ga,
-                'BAYESIAN-OPT': optimizer.run_bayesian_opt,
-                'BAYESIAN_OPT': optimizer.run_bayesian_opt,
-                'BAYESIAN': optimizer.run_bayesian_opt,
-                'BO': optimizer.run_bayesian_opt,
-                'MOEAD': optimizer.run_moead,
-                'MOEA-D': optimizer.run_moead,
-                'MOEA_D': optimizer.run_moead,
-                'SIMULATED-ANNEALING': optimizer.run_simulated_annealing,
-                'SIMULATED_ANNEALING': optimizer.run_simulated_annealing,
-                'SA': optimizer.run_simulated_annealing,
-                'ANNEALING': optimizer.run_simulated_annealing,
-                'ABC': optimizer.run_abc,
-                'ABC-SMC': optimizer.run_abc,
-                'ABC_SMC': optimizer.run_abc,
-                'APPROXIMATE-BAYESIAN': optimizer.run_abc,
-            }
-
-            # Get algorithm method
-            run_method = algorithm_methods.get(algorithm)
-
-            if run_method is None:
-                self.logger.error(f"Algorithm {algorithm} not supported for registry-based optimization")
-                self.logger.info(f"Supported algorithms: {list(algorithm_methods.keys())}")
-                return None
+            # Resolve any accepted spelling to the registry's primary name and
+            # dispatch through run_optimization(). (A hand-kept name->method
+            # table here had drifted from ALGORITHM_REGISTRY: it rejected
+            # e.g. 'L-BFGS', 'SCE_UA', 'NSGA2' and any algorithm added via
+            # register_algorithm().)
+            from symfluence.core.calibration.optimizers.algorithms import (
+                list_algorithms,
+                resolve_algorithm_name,
+            )
+            try:
+                canonical = resolve_algorithm_name(algorithm)
+            except ValueError as e:
+                raise OptimizationError(
+                    f"Algorithm {algorithm} not supported for registry-based optimization. "
+                    f"Supported algorithms: {list_algorithms()}"
+                ) from e
 
             # Run optimization
-            results_file = run_method()
+            results_file = optimizer.run_optimization(canonical)
 
             if results_file and Path(results_file).exists():
                 self.logger.info(f"{model_name} calibration completed: {results_file}")
@@ -552,14 +614,20 @@ class OptimizationManager(BaseManager):
                                      'kge', 'KGE', 'fitness', 'score', 'timestamp',
                                      'crash_count', 'crash_rate', 'Calib_RMSE',
                                      'Calib_KGE', 'Calib_KGEp', 'Calib_KGEnp',
-                                     'Calib_NSE', 'Calib_MAE'}
+                                     'Calib_NSE', 'Calib_MAE',
+                                     # per-iteration algorithm diagnostics
+                                     'mean_score', 'std_score', 'n_improved',
+                                     'grad_norm', 'lr', 'current_params',
+                                     'archive_size'}
                         param_cols = [c for c in results_df.columns if c not in non_param]
                         best_params = {}
                         if not results_df.empty and param_cols:
                             # Try to load best params from JSON file first (most reliable)
                             import json
-                            best_params_json = results_file.parent / f"{self.experiment_id}_{algorithm.lower().replace('/', '_')}_best_params.json"
-                            if best_params_json.exists():
+                            best_params_json = self._find_best_params_json(
+                                Path(results_file).parent, algorithm
+                            )
+                            if best_params_json is not None:
                                 try:
                                     with open(best_params_json, 'r', encoding='utf-8') as f:
                                         best_data = json.load(f)
@@ -569,16 +637,8 @@ class OptimizationManager(BaseManager):
 
                             # Fallback: find best row by score column
                             if not best_params:
-                                score_cols = [c for c in results_df.columns if c.lower() in ['score', 'objective', 'kge', 'fitness', 'nse']]
-                                if score_cols:
-                                    score_col = score_cols[0]
-                                    # Determine if we should minimize or maximize
-                                    metric = self._get_config_value(lambda: self.config.optimization.metric, 'KGE').upper()
-                                    minimize_metrics = {'RMSE', 'MAE', 'BIAS', 'MSE', 'MARE', 'PBIAS', 'NRMSE'}
-                                    if metric in minimize_metrics:
-                                        best_idx = results_df[score_col].idxmin()
-                                    else:
-                                        best_idx = results_df[score_col].idxmax()
+                                best_idx = self._best_row_index(results_df)
+                                if best_idx is not None:
                                     best_row = results_df.loc[cast(Any, best_idx)]
                                 else:
                                     # No score column found, fall back to last row (most recent)
@@ -603,15 +663,36 @@ class OptimizationManager(BaseManager):
 
                 return results_file
             else:
-                self.logger.warning(f"{model_name} calibration completed but results file not found")
-                return None
+                raise OptimizationError(
+                    f"{model_name} calibration finished but its results file was not found "
+                    f"({results_file!r})"
+                )
 
         except (KeyError, TypeError, ValueError, RuntimeError) as e:
             self.logger.error(f"Error during {model_name} {algorithm} optimization: {str(e)}")
-            import traceback
-            self.logger.error(traceback.format_exc())
-            return None
+            raise OptimizationError(
+                f"{model_name} {algorithm} optimization failed: {e}"
+            ) from e
 
+
+    def _find_best_params_json(self, run_dir: Path, algorithm: str) -> Optional[Path]:
+        """This run's ``<experiment>_<algorithm>_best_params.json``, or None.
+
+        The optimizer names the file with the canonical ``algorithm_slug``.
+        Run directories written by older releases used the algorithm's
+        display name instead ('nsga-ii', 'cma-es', 'asyncdds', 'moea_d', ...),
+        so fall back to the configured spelling and then to whatever single
+        best-params file the directory holds.
+        """
+        from symfluence.core.calibration.optimizers.algorithms import algorithm_slug
+
+        names = [algorithm_slug(algorithm), str(algorithm).lower().replace('/', '_')]
+        for name in dict.fromkeys(names):
+            candidate = run_dir / f"{self.experiment_id}_{name}_best_params.json"
+            if candidate.exists():
+                return candidate
+        found = sorted(run_dir.glob(f"{self.experiment_id}_*_best_params.json"))
+        return found[0] if found else None
 
     def get_optimization_status(self) -> Dict[str, Any]:
         """
@@ -626,7 +707,7 @@ class OptimizationManager(BaseManager):
         )
         algorithm = self._get_config_value(
             lambda: self.config.optimization.algorithm,
-            'PSO'
+            dict_key='ITERATIVE_OPTIMIZATION_ALGORITHM',
         ).lower()
 
         status = {
@@ -634,22 +715,17 @@ class OptimizationManager(BaseManager):
             'optimization_algorithm': algorithm.upper(),
             'optimization_metric': self._get_config_value(
                 lambda: self.config.optimization.metric,
-                'KGE'
+                dict_key='OPTIMIZATION_METRIC',
             ),
             'optimization_dir': str(self.project_dir / "optimization"),
             'results_exist': False,
         }
 
-        # Check for optimization results - include algorithm subdirectory
-        # BaseModelOptimizer saves to: {project_dir}/optimization/{algorithm}_{experiment_id}/...
-        results_dir = self.project_dir / "optimization" / f"{algorithm}_{self.experiment_id}"
-        results_file = results_dir / f"{self.experiment_id}_parallel_iteration_results.csv"
-        status['results_exist'] = results_file.exists()
-
-        # Also check legacy path for backward compatibility
-        if not status['results_exist']:
-            legacy_file = self.project_dir / "optimization" / f"{self.experiment_id}_parallel_iteration_results.csv"
-            status['results_exist'] = legacy_file.exists()
+        # BaseModelOptimizer saves to
+        # {project_dir}/optimization/{MODEL}/{algorithm}_{experiment_id}/...
+        status['results_exist'] = find_calibration_results(
+            self.project_dir, self.experiment_id, algorithm
+        ) is not None
 
         return status
 
@@ -703,15 +779,13 @@ class OptimizationManager(BaseManager):
         results['model_supported'] = model_supported
 
         # Check parameters to calibrate
-        local_params = self._get_config_value(
-            lambda: self.config.optimization.params_to_calibrate,
-            ''
-        )
-        basin_params = self._get_config_value(
-            lambda: self.config.optimization.basin_params_to_calibrate,
-            ''
-        )
-        results['parameters_defined'] = bool(local_params or basin_params)
+        # Parameter lists live in model-specific config (e.g. SUMMA's
+        # PARAMS_TO_CALIBRATE, FUSE_PARAMS_TO_CALIBRATE); there is no
+        # optimization.params_to_calibrate, which this used to read (always '').
+        flat = self.config_dict
+        param_keys = ['PARAMS_TO_CALIBRATE', 'BASIN_PARAMS_TO_CALIBRATE']
+        param_keys += [f'{m}_PARAMS_TO_CALIBRATE' for m in models]
+        results['parameters_defined'] = any(flat.get(k) for k in param_keys)
 
         return results
 
@@ -756,6 +830,27 @@ class OptimizationManager(BaseManager):
         # 3. Calculate scalar objective
         return objective_handler.calculate(eval_results)
 
+    @staticmethod
+    def _best_row_index(results_df: pd.DataFrame) -> Optional[Any]:
+        """Index of the best iteration row, or None without a score column.
+
+        The ``score`` column is written in maximization convention (minimise
+        metrics such as RMSE are stored negated), so the best row is always
+        ``idxmax`` -- whatever OPTIMIZATION_METRIC is. The other candidate
+        columns (objective / kge / fitness / nse) are maximise-style too.
+        """
+        if results_df.empty:
+            return None
+        by_lower = {c.lower(): c for c in results_df.columns}
+        for name in ('score', 'objective', 'fitness', 'kge', 'nse'):
+            col = by_lower.get(name)
+            if col is None:
+                continue
+            values = pd.to_numeric(results_df[col], errors='coerce')
+            if values.notna().any():
+                return values.idxmax()
+        return None
+
     def load_optimization_results(self, filename: str = None) -> Optional[Dict]:
         """
         Load optimization results from file.
@@ -774,16 +869,8 @@ class OptimizationManager(BaseManager):
                 return None
 
             # Find best iteration by score instead of assuming row 0
-            score_cols = [c for c in results_df.columns if c.lower() in ['score', 'objective', 'kge', 'fitness', 'nse']]
-            if score_cols and not results_df.empty:
-                score_col = score_cols[0]
-                # Determine if we should minimize or maximize
-                metric = self._get_config_value(lambda: self.config.optimization.metric, 'KGE').upper()
-                minimize_metrics = {'RMSE', 'MAE', 'BIAS', 'MSE', 'MARE', 'PBIAS', 'NRMSE'}
-                if metric in minimize_metrics:
-                    best_idx = results_df[score_col].idxmin()
-                else:
-                    best_idx = results_df[score_col].idxmax()
+            best_idx = self._best_row_index(results_df)
+            if best_idx is not None:
                 best_iteration = results_df.loc[cast(Any, best_idx)].to_dict()
             else:
                 # Fall back to last row if no score column found

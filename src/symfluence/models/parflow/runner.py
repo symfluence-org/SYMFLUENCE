@@ -18,9 +18,10 @@ from pathlib import Path
 from typing import Optional
 
 from symfluence.core.exceptions import ModelExecutionError, symfluence_error_handler
+from symfluence.core.modeling.base.base_runner import BaseModelRunner
 from symfluence.core.mpi_utils import find_mpirun
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.models.base.base_runner import BaseModelRunner
 
 logger = logging.getLogger(__name__)
 
@@ -61,16 +62,10 @@ class ParFlowRunner(BaseModelRunner):
         )
 
     def _get_timeout(self) -> int:
-        return self._get_config_value(
-            lambda: self.config.model.parflow.timeout,
-            default=3600,
-        )
+        return self._get_config_value(lambda: self.config.model.parflow.timeout, dict_key='PARFLOW_TIMEOUT')
 
     def _get_num_procs(self) -> int:
-        return self._get_config_value(
-            lambda: self.config.model.parflow.num_procs,
-            default=1,
-        )
+        return self._get_config_value(lambda: self.config.model.parflow.num_procs, dict_key='PARFLOW_NUM_PROCS')
 
     def _get_parflow_dir(self) -> Optional[str]:
         """Get PARFLOW_DIR for environment variable."""
@@ -127,10 +122,7 @@ class ParFlowRunner(BaseModelRunner):
         ):
             # Setup output directory
             if sim_dir is None:
-                self.output_dir = (
-                    self.project_dir / "simulations"
-                    / self.config.domain.experiment_id / "PARFLOW"
-                )
+                self.output_dir = self.get_simulation_dir('PARFLOW', self.config.domain.experiment_id)
             else:
                 self.output_dir = sim_dir
 
@@ -171,7 +163,7 @@ class ParFlowRunner(BaseModelRunner):
 
             timeout = self._get_timeout()
 
-            result = subprocess.run(
+            result = run_subprocess(
                 cmd,
                 cwd=str(self.output_dir),
                 env=env,
@@ -181,27 +173,15 @@ class ParFlowRunner(BaseModelRunner):
                 timeout=timeout,
             )
 
-            if result.stdout:
-                logger.debug(f"ParFlow stdout: {result.stdout[-2000:]}")
-            if result.stderr:
-                logger.debug(f"ParFlow stderr: {result.stderr[-2000:]}")
+            stdout_log = self.write_stdout_sidecar(
+                'parflow', result.stdout, result.stderr
+            )
 
             if result.returncode != 0:
-                logger.error(f"ParFlow execution returned code {result.returncode}")
                 logger.error(
-                    f"stderr: {result.stderr[-2000:] if result.stderr else 'none'}"
+                    f"ParFlow failed (exit {result.returncode}); "
+                    f"full output: {stdout_log or '(sidecar unavailable)'}"
                 )
-                # Check for ParFlow log file
-                log_file = self.output_dir / f"{runname}.out.log"
-                if log_file.exists():
-                    log_content = log_file.read_text()
-                    error_lines = [
-                        ln for ln in log_content.splitlines()
-                        if 'error' in ln.lower() or 'failed' in ln.lower()
-                    ]
-                    if error_lines:
-                        logger.error(f"ParFlow log errors: {error_lines[-5:]}")
-
                 raise ModelExecutionError(
                     f"ParFlow execution failed with return code {result.returncode}"
                 )

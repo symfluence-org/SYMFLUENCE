@@ -26,8 +26,9 @@ from pathlib import Path
 from typing import Optional
 
 from symfluence.core.exceptions import ModelExecutionError, symfluence_error_handler
+from symfluence.core.modeling.base.base_runner import BaseModelRunner
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.models.base.base_runner import BaseModelRunner
 
 logger = logging.getLogger(__name__)
 
@@ -76,10 +77,7 @@ class PIHMRunner(BaseModelRunner):
         )
 
     def _get_timeout(self) -> int:
-        return self._get_config_value(
-            lambda: self.config.model.pihm.timeout,
-            default=3600,
-        )
+        return self._get_config_value(lambda: self.config.model.pihm.timeout, dict_key='PIHM_TIMEOUT')
 
     def run_pihm(self, sim_dir: Optional[Path] = None, **kwargs) -> Optional[Path]:
         """
@@ -105,10 +103,7 @@ class PIHMRunner(BaseModelRunner):
             error_type=ModelExecutionError,
         ):
             if sim_dir is None:
-                self.output_dir = (
-                    self.project_dir / "simulations"
-                    / self.config.domain.experiment_id / "PIHM"
-                )
+                self.output_dir = self.get_simulation_dir('PIHM', self.config.domain.experiment_id)
             else:
                 self.output_dir = sim_dir
 
@@ -132,7 +127,7 @@ class PIHMRunner(BaseModelRunner):
             env = os.environ.copy()
             timeout = self._get_timeout()
 
-            result = subprocess.run(
+            result = run_subprocess(
                 cmd,
                 cwd=str(self.output_dir),
                 env=env,

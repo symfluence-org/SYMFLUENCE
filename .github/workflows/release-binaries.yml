@@ -5,9 +5,12 @@ on:
   push:
     tags:
       - 'v[0-9]*'
-  # Weekly rebuild to keep binaries fresh (Sundays at 04:00 UTC)
-  schedule:
-    - cron: '0 4 * * 0'
+  # No scheduled trigger. A weekly cron used to rebuild and re-upload the
+  # latest release's assets, so one release could ship different upstream
+  # model code from week to week. Upstream sources are now pinned to exact
+  # commits (src/symfluence/cli/binary_pins.json); a release's binaries change
+  # only through a tag or an explicit dispatch naming one. Pin drift is
+  # reported by CI (scripts/update_binary_pins.py --check).
   workflow_dispatch:
     inputs:
       tag:
@@ -24,11 +27,31 @@ concurrency:
   cancel-in-progress: false  # Don't cancel releases
 
 permissions:
-  contents: write  # Required for creating/updating releases
+  contents: read
 
 jobs:
+  # Release branch gate. publish-npm and test-npm-install hang off
+  # build-and-release, so gating it gates the publishing path too.
+  # workflow_dispatch runs are allowed through unchanged.
+  gate:
+    name: Verify release branch
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      allowed: ${{ steps.verify.outputs.allowed }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Verify release branch
+        id: verify
+        uses: ./.github/actions/verify-release-branch
+
   build-and-release:
     name: Build & Release (${{ matrix.platform }})
+    needs: gate
+    if: needs.gate.outputs.allowed == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -55,7 +78,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Empty for macOS/Windows rows -> the job runs directly on the host runner.
     container: ${{ matrix.container || '' }}
-    timeout-minutes: 120
+    # Raised from 120: the Windows job now also builds netCDF-C from source
+    # (~10 min, dominated by CMake's feature probes) before building the models.
+    timeout-minutes: 150
+    permissions:
+      contents: write  # Required for creating/updating releases
 
     env:
       SYMFLUENCE_CODE: ${{ github.workspace }}
@@ -78,6 +105,15 @@ jobs:
           # python:3.11-slim-bullseye already provides Python 3.11 built against
           # glibc 2.31, so we only need the OS build toolchain + the utilities
           # later steps rely on (git/sudo/file/...).
+          # Debian 11 (bullseye) has left deb.debian.org: since Sep 2026 its
+          # security index still lists packages whose .debs are gone (404). Point apt
+          # at archive.debian.org, which carries the complete suites.
+          if grep -q '^VERSION_CODENAME=bullseye' /etc/os-release; then
+            for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+              [ -f "$f" ] && sed -i -e 's#https\?://deb\.debian\.org#http://archive.debian.org#g' \
+                                    -e 's#https\?://security\.debian\.org#http://archive.debian.org#g' "$f"
+            done
+          fi
           # Retry transient mirror hiccups ("Connection reset by peer") instead
           # of failing the whole job on a single dropped .deb.
           apt-get -o Acquire::Retries=5 update
@@ -86,7 +122,7 @@ jobs:
           git config --global --add safe.directory '*'
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
           fetch-depth: 0
@@ -108,7 +144,7 @@ jobs:
       # (setup-python's binary needs a newer glibc than the container has).
       - name: Set up Python
         if: matrix.container == ''
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -129,13 +165,28 @@ jobs:
       # ========================================================================
       - name: Validate version synchronization
         run: |
-          echo "Checking that pyproject.toml and tools/npm/package.json versions match..."
+          echo "Checking that pyproject.toml and npm/package.json versions match..."
           chmod +x scripts/check_version_sync.sh
           ./scripts/check_version_sync.sh
 
       # ========================================================================
       # Linux System Dependencies
       # ========================================================================
+      # Deliberately NOT mirroring the Windows "netCDF without S3" rebuild here.
+      # Two reasons, in order of weight:
+      #   1. The teardown deadlock is a Windows-only failure mode. It needs
+      #      ExitProcess semantics: RtlExitUserProcess terminates every thread
+      #      but the caller's, THEN runs DLL_PROCESS_DETACH, so netCDF's
+      #      Aws::ShutdownAPI hook waits on threads that no longer exist. POSIX
+      #      exit() has no equivalent step.
+      #   2. There is nothing to remove: Debian's libnetcdf-dev is already built
+      #      without the AWS SDK (`libnetcdf.settings` reports "S3 Support: no",
+      #      and libnetcdf.so links no libaws*), on both the bullseye build
+      #      container and the Ubuntu hosts that consume the artifact. Debian
+      #      does not package aws-sdk-cpp.
+      # Rebuilding netCDF on Linux would therefore add build time and risk while
+      # removing no functionality that is present — and disabling S3 where it IS
+      # present would silently drop remote-object access someone may rely on.
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
         env:
@@ -200,7 +251,7 @@ jobs:
       # ========================================================================
       - name: Set up Miniconda (Windows)
         if: runner.os == 'Windows'
-        uses: conda-incubator/setup-miniconda@v3
+        uses: conda-incubator/setup-miniconda@fc2d68f6413eb2d87b895e92f8584b5b94a10167 # v3
         with:
           auto-update-conda: false
           channels: conda-forge
@@ -235,6 +286,7 @@ jobs:
             mingw-w64-x86_64-netcdf-fortran
             mingw-w64-x86_64-hdf5
             mingw-w64-x86_64-openblas
+            mingw-w64-x86_64-openlibm
             mingw-w64-x86_64-gdal
             mingw-w64-x86_64-proj
             mingw-w64-x86_64-geos
@@ -249,6 +301,11 @@ jobs:
             if [ "$_try" = 5 ]; then echo "pacman failed after 5 attempts" >&2; exit 1; fi
             echo "retrying after mirror failure..."; sleep 15
           done
+          # Hand the installed netCDF-C version to the no-S3 rebuild below. That
+          # step runs in Git Bash, where this MSYS2 pacman is not reachable.
+          NC_VER="$(pacman -Q mingw-w64-x86_64-netcdf | awk '{print $2}' | cut -d- -f1)"
+          [ -n "$NC_VER" ] || { echo "could not read mingw-w64-x86_64-netcdf version" >&2; exit 1; }
+          echo "NETCDF_VERSION=$NC_VER" >> $GITHUB_ENV
 
           # pip still needed for the Python-packaged tools (troute, ngen helpers)
           conda install -y pip numpy
@@ -269,9 +326,42 @@ jobs:
           echo "SYMFLUENCE_NO_VENV=true" >> $GITHUB_ENV
           echo "SYMFLUENCE_PYTHON=python" >> $GITHUB_ENV
 
+      # ── netCDF without the AWS S3 SDK (Windows) ──────────────────────────
+      # MSYS2's stock mingw-w64-x86_64-netcdf enables the aws-sdk-cpp S3 driver.
+      # netCDF's DLL_PROCESS_DETACH hook then calls Aws::ShutdownAPI, which waits
+      # on a condition variable for AWS CRT worker threads that RtlExitUserProcess
+      # has already killed — so it blocks forever. The model gets a valid exit
+      # code but its last thread never finishes, the process object never
+      # signals (GetExitCodeProcess succeeds while WaitForSingleObject hangs),
+      # and the unkillable zombie keeps holding its output NetCDF handles. Every
+      # SUMMA/FUSE run on native Windows left one behind; they accumulated past
+      # 70 and broke subsequent calibration evaluations.
+      #
+      # Approach: keep installing the stock package (netcdf-fortran, the headers,
+      # nc-config and the .cmake/.pc files must stay consistent, and the package
+      # pulls in every optional filter backend), then rebuild ONLY netCDF-C at
+      # the same version with -DNETCDF_ENABLE_S3=OFF -DNETCDF_ENABLE_S3_AWS=OFF
+      # and install it over the prefix. Byte-range (curl-only) support stays on.
+      # The script proves the result is a drop-in before the job continues: it
+      # diffs the export table against the stock DLL (only NC_s3sdk*/
+      # NCZ_s3finalize may disappear) and checks that every symbol
+      # libnetcdff-7.dll imports is still exported, so no model needs relinking.
+      # Everything the bundler later copies out of mingw64/bin is then S3-free.
+      - name: Rebuild netCDF without AWS S3 (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          set -e
+          chmod +x ./scripts/build_netcdf_no_s3_mingw.sh
+          # The prefix is left to the script's default (C:/msys64/mingw64)
+          # rather than passed as a command prefix: a `VAR=x script` assignment
+          # is silently dropped when the caller and the script's interpreter
+          # come from different msys2 runtimes, and a dropped prefix here would
+          # be indistinguishable from success.
+          ./scripts/build_netcdf_no_s3_mingw.sh "${RUNNER_TEMP}/netcdf-noS3"
+
       - name: Install MS-MPI (Windows)
         if: runner.os == 'Windows'
-        uses: mpi4py/setup-mpi@v1
+        uses: mpi4py/setup-mpi@3417e34f1394a16723d7913c236642c24e95fd5a # v1
         with:
           mpi: msmpi
 
@@ -357,9 +447,20 @@ jobs:
               continue
             fi
             echo "::group::Installing $tool"
+            # RHESSys must ship patched. `--paper-repro` forces --patched
+            # because the paper's runs use the SYMFLUENCE subsurface-GW
+            # pathway, and binary_commands.py records why: "an unpatched
+            # binary silently caps calibration." This loop did not pass the
+            # flag, so released/npm RHESSys was NOT the paper's binary — it
+            # scores KGE ~0.15 against ~0.85, with nothing failing to say so.
+            # Keep this list in step with the --paper-repro behaviour.
+            EXTRA_INSTALL_FLAGS=""
+            case "$tool" in
+              rhessys) EXTRA_INSTALL_FLAGS="--patched" ;;
+            esac
             # Non-fatal, but emit a ::warning:: so a build that stops producing a
             # tool shows up in the job summary instead of being buried in the log.
-            "$PYTHON_CMD" -m symfluence binary install "$tool" \
+            "$PYTHON_CMD" -m symfluence binary install "$tool" $EXTRA_INSTALL_FLAGS \
               || echo "::warning::Optional model '$tool' failed to build on ${{ matrix.platform }} (non-fatal — not shipped this release)"
             echo "::endgroup::"
           done
@@ -487,6 +588,34 @@ jobs:
 
           echo "Relocatability test complete"
 
+      # Re-run the import-closure check against the EXTRACTED TARBALL rather than
+      # the staging tree, so what is actually shipped is what gets verified. This
+      # is a static check on every packaged PE image (not just the two probed
+      # above) because a missing DLL on Windows produces no output at all —
+      # running the binary is not a reliable detector.
+      - name: Verify packaged DLL closure (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          set -e
+          TEST_DIR="${RUNNER_TEMP:-/tmp}/symfluence-test"
+          chmod +x ./scripts/check_windows_dll_closure.sh
+          ./scripts/check_windows_dll_closure.sh \
+            "$TEST_DIR/symfluence-tools/bin" \
+            "$TEST_DIR/symfluence-tools/lib"
+
+          # Record the netCDF build that actually shipped. S3 must be off or the
+          # deadlock at process teardown is back.
+          if [ -f "$TEST_DIR/symfluence-tools/bin/libnetcdf.dll" ]; then
+            AWS=$(/c/msys64/mingw64/bin/objdump.exe -p \
+              "$TEST_DIR/symfluence-tools/bin/libnetcdf.dll" \
+              | grep -ci 'DLL Name: libaws' || true)
+            echo "packaged libnetcdf.dll AWS SDK imports: $AWS"
+            if [ "$AWS" != "0" ]; then
+              echo "::error::Packaged libnetcdf.dll still links the AWS S3 SDK — model processes will deadlock at exit on Windows"
+              exit 1
+            fi
+          fi
+
       # ========================================================================
       # Upload to GitHub Release
       # ========================================================================
@@ -504,12 +633,12 @@ jobs:
       # A manual workflow_dispatch without an explicit tag input resolves the tag
       # via `git describe`, which points at the latest release (e.g. v0.9.0).
       # Uploading branch-built binaries there would clobber the real release
-      # assets, so only upload for tag pushes, scheduled rebuilds, or a dispatch
+      # assets, so only upload for tag pushes or a dispatch
       # that explicitly names a tag. Dispatch-without-tag still builds + tests
       # (and keeps the backup workflow artifact) but uploads nothing.
       - name: Upload to Release
         if: steps.resolve-tag.outputs.tag != '' && (github.event_name != 'workflow_dispatch' || github.event.inputs.tag != '')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ steps.resolve-tag.outputs.tag }}
           files: |
@@ -522,7 +651,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload artifacts (backup)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: symfluence-tools-${{ matrix.platform }}
           path: |
@@ -543,10 +672,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20'
           registry-url: 'https://registry.npmjs.org'
@@ -622,9 +751,6 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
-      - name: Skip npm publish (scheduled rebuild)
-        if: github.event_name == 'schedule'
-        run: echo "Scheduled rebuild — skipping npm publish (binaries updated on GitHub Release only)"
 
   # ===========================================================================
   # Test npm Installation
@@ -648,8 +774,13 @@ jobs:
     timeout-minutes: 15
 
     steps:
+      # Needed for scripts/check_windows_dll_closure.sh below — this job
+      # otherwise only consumes the published npm package.
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20'
 
@@ -755,6 +886,22 @@ jobs:
             echo "$MISSING_REQUIRED required binaries missing"
             exit 1
           fi
+
+      # The published Windows package must be self-contained: a tool that is
+      # missing one imported DLL exits with 0xC0000135 before main() and prints
+      # nothing, which the calibration framework records as a -9999 score rather
+      # than a failure. Check the import closure statically on what npm shipped.
+      - name: Verify npm-installed DLL closure (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          set -e
+          # objdump comes from the MSYS2 toolchain preinstalled on the Windows
+          # runners. If it is ever absent the script degrades to a warning
+          # rather than a false failure.
+          export PATH="/c/msys64/mingw64/bin:$PATH"
+          BIN_DIR=$(symfluence path)
+          chmod +x ./scripts/check_windows_dll_closure.sh
+          ./scripts/check_windows_dll_closure.sh "$BIN_DIR" "$BIN_DIR/../lib"
 
       - name: Test binary execution
         run: |

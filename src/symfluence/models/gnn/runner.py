@@ -15,15 +15,21 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
-import torch
-import torch.nn as nn
-import torch.optim as optim
+
+from symfluence.core.exceptions import OptionalDependencyError
+
+try:
+    import torch
+    import torch.nn as nn
+    import torch.optim as optim
+except ImportError as _err:
+    raise OptionalDependencyError("The GNN model", "ml", dependency="torch") from _err
 
 from symfluence.core.exceptions import ModelExecutionError, symfluence_error_handler
+from symfluence.core.modeling.base import BaseModelRunner
+from symfluence.core.modeling.execution import SpatialOrchestrator
 from symfluence.core.registries import R
 
-from ..base import BaseModelRunner
-from ..execution import SpatialOrchestrator
 from .model import GNNModel
 from .postprocessor import GNNPostProcessor
 from .preprocessor import GNNPreProcessor
@@ -267,6 +273,13 @@ class GNNRunner(BaseModelRunner, SpatialOrchestrator):  # type: ignore[misc]
                 outlet_hru_ids=self.outlet_hru_ids
             )
             self.logger.info(f"Results saved to {output_file}")
+
+            # Self-training: score the run and write the standard
+            # final_evaluation.json/best_params.json without a calibrate step.
+            from symfluence.core.calibration.optimizers.final_evaluation.self_training import (
+                persist_run_evaluation,
+            )
+            persist_run_evaluation(self, 'GNN')
 
     def _create_model_instance(self, input_size, hidden_size, gnn_output_size, adjacency_matrix):
         """Create the GNN model instance."""

@@ -14,8 +14,9 @@ from typing import Dict, List, Optional
 
 import pandas as pd
 
+from symfluence.core.modeling.base import BaseModelRunner
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.models.base import BaseModelRunner
 
 
 @R.runners.add('RHESSys')
@@ -65,10 +66,9 @@ class RHESSysRunner(BaseModelRunner):
     def _binary_supports_subsurfacegw(self) -> bool:
         """Check if the RHESSys binary was built with SYMFLUENCE patches."""
         try:
-            import subprocess
             # Run with a deliberately invalid worldfile — the binary will fail,
             # but if it chokes on '-subsurfacegw' specifically, it's unpatched.
-            result = subprocess.run(
+            result = run_subprocess(
                 [str(self.rhessys_exe), '-subsurfacegw', '-w', '/dev/null'],
                 capture_output=True, text=True, timeout=5,
             )
@@ -130,7 +130,7 @@ class RHESSysRunner(BaseModelRunner):
         # Grow mode (Farquhar photosynthesis)
         use_grow_mode = self._get_config_value(
             lambda: self.config.model.rhessys.use_grow_mode,
-            default=True,
+            dict_key='RHESSYS_USE_GROW_MODE',
         )
         if use_grow_mode:
             cmd.extend(["-g"])
@@ -163,10 +163,7 @@ class RHESSysRunner(BaseModelRunner):
             cmd.extend(["-r", str(routing_file)])
 
         # Subgrid variability
-        std_scale = self._get_config_value(
-            lambda: self.config.model.rhessys.std_scale,
-            default=1.0,
-        )
+        std_scale = self._get_config_value(lambda: self.config.model.rhessys.std_scale, dict_key='RHESSYS_STD_SCALE')
         if std_scale > 0:
             cmd.extend(["-stdev", str(std_scale)])
 
@@ -177,7 +174,7 @@ class RHESSysRunner(BaseModelRunner):
         # Without the patch, RHESSys rejects the unknown flag and exits rc=1.
         use_subsurface_gw = self._get_config_value(
             lambda: self.config.model.rhessys.use_subsurface_gw,
-            default=True,
+            dict_key='RHESSYS_USE_SUBSURFACE_GW',
         )
         if use_subsurface_gw and self._binary_supports_subsurfacegw():
             cmd.extend(["-subsurfacegw"])

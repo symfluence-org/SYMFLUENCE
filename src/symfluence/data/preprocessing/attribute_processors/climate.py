@@ -14,7 +14,9 @@ Handles climate data processing including:
 from __future__ import annotations
 
 import os
-import pickle  # nosec B403 - used for trusted local cache files
+
+# Security rationale: used for trusted local cache files
+import pickle  # nosec B403
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -76,7 +78,8 @@ class ClimateProcessor(BaseAttributeProcessor):
             self.logger.info("Loading cached raw climate results")
             try:
                 with open(cache_file, 'rb') as f:
-                    return pickle.load(f)  # nosec B301 - loading trusted local cache files
+                    # Security rationale: loading trusted local cache files
+                    return pickle.load(f)  # nosec B301
             except (OSError, ValueError, TypeError, RuntimeError, KeyError, AttributeError, ImportError, LookupError) as e:
                 self.logger.warning(f"Error loading cache: {e}")
 
@@ -95,7 +98,10 @@ class ClimateProcessor(BaseAttributeProcessor):
 
         is_lumped = self._is_lumped()
         catchment = None if is_lumped else gpd.read_file(self.catchment_path)
-        hru_id_field = self._get_config_value(lambda: self.config.paths.catchment_hruid, default='HRU_ID', dict_key='CATCHMENT_SHP_HRUID') if not is_lumped else None
+        hru_id_field = self._get_config_value(
+            lambda: self.config.paths.catchment_hruid,
+            dict_key='CATCHMENT_SHP_HRUID',
+        ) if not is_lumped else None
 
         # Process each climate variable
         for var, var_info in raw_variables.items():
@@ -311,7 +317,8 @@ class ClimateProcessor(BaseAttributeProcessor):
             self.logger.info("Loading cached derived climate results")
             try:
                 with open(cache_file, 'rb') as f:
-                    return pickle.load(f)  # nosec B301 - loading trusted local cache files
+                    # Security rationale: loading trusted local cache files
+                    return pickle.load(f)  # nosec B301
             except (OSError, ValueError, TypeError, RuntimeError, KeyError, AttributeError, ImportError, LookupError) as e:
                 self.logger.warning(f"Error loading cache: {e}")
 
@@ -371,7 +378,10 @@ class ClimateProcessor(BaseAttributeProcessor):
 
         is_lumped = self._is_lumped()
         catchment = None if is_lumped else gpd.read_file(self.catchment_path)
-        hru_id_field = self._get_config_value(lambda: self.config.paths.catchment_hruid, default='HRU_ID', dict_key='CATCHMENT_SHP_HRUID') if not is_lumped else None
+        hru_id_field = self._get_config_value(
+            lambda: self.config.paths.catchment_hruid,
+            dict_key='CATCHMENT_SHP_HRUID',
+        ) if not is_lumped else None
 
         # Process each derived product
         for product in derived_products:

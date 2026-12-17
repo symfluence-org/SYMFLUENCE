@@ -13,9 +13,11 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from symfluence.core.calibration.optimizers.base_model_optimizer import BaseModelOptimizer
 from symfluence.core.file_utils import copy_file
+from symfluence.core.mixins.config import resolve_config_value
+from symfluence.core.path_resolver import resolve_install_dir
 from symfluence.core.registries import R
-from symfluence.optimization.optimizers.base_model_optimizer import BaseModelOptimizer
 
 from .parameter_manager import FUSEParameterManager  # noqa: F401 - trigger param manager registration
 from .worker import FUSEWorker  # noqa: F401 - trigger worker registration
@@ -57,21 +59,21 @@ class FUSEModelOptimizer(BaseModelOptimizer):
         """
         # Initialize FUSE-specific paths before super().__init__
         # because parent calls _setup_parallel_dirs()
-        # Note: These use raw dict access because super().__init__ hasn't run yet
-        # and _get_config_value() isn't available. After super().__init__(), use typed access.
-        exp_id = config.get('EXPERIMENT_ID') if isinstance(config, dict) else config.domain.experiment_id
+        # Note: super().__init__ hasn't run yet, so _get_config_value() isn't
+        # available; resolve_config_value works for both typed and dict configs.
+        exp_id = resolve_config_value(config, lambda: config.domain.experiment_id, None, 'EXPERIMENT_ID')
         data_dir_str = config.get('SYMFLUENCE_DATA_DIR') if isinstance(config, dict) else config.system.data_dir
-        domain_name_str = config.get('DOMAIN_NAME') if isinstance(config, dict) else config.domain.name
+        domain_name_str = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
         self.data_dir = Path(data_dir_str)
         self.domain_name = domain_name_str
         self.project_dir = self.data_dir / f"domain_{self.domain_name}"
 
-        self.fuse_sim_dir = self.project_dir / 'simulations' / exp_id / 'FUSE'
+        self.fuse_sim_dir = self.get_simulation_dir('FUSE', exp_id)
         self.fuse_setup_dir = self.project_dir / 'settings' / 'FUSE'
         self.fuse_exe_path = self._get_fuse_executable_path_pre_init(config)
         # Use 'or' to treat None as "not set" and fallback to exp_id; hash long IDs.
         from symfluence.models.fuse.calibration.file_manager import resolve_fuse_id
-        fuse_file_id = config.get('FUSE_FILE_ID') if isinstance(config, dict) else (config.model.fuse.file_id if config.model and config.model.fuse else None)
+        fuse_file_id = resolve_config_value(config, lambda: config.model.fuse.file_id, None, 'FUSE_FILE_ID')
         self.fuse_id = resolve_fuse_id({'FUSE_FILE_ID': fuse_file_id, 'EXPERIMENT_ID': exp_id})
 
         super().__init__(config, logger, optimization_settings_dir, reporting_manager=reporting_manager)
@@ -83,13 +85,12 @@ class FUSEModelOptimizer(BaseModelOptimizer):
 
     def _get_fuse_executable_path_pre_init(self, config) -> Path:
         """Helper to get FUSE executable path before full initialization."""
-        if isinstance(config, dict):
-            fuse_install = config.get('FUSE_INSTALL_PATH', 'default')
-        else:
-            fuse_install = config.model.fuse.install_path if config.model and config.model.fuse else 'default'
-        if fuse_install == 'default':
-            return self.data_dir / 'installs' / 'fuse' / 'bin' / 'fuse.exe'
-        return Path(fuse_install) / 'fuse.exe'
+        fuse_install = resolve_config_value(
+            config,
+            lambda: config.model.fuse.install_path,
+            dict_key='FUSE_INSTALL_PATH',
+        )
+        return resolve_install_dir(fuse_install, self.data_dir, 'installs/fuse/bin') / 'fuse.exe'
 
     def _get_model_name(self) -> str:
         """Return model name."""
@@ -148,15 +149,14 @@ class FUSEModelOptimizer(BaseModelOptimizer):
             # Get parameters to calibrate from config
             fuse_params_str = self._get_config_value(
                 lambda: self.config.model.fuse.params_to_calibrate,
-                default='',
-                dict_key='SETTINGS_FUSE_PARAMS_TO_CALIBRATE'
+                dict_key='SETTINGS_FUSE_PARAMS_TO_CALIBRATE',
             )
             if not fuse_params_str or fuse_params_str == 'default':
                 fuse_params_str = 'MAXWATR_1,MAXWATR_2,BASERTE,QB_POWR,TIMEDELAY,PERCRTE,FRACTEN,RTFRAC1,MBASE,MFMAX,MFMIN,PXTEMP,LAPSE'
             fuse_params = [p.strip() for p in fuse_params_str.split(',') if p.strip()]
 
             # Get parameter bounds from config or use defaults
-            from symfluence.optimization.core.parameter_bounds_registry import get_fuse_bounds
+            from symfluence.core.calibration.parameters.parameter_bounds_registry import get_fuse_bounds
             bounds = get_fuse_bounds()
 
             # Override with config bounds if specified (preserve transform metadata)
@@ -230,7 +230,7 @@ class FUSEModelOptimizer(BaseModelOptimizer):
         Returns:
             Dictionary with N_BANDS, Z_FORCING, Z_MIDxx, AFxx parameters
         """
-        import xarray as xr
+        from ..elevation_band_manager import read_band_parameters
 
         params: Dict[str, float] = {}
 
@@ -248,41 +248,21 @@ class FUSEModelOptimizer(BaseModelOptimizer):
                 params['AF01'] = 1.0
                 return params
 
-            with xr.open_dataset(elev_bands_file) as ds:
-                # Get number of bands
-                if 'elevation_band' in ds.dims:
-                    n_bands = ds.sizes['elevation_band']
-                else:
-                    n_bands = 1
-                params['N_BANDS'] = float(n_bands)
+            bands = read_band_parameters(elev_bands_file)
+            params['N_BANDS'] = float(bands['n_bands'])
+            for i, (elev, af) in enumerate(zip(bands['mean_elev'], bands['area_frac'])):
+                params[f'Z_MID{i+1:02d}'] = float(elev)
+                params[f'AF{i+1:02d}'] = float(af)
 
-                # Get mean elevations and area fractions for each band
-                if 'mean_elev' in ds:
-                    mean_elevs = ds['mean_elev'].values.flatten()
-                    for i, elev in enumerate(mean_elevs[:n_bands]):
-                        params[f'Z_MID{i+1:02d}'] = float(elev)
-
-                if 'area_frac' in ds:
-                    area_fracs = ds['area_frac'].values.flatten()
-                    for i, af in enumerate(area_fracs[:n_bands]):
-                        params[f'AF{i+1:02d}'] = float(af)
-
-                # Z_FORCING: elevation of forcing data
-                # This can be set from config or default to catchment elevation
-                # (same as Z_MID01 = no lapse correction) or use ERA5 orography
-                z_forcing = self._get_config_value(
-                    lambda: self.config.model.fuse.forcing_elevation if self.config.model and self.config.model.fuse else None,
-                    default=None,
-                    dict_key='FUSE_FORCING_ELEVATION'
-                )
-                if z_forcing is not None:
-                    params['Z_FORCING'] = float(z_forcing)
-                elif 'Z_MID01' in params:
-                    # Default: same as catchment elevation (no lapse correction)
-                    # User should set FUSE_FORCING_ELEVATION for proper lapse rate
-                    params['Z_FORCING'] = params['Z_MID01']
-                else:
-                    params['Z_FORCING'] = 1000.0
+            # Z_FORCING: elevation the forcing represents. From config when set
+            # (e.g. reanalysis orography); otherwise the area-weighted mean
+            # elevation of the bands, as the runner uses -- basin-averaged
+            # forcing sits at the mean elevation, not at the lowest band.
+            z_forcing = self._get_config_value(
+                lambda: self.config.model.fuse.forcing_elevation if self.config.model and self.config.model.fuse else None,
+                default=None,
+            )
+            params['Z_FORCING'] = float(z_forcing) if z_forcing is not None else bands['z_forcing']
 
             self.logger.info(f"Read elevation band params: N_BANDS={params.get('N_BANDS')}, "
                            f"Z_FORCING={params.get('Z_FORCING'):.0f}, Z_MID01={params.get('Z_MID01', 'N/A')}")
@@ -544,7 +524,10 @@ class FUSEModelOptimizer(BaseModelOptimizer):
             True if mizuRoute routing should be used
         """
         # Check FUSE routing integration setting
-        routing_integration = self._get_config_value(lambda: self.config.model.fuse.routing_integration, default='none', dict_key='FUSE_ROUTING_INTEGRATION')
+        routing_integration = self._get_config_value(
+            lambda: self.config.model.fuse.routing_integration,
+            dict_key='FUSE_ROUTING_INTEGRATION',
+        )
 
         # If 'default', inherit from ROUTING_MODEL
         if routing_integration == 'default':
@@ -555,13 +538,22 @@ class FUSEModelOptimizer(BaseModelOptimizer):
             return False
 
         # Check calibration variable (only streamflow calibration uses routing)
-        calibration_var = self._get_config_value(lambda: self.config.optimization.calibration_variable, default='streamflow', dict_key='CALIBRATION_VARIABLE')
+        calibration_var = self._get_config_value(
+            lambda: self.config.optimization.calibration_variable,
+            dict_key='CALIBRATION_VARIABLE',
+        )
         if calibration_var != 'streamflow':
             return False
 
         # Check spatial mode and routing delineation
-        spatial_mode = self._get_config_value(lambda: self.config.model.fuse.spatial_mode, default='lumped', dict_key='FUSE_SPATIAL_MODE')
-        routing_delineation = self._get_config_value(lambda: self.config.domain.delineation.routing, default='lumped', dict_key='ROUTING_DELINEATION')
+        spatial_mode = self._get_config_value(
+            lambda: self.config.model.fuse.spatial_mode,
+            dict_key='FUSE_SPATIAL_MODE',
+        )
+        routing_delineation = self._get_config_value(
+            lambda: self.config.domain.delineation.routing,
+            dict_key='ROUTING_DELINEATION',
+        )
 
         # Distributed or semi-distributed modes need routing
         if spatial_mode in ['semi_distributed', 'distributed']:
@@ -754,7 +746,10 @@ class FUSEModelOptimizer(BaseModelOptimizer):
 
     def _get_final_file_manager_path(self) -> Path:
         """Get path to FUSE file manager."""
-        fuse_fm = self._get_config_value(lambda: self.config.model.fuse.filemanager, default='fm_catch.txt', dict_key='SETTINGS_FUSE_FILEMANAGER')
+        fuse_fm = self._get_config_value(
+            lambda: self.config.model.fuse.filemanager,
+            dict_key='SETTINGS_FUSE_FILEMANAGER',
+        )
         if fuse_fm == 'default':
             fuse_fm = 'fm_catch.txt'
         return self.fuse_setup_dir / fuse_fm
@@ -838,7 +833,10 @@ class FUSEModelOptimizer(BaseModelOptimizer):
         # Transfer SCE-optimized non-calibrated params to para_def.nc before copying
         self._transfer_sce_to_para_def()
 
-        algorithm = self._get_config_value(lambda: self.config.optimization.algorithm, default='optimization', dict_key='ITERATIVE_OPTIMIZATION_ALGORITHM').lower()
+        algorithm = self._get_config_value(
+            lambda: self.config.optimization.algorithm,
+            dict_key='ITERATIVE_OPTIMIZATION_ALGORITHM',
+        ).lower()
         base_dir = self._resolve_sim_base_dir(algorithm)
         self.parallel_dirs = self.setup_parallel_processing(
             base_dir,

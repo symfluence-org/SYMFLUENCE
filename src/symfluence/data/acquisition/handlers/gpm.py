@@ -96,7 +96,7 @@ class GPMIMERGAcquirer(BaseAcquisitionHandler):
 
         # Get product type from config
         product_type = self._get_config_value(
-            lambda: self.config.evaluation.gpm.product,
+            lambda: None,
             default='final',
             dict_key='GPM_PRODUCT'
         )
@@ -131,14 +131,8 @@ class GPMIMERGAcquirer(BaseAcquisitionHandler):
 
         # Setup authenticated session
         session = requests.Session()
-        user, password = self._get_earthdata_credentials()
-        if user and password:
-            session.auth = (user, password)
-        else:
-            raise PermissionError(
-                "Earthdata Login required. Set EARTHDATA_USERNAME/EARTHDATA_PASSWORD "
-                "environment variables or configure ~/.netrc"
-            )
+        # EarthdataAuthError subclasses PermissionError
+        session.auth = self._earthdata_auth().require_credentials("GPM IMERG (GES DISC OPeNDAP)")
 
         # Generate list of dates
         dates = []
@@ -246,7 +240,7 @@ class GPMIMERGAcquirer(BaseAcquisitionHandler):
             session.auth = (user, password)
 
         max_granules = self._get_config_value(
-            lambda: self.config.evaluation.gpm.max_granules,
+            lambda: None,
             default=None,
             dict_key='GPM_MAX_GRANULES'
         )
@@ -288,8 +282,7 @@ class GPMIMERGAcquirer(BaseAcquisitionHandler):
 
                 if out_file.exists() and not self._get_config_value(
                     lambda: self.config.data.force_download,
-                    default=False,
-                    dict_key='FORCE_DOWNLOAD'
+                    dict_key='FORCE_DOWNLOAD',
                 ):
                     downloaded += 1
                     downloaded_files.append(out_file)

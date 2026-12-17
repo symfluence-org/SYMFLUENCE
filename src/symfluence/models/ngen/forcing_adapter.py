@@ -13,8 +13,8 @@ from typing import Callable, Dict, List
 
 import xarray as xr
 
+from symfluence.core.modeling.adapters import ForcingAdapter
 from symfluence.core.registries import R
-from symfluence.models.adapters import ForcingAdapter
 
 
 @R.forcing_adapters.add('NGEN')
@@ -95,7 +95,10 @@ class NGENForcingAdapter(ForcingAdapter):
             Dict of conversion functions
         """
         # Get timestep in seconds
-        timestep_seconds = self._get_config_value(lambda: self.config.forcing.time_step_size, default=3600, dict_key='FORCING_TIME_STEP_SIZE')
+        timestep_seconds = self._get_config_value(
+            lambda: self.config.forcing.time_step_size,
+            dict_key='FORCING_TIME_STEP_SIZE',
+        )
 
         return {
             # Convert rate to accumulated: multiply by timestep

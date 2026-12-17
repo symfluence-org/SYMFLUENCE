@@ -4,22 +4,20 @@
 """Wflow Model Preprocessor."""
 from __future__ import annotations
 
-import math
-from datetime import datetime
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import xarray as xr
 
-from symfluence.core.registries import R
-from symfluence.data.model_ready.forcing_reader import (
+from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
+from symfluence.core.modeling.model_ready.forcing_reader import (
     forcing_timestep_seconds,
     open_canonical_forcing,
 )
-from symfluence.models.base.base_preprocessor import BaseModelPreProcessor
+from symfluence.core.registries import R
 
 
 @R.preprocessors.add("WFLOW")
@@ -51,6 +49,9 @@ class WflowPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         try:
             self.logger.info("Starting Wflow preprocessing...")
             self._create_directory_structure()
+            if self.spatial_mode == "distributed":
+                from .distributed import prepare
+                return prepare(self)
             self._generate_staticmaps()
             self._generate_forcing()
             self._generate_toml_config()
@@ -60,34 +61,20 @@ class WflowPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             self.logger.error(f"Wflow preprocessing failed: {e}")
             import traceback
             self.logger.error(traceback.format_exc())
-            return False
+            raise
 
     def _create_directory_structure(self) -> None:
         for d in [self.settings_dir, self.forcing_out_dir]:
             d.mkdir(parents=True, exist_ok=True)
 
-    def _get_simulation_dates(self) -> Tuple[datetime, datetime]:
-        start_str = self._get_config_value(lambda: self.config.domain.time_start)
-        end_str = self._get_config_value(lambda: self.config.domain.time_end)
-        return pd.to_datetime(start_str).to_pydatetime(), pd.to_datetime(end_str).to_pydatetime()
-
     def _get_catchment_properties(self) -> Dict:
-        try:
-            catchment_path = self.get_catchment_path()
-            if catchment_path.exists():
-                gdf = gpd.read_file(catchment_path)
-                centroid = gdf.geometry.centroid.iloc[0]
-                lon, lat = centroid.x, centroid.y
-                utm_zone = int((lon + 180) / 6) + 1
-                hemisphere = 'north' if lat >= 0 else 'south'
-                utm_crs = f"EPSG:{32600 + utm_zone if hemisphere == 'north' else 32700 + utm_zone}"
-                gdf_proj = gdf.to_crs(utm_crs)
-                area_m2 = gdf_proj.geometry.area.sum()
-                elev = float(gdf.get('elev_mean', [1500])[0]) if 'elev_mean' in gdf.columns else 1500.0
-                return {'lat': lat, 'lon': lon, 'area_m2': area_m2, 'elev': elev}
-        except Exception as e:  # noqa: BLE001
-            self.logger.warning(f"Could not read catchment properties: {e}")
-        return {'lat': 51.17, 'lon': -115.57, 'area_m2': 2.21e9, 'elev': 1500.0}
+        path = self._find_basin_shapefile(required=True)
+        gdf = gpd.read_file(path).to_crs(4326)
+        projected = gdf.to_crs(gdf.estimate_utm_crs())
+        centroid = projected.geometry.union_all().centroid
+        point = gpd.GeoSeries([centroid], crs=projected.crs).to_crs(4326).iloc[0]
+        elev = float(gdf['elev_mean'].mean()) if 'elev_mean' in gdf else 1000.0
+        return dict(lat=point.y, lon=point.x, area_m2=float(projected.area.sum()), elev=elev)
 
     def _generate_staticmaps(self) -> None:
         """Generate Wflow static maps.
@@ -99,7 +86,8 @@ class WflowPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         self.logger.info("Generating Wflow static maps...")
         props = self._get_catchment_properties()
         staticmaps_name = self._get_config_value(
-            lambda: self.config.model.wflow.staticmaps_file, default='wflow_staticmaps.nc',
+            lambda: self.config.model.wflow.staticmaps_file,
+            dict_key='WFLOW_STATICMAPS_FILE',
         )
 
         # 3x3 grid centred on the catchment (dx ~ 0.01 degree ≈ 1 km)
@@ -133,7 +121,7 @@ class WflowPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         # Soil parameters — centre-only, NaN elsewhere
         for name, val in [
-            ('KsatVer', 250.0), ('f', 3.0), ('SoilThickness', 2000.0),
+            ('KsatVer', 250.0), ('f', 0.003), ('SoilThickness', 2000.0),
             ('InfiltCapPath', 50.0), ('RootingDepth', 500.0),
             ('KsatHorFrac', 50.0), ('PathFrac', 0.01),
             ('thetaS', 0.45), ('thetaR', 0.05),
@@ -143,10 +131,7 @@ class WflowPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         # Brooks-Corey exponent needs a layer dimension.
         # Wflow adds an extra sentinel layer internally (maxlayers = n_layers + 1),
         # so the netCDF must have n_layers + 1 layers.
-        soil_layers = self._get_config_value(
-            lambda: self.config.model.wflow.soil_layer_thickness,
-            default=[100, 300, 800],
-        )
+        soil_layers = self._soil_layer_thickness()
         n_layers = len(soil_layers) + 1  # +1 for Wflow sentinel layer
         c_val = 10.0
         c_3d = np.full((n_layers, 3, 3), np.nan, dtype=np.float64)
@@ -190,6 +175,8 @@ class WflowPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         forcing_files = sorted(forcing_path.glob('*.nc'))
         if not forcing_files:
             forcing_files = sorted(forcing_path.glob('**/*.nc'))
+        # Only the forcing remapped onto this run's HRUs (issue #339).
+        forcing_files = self._select_run_forcing(forcing_files)
         if not forcing_files:
             raise FileNotFoundError(
                 f"No basin-averaged forcing (*.nc) found in {forcing_path}. WFLOW "
@@ -260,47 +247,31 @@ class WflowPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
     def _estimate_pet(self, temp_c, times, lat_deg):
         """Estimate PET using configured method (default: Oudin)."""
-        from symfluence.models.mixins.pet_calculator import PETCalculatorMixin
+        from symfluence.core.modeling.mixins.pet_calculator import PETCalculatorMixin
 
-        pet_method = self._get_config_value(
-            lambda: self.config.model.wflow.pet_method,
-            default='oudin', dict_key='WFLOW_PET_METHOD'
-        )
+        pet_method = self._get_config_value(lambda: self.config.model.wflow.pet_method, dict_key='WFLOW_PET_METHOD')
         timestep_hours = self._get_config_value(
-            lambda: self.config.data.forcing_time_step_size,
-            default=3600, dict_key='FORCING_TIME_STEP_SIZE'
+            lambda: self.config.forcing.time_step_size,
+            dict_key='FORCING_TIME_STEP_SIZE',
         )
         if isinstance(timestep_hours, (int, float)) and timestep_hours > 100:
             timestep_hours = timestep_hours / 3600
 
+        doy = np.array([t.timetuple().tm_yday for t in times])
         if pet_method == 'oudin':
-            doy = np.array([t.timetuple().tm_yday for t in times])
             pet_mm_day = PETCalculatorMixin.oudin_pet_numpy(temp_c, doy, lat_deg)
             self.logger.info(f"Oudin PET: annual mean = {pet_mm_day.mean() * 365.25:.0f} mm/yr")
             return pet_mm_day * (timestep_hours / 24.0)
 
+        # Shared Hamon (Lu et al. 2005 form). The private copy that lived here
+        # fed kPa into a formula that takes hPa and returned a tenth of this.
         self.logger.info(f"Using Hamon PET (method={pet_method})")
-        return self._estimate_pet_hamon(temp_c, times, lat_deg)
-
-    def _estimate_pet_hamon(self, temp_c, times, lat_deg):
-        doy = np.array([t.timetuple().tm_yday for t in times])
-        lat_rad = math.radians(lat_deg)
-        decl = 0.4093 * np.sin(2 * np.pi / 365 * doy - 1.405)
-        cos_omega = np.clip(-np.tan(lat_rad) * np.tan(decl), -1, 1)
-        day_length = 24 / np.pi * np.arccos(cos_omega)
-        es = 0.6108 * np.exp(17.27 * temp_c / (temp_c + 237.3))
-        pet_daily = np.maximum(0.1651 * (day_length / 12.0) * es * 216.7 / (temp_c + 273.3), 0.0)
-        timestep_hours = self._get_config_value(
-            lambda: self.config.data.forcing_time_step_size,
-            default=3600, dict_key='FORCING_TIME_STEP_SIZE'
-        )
-        if isinstance(timestep_hours, (int, float)) and timestep_hours > 100:
-            timestep_hours = timestep_hours / 3600
-        return pet_daily * (timestep_hours / 24.0)
+        pet_mm_day = PETCalculatorMixin.hamon_pet_numpy(temp_c, doy, lat_deg)
+        return pet_mm_day * (timestep_hours / 24.0)
 
     def _get_forcing_path(self) -> Path:
         forcing_path = self._get_config_value(
-            lambda: self.config.data.forcing_path, default=None, dict_key='FORCING_PATH'
+            lambda: self.config.paths.forcing_path, default=None, dict_key='FORCING_PATH'
         )
         if forcing_path and forcing_path != 'default':
             return Path(forcing_path)
@@ -308,12 +279,30 @@ class WflowPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         # else legacy forcing/basin_averaged_data) — resolved by the base class.
         return self.forcing_basin_path
 
+    def _soil_layer_thickness(self) -> list:
+        """SBM soil layer thicknesses (mm); one source for staticmaps and TOML."""
+        layers = self._get_config_value(
+            lambda: self.config.model.wflow.soil_layer_thickness,
+            default=[100, 300, 800], dict_key='WFLOW_SOIL_LAYER_THICKNESS',
+        )
+        # Keep integral values as ints so the TOML reads exactly as before.
+        return [int(x) if float(x).is_integer() else float(x) for x in layers]
+
     def _generate_toml_config(self) -> None:
         self.logger.info("Generating Wflow TOML configuration...")
         start_date, end_date = self._get_simulation_dates()
-        config_file = self._get_config_value(lambda: self.config.model.wflow.config_file, default='wflow_sbm.toml')
-        staticmaps_file = self._get_config_value(lambda: self.config.model.wflow.staticmaps_file, default='wflow_staticmaps.nc')
-        _output_file = self._get_config_value(lambda: self.config.model.wflow.output_file, default='output.nc')  # noqa: F841
+        config_file = self._get_config_value(
+            lambda: self.config.model.wflow.config_file,
+            dict_key='WFLOW_CONFIG_FILE',
+        )
+        staticmaps_file = self._get_config_value(
+            lambda: self.config.model.wflow.staticmaps_file,
+            dict_key='WFLOW_STATICMAPS_FILE',
+        )
+        _output_file = self._get_config_value(
+            lambda: self.config.model.wflow.output_file,
+            dict_key='WFLOW_OUTPUT_FILE',
+        )
 
         domain_name = self._get_config_value(lambda: self.config.domain.name, default='', dict_key='DOMAIN_NAME')
         experiment_id = self._get_config_value(lambda: self.config.domain.experiment_id, default='run_1', dict_key='EXPERIMENT_ID')
@@ -321,14 +310,17 @@ class WflowPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         output_dir = Path(data_dir) / f'domain_{domain_name}' / 'simulations' / experiment_id / 'WFLOW'
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        state_dir = str(output_dir / 'states')
+        state_dir = (Path(output_dir) / 'states').as_posix()
         Path(state_dir).mkdir(parents=True, exist_ok=True)
-        timestep = self._get_config_value(lambda: self.config.data.forcing_time_step_size, default=3600, dict_key='FORCING_TIME_STEP_SIZE')
+        timestep = self._get_config_value(
+            lambda: self.config.forcing.time_step_size,
+            dict_key='FORCING_TIME_STEP_SIZE',
+        )
 
         toml_content = f'''# Wflow SBM configuration - generated by SYMFLUENCE
 # Uses Wflow.jl v1.0+ CSDMS standard names
 
-dir_output = "{str(output_dir)}"
+dir_output = "{Path(output_dir).as_posix()}"
 
 [time]
 starttime = {start_date.strftime('%Y-%m-%dT%H:%M:%S')}
@@ -339,8 +331,8 @@ timestepsecs = {timestep}
 loglevel = "info"
 
 [input]
-path_forcing = "{str(self.forcing_out_dir / 'forcing.nc')}"
-path_static = "{str(self.settings_dir / staticmaps_file)}"
+path_forcing = "{(self.forcing_out_dir / 'forcing.nc').as_posix()}"
+path_static = "{(self.settings_dir / staticmaps_file).as_posix()}"
 
 # Basin topology
 basin__local_drain_direction = "wflow_ldd"
@@ -390,7 +382,7 @@ land_surface_water_flow__manning_n_parameter = "N"
 land_surface__slope = "Slope"
 
 [model]
-soil_layer__thickness = [100, 300, 800]
+soil_layer__thickness = {self._soil_layer_thickness()}
 type = "sbm"
 snow__flag = true
 pit__flag = true
@@ -413,12 +405,22 @@ snowpack_liquid_water__depth = "snow_water"
 soil_surface__temperature = "tsoil"
 
 [output.csv]
-path = "{str(output_dir / 'output.csv')}"
+path = "{(Path(output_dir) / 'output.csv').as_posix()}"
 
 [[output.csv.column]]
 header = "Q"
 parameter = "{'soil_surface_water__net_runoff_volume_flux' if self.spatial_mode == 'lumped' else 'river_water__volume_flow_rate'}"
 reducer = "mean"
 '''
+        if self.spatial_mode == 'lumped':
+            # Net runoff is only the land-fraction runoff. The river-fraction
+            # runoff and the lateral subsurface flow also leave the single
+            # cell; lumped_discharge sums the three (see that module).
+            from .lumped_discharge import LUMPED_OUTFLOW_COLUMNS
+            for header, (parameter, _) in LUMPED_OUTFLOW_COLUMNS.items():
+                toml_content += (
+                    f'\n[[output.csv.column]]\nheader = "{header}"\n'
+                    f'parameter = "{parameter}"\nreducer = "mean"\n'
+                )
         (self.settings_dir / config_file).write_text(toml_content)
         self.logger.info(f"Written TOML config to {self.settings_dir / config_file}")

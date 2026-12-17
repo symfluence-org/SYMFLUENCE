@@ -31,7 +31,6 @@ SYMFLUENCE follows a modular, manager-based architecture with clear separation o
    │   ├── domain_manager.py   # Domain operations
    │   └── discretization/     # HRU generation
    ├── models/                  # Model integrations
-   │   ├── model_manager.py    # Model execution coordination
    │   ├── registry.py         # Plugin registration system
    │   └── {model}/            # Model-specific implementations
    ├── optimization/           # Calibration and optimization
@@ -81,7 +80,7 @@ the appropriate base class:
 .. code-block:: python
 
    # src/symfluence/models/mymodel/preprocessor.py
-   from symfluence.models.base import BaseModelPreProcessor
+   from symfluence.core.modeling.base import BaseModelPreProcessor
 
    class MyModelPreProcessor(BaseModelPreProcessor):
 
@@ -552,7 +551,9 @@ SYMFLUENCE follows semantic versioning (MAJOR.MINOR.PATCH):
 
 **Creating a Release**
 
-1. Update version in ``pyproject.toml``
+1. Run ``scripts/bump_version.sh 0.X.0``. The authoritative version is
+   ``src/symfluence/symfluence_version.py``; the script also synchronizes the
+   npm package metadata.
 2. Update CHANGELOG.md
 3. Create release branch: ``git checkout -b release/v0.X.0``
 4. Run full test suite

@@ -37,6 +37,7 @@ import requests
 import xarray as xr
 
 from symfluence.core.registries import R
+from symfluence.data.acquisition.utils import atomic_write
 
 from ..base import BaseAcquisitionHandler
 
@@ -53,7 +54,7 @@ class SMAPAcquirer(BaseAcquisitionHandler):
 
         # Try earthaccess streaming first (most efficient)
         use_streaming = self._get_config_value(
-            lambda: self.config.evaluation.smap.use_streaming,
+            lambda: None,
             default=True,
             dict_key='SMAP_USE_STREAMING'
         )
@@ -80,7 +81,7 @@ class SMAPAcquirer(BaseAcquisitionHandler):
 
         # NSIDC THREDDS NCSS endpoint
         thredds_base = self._get_config_value(lambda: None, default="https://n5eil01u.ecs.nsidc.org/thredds/ncss/grid", dict_key='SMAP_THREDDS_BASE')
-        product = self._get_config_value(lambda: self.config.evaluation.smap.product, default='SMAP_L4_SM_gph_v4', dict_key='SMAP_PRODUCT')
+        product = self._get_config_value(lambda: self.config.evaluation.smap.product, dict_key='SMAP_PRODUCT')
         if isinstance(product, str) and product.upper() == 'SPL4SMGP':
             product = 'SMAP_L4_SM_gph_v4'
 
@@ -123,7 +124,7 @@ class SMAPAcquirer(BaseAcquisitionHandler):
                 candidate_products.append('SMAP_L4_SM_gph_v4')
             candidate_urls = [f"{thredds_base}/{p}/aggregated.ncml" for p in candidate_products]
 
-        # Setup session with Earthdata Auth (check .netrc first, then env vars)
+        # Setup session with Earthdata Auth (config, env, .netrc, earthaccess)
         session = requests.Session()
         user, password = self._get_earthdata_credentials()
         if user and password:
@@ -147,7 +148,7 @@ class SMAPAcquirer(BaseAcquisitionHandler):
 
                 response.raise_for_status()
 
-                with open(out_nc, "wb") as f:
+                with atomic_write(out_nc) as _part, open(_part, 'wb') as f:
                     for chunk in response.iter_content(chunk_size=1024*1024):
                         f.write(chunk)
 
@@ -184,31 +185,17 @@ class SMAPAcquirer(BaseAcquisitionHandler):
 
         self.logger.info("Using earthaccess streaming for efficient cloud access")
 
-        # Authenticate
-        try:
-            earthaccess.login()
-        except (
-            OSError,
-            ValueError,
-            TypeError,
-            RuntimeError,
-            PermissionError,
-            requests.RequestException,
-        ) as e:
-            self.logger.warning(f"earthaccess authentication failed: {e}")
+        # Authenticate (logs a warning on failure)
+        if self._earthdata_auth().earthaccess_login() is None:
             return None
 
         lat_min, lat_max = sorted([self.bbox["lat_min"], self.bbox["lat_max"]])
         lon_min, lon_max = sorted([self.bbox["lon_min"], self.bbox["lon_max"]])
 
         # Get product configuration
-        product = self._get_config_value(
-            lambda: self.config.evaluation.smap.product,
-            default='SPL3SMP_E',
-            dict_key='SMAP_PRODUCT'
-        )
+        product = self._get_config_value(lambda: self.config.evaluation.smap.product, dict_key='SMAP_PRODUCT')
         version = self._get_config_value(
-            lambda: self.config.evaluation.smap.version,
+            lambda: None,
             default='006',
             dict_key='SMAP_VERSION'
         )
@@ -338,12 +325,18 @@ class SMAPAcquirer(BaseAcquisitionHandler):
 
     def _download_via_cmr(self, output_dir: Path) -> Path:
         """Fallback: download SMAP granules via CMR HTTPS links."""
-        cmr_short_name = self._get_config_value(lambda: None, default=self._get_config_value(lambda: self.config.evaluation.smap.product, default='SPL4SMGP', dict_key='SMAP_PRODUCT'), dict_key='SMAP_CMR_SHORT_NAME')
+        cmr_short_name = self._get_config_value(lambda: None, default=self._get_config_value(
+            lambda: self.config.evaluation.smap.product,
+            dict_key='SMAP_PRODUCT',
+        ), dict_key='SMAP_CMR_SHORT_NAME')
         if isinstance(cmr_short_name, str) and cmr_short_name.upper().startswith('SMAP_L4_SM_GPH'):
             cmr_short_name = 'SPL4SMGP'
         cmr_version = str(self._get_config_value(lambda: None, default='008', dict_key='SMAP_CMR_VERSION')).zfill(3)
         max_granules = self._get_config_value(lambda: self.config.evaluation.smap.max_granules, dict_key='SMAP_MAX_GRANULES')
-        use_opendap = bool(self._get_config_value(lambda: self.config.evaluation.smap.use_opendap, default=False, dict_key='SMAP_USE_OPENDAP'))
+        use_opendap = bool(self._get_config_value(
+            lambda: self.config.evaluation.smap.use_opendap,
+            dict_key='SMAP_USE_OPENDAP',
+        ))
 
         lat_min, lat_max = sorted([self.bbox["lat_min"], self.bbox["lat_max"]])
         lon_min, lon_max = sorted([self.bbox["lon_min"], self.bbox["lon_max"]])
@@ -414,7 +407,10 @@ class SMAPAcquirer(BaseAcquisitionHandler):
                         return output_dir
                     filename = href.split("/")[-1]
                     out_file = output_dir / filename
-                    if out_file.exists() and not self._get_config_value(lambda: self.config.data.force_download, default=False, dict_key='FORCE_DOWNLOAD'):
+                    if out_file.exists() and not self._get_config_value(
+                        lambda: self.config.data.force_download,
+                        dict_key='FORCE_DOWNLOAD',
+                    ):
                         downloaded += 1
                         continue
                     self.logger.info(f"Downloading SMAP granule: {filename}")
@@ -448,19 +444,17 @@ class SMAPAcquirer(BaseAcquisitionHandler):
     ) -> bool:
         """Download a spatial subset from OPeNDAP and write as NetCDF."""
         try:
-            import netrc
-
             from pydap.cas.urs import setup_session
             from pydap.client import open_url
 
-            auth = netrc.netrc().authenticators("urs.earthdata.nasa.gov")
-            if not auth:
-                auth = netrc.netrc().authenticators("opendap.earthdata.nasa.gov")
-            if not auth:
-                self.logger.warning("OPeNDAP access denied; missing Earthdata credentials in ~/.netrc")
+            user, password = self._get_earthdata_credentials()
+            if not user or not password:
+                self.logger.warning(
+                    "OPeNDAP access denied; no Earthdata username/password "
+                    "(config, EARTHDATA_USERNAME/PASSWORD, or ~/.netrc)"
+                )
                 return False
 
-            user, _, password = auth
             session = setup_session(user, password, check_url=url)
             dap_url = url.replace("https://", "dap4://")
             dataset = open_url(dap_url, session=session)
@@ -552,7 +546,10 @@ class SMAPAcquirer(BaseAcquisitionHandler):
 
         granule_id = url.rstrip("/").split("/")[-1].replace(".h5", "")
         out_file = output_dir / f"{granule_id}_subset.nc"
-        if out_file.exists() and not self._get_config_value(lambda: self.config.data.force_download, default=False, dict_key='FORCE_DOWNLOAD'):
+        if out_file.exists() and not self._get_config_value(
+            lambda: self.config.data.force_download,
+            dict_key='FORCE_DOWNLOAD',
+        ):
             return True
         self.logger.info(f"Writing SMAP subset: {out_file.name}")
         ds_out = xr.Dataset(

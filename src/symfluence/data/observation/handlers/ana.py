@@ -98,7 +98,7 @@ class ANAStreamflowHandler(BaseObservationHandler):
             return raw_file
 
         download_enabled = self._get_config_value(
-            lambda: self.config.data.download_ana_data, default=True
+            lambda: None, default=True, dict_key='DOWNLOAD_ANA_DATA'
         )
         if not download_enabled:
             if raw_file.exists():
@@ -136,11 +136,8 @@ class ANAStreamflowHandler(BaseObservationHandler):
                 f"({self.start_date} to {self.end_date})."
             )
 
-        resample_freq = self._get_resample_freq()
-        resampled = df["discharge_cms"].resample(resample_freq).mean()
-        resampled = resampled.interpolate(
-            method="time", limit_direction="both", limit=30
-        )
+        # ANA values are daily means, never interpolated.
+        resampled = self._daily_streamflow_to_target(df["discharge_cms"])
 
         output_dir = self.project_observations_dir / "streamflow" / "preprocessed"
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -239,12 +236,12 @@ class ANAStreamflowHandler(BaseObservationHandler):
                     try:
                         f.seek(0)
                         df = pd.read_csv(f, sep=sep)
-                        if len(df.columns) >= 2:  # noqa: PLR2004
+                        if len(df.columns) >= 2:
                             break
                     except Exception:  # noqa: BLE001
                         continue
 
-        if df is None or len(df.columns) < 2:  # noqa: PLR2004
+        if df is None or len(df.columns) < 2:
             raise DataAcquisitionError(
                 f"Could not parse streamflow file for station {station_id}"
             )

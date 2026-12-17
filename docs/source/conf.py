@@ -15,7 +15,6 @@ autodoc_mock_imports = [
     'scipy',
     'xarray',
     'pint_xarray',
-    'distributed',
     'pyviscous',
     # Machine learning
     'torch',
@@ -35,9 +34,7 @@ autodoc_mock_imports = [
     'cdo',
     # Visualization
     'seaborn',
-    'plotly',
     'matplotlib',
-    'contextily',
     # Cloud and data access
     'gcsfs',
     'intake_xarray',
@@ -56,7 +53,6 @@ autodoc_mock_imports = [
     'tqdm',
     'yaml',
     'requests',
-    'numexpr',
     'bottleneck',
     'networkx',
     # AI/LLM

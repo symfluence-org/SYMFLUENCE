@@ -13,8 +13,8 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from symfluence.core.calibration.optimizers.base_model_optimizer import BaseModelOptimizer
 from symfluence.core.registries import R
-from symfluence.optimization.optimizers.base_model_optimizer import BaseModelOptimizer
 
 from .worker import NgenWorker  # noqa: F401 - Import to trigger worker registration
 
@@ -83,7 +83,10 @@ class NgenModelOptimizer(BaseModelOptimizer):
 
     def _get_final_file_manager_path(self) -> Path:
         """Get path to NGEN realization file (similar to file manager)."""
-        ngen_realization = self._get_config_value(lambda: self.config.model.ngen.realization, default='realization_config.json', dict_key='SETTINGS_NGEN_REALIZATION')
+        ngen_realization = self._get_config_value(
+            lambda: self.config.model.ngen.realization,
+            dict_key='SETTINGS_NGEN_REALIZATION',
+        )
         if ngen_realization == 'default':
             ngen_realization = 'realization_config.json'
         return self.ngen_setup_dir / ngen_realization
@@ -91,7 +94,10 @@ class NgenModelOptimizer(BaseModelOptimizer):
     def _setup_parallel_dirs(self) -> None:
         """Setup NGEN-specific parallel directories."""
         # Use algorithm-specific directory (matching base_model_optimizer pattern)
-        algorithm = self._get_config_value(lambda: self.config.optimization.algorithm, default='optimization', dict_key='ITERATIVE_OPTIMIZATION_ALGORITHM').lower()
+        algorithm = self._get_config_value(
+            lambda: self.config.optimization.algorithm,
+            dict_key='ITERATIVE_OPTIMIZATION_ALGORITHM',
+        ).lower()
         base_dir = self._resolve_sim_base_dir(algorithm)
 
         self.parallel_dirs = self.setup_parallel_processing(

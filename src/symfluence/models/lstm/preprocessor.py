@@ -15,13 +15,21 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
-import torch
 import xarray as xr
-from sklearn.preprocessing import StandardScaler
 
+from symfluence.core.exceptions import OptionalDependencyError, ValidationError
+
+try:
+    import torch
+    from sklearn.preprocessing import StandardScaler
+except ImportError as _err:
+    raise OptionalDependencyError(
+        "The LSTM model", "ml", dependency="torch and scikit-learn"
+    ) from _err
+
+from symfluence.core.modeling.base import BaseModelPreProcessor
+from symfluence.core.modeling.spatial_modes import SpatialMode
 from symfluence.core.registries import R
-from symfluence.models.base import BaseModelPreProcessor
-from symfluence.models.spatial_modes import SpatialMode
 
 if TYPE_CHECKING:
     from symfluence.core.config.models import SymfluenceConfig
@@ -88,10 +96,10 @@ class LSTMPreProcessor(BaseModelPreProcessor):
 
         # ML-specific setup
         self.device = device if device is not None else torch.device('cpu')
-        self.lookback = self._get_config_value(
-            lambda: self.config.model.lstm.lookback,
-            default=self._get_config_value(lambda: self.config.model.flash.lookback, default=30)
-        )
+        # LSTM_LOOKBACK (schema default 700). When the model is selected under
+        # its legacy FLASH name there is no typed lstm section; keep FLASH's
+        # historical default of 30 there, but honour LSTM_LOOKBACK if set.
+        self.lookback = self._get_config_value(lambda: self.config.model.lstm.lookback, dict_key='LSTM_LOOKBACK')
 
         # Use inherited domain_definition_method from mixin
         self.spatial_mode = 'distributed' if self.domain_definition_method == 'delineate' else 'lumped'
@@ -134,19 +142,30 @@ class LSTMPreProcessor(BaseModelPreProcessor):
 
         # Load forcing data — store-first (model_ready/forcings), else legacy.
         forcing_path = self.forcing_basin_path
-        self.logger.info(f"Looking for forcing files in: {forcing_path}")
+        self.logger.debug(f"Looking for forcing files in: {forcing_path}")
 
         # Check if directory exists
         if not forcing_path.exists():
             self.logger.error(f"Forcing path does not exist: {forcing_path}")
-        else:
-            self.logger.info(f"Directory exists. Contents: {list(forcing_path.glob('*'))}")
 
         forcing_files = glob.glob(str(forcing_path / '*.nc'))
-        self.logger.info(f"Found forcing files: {forcing_files}")
+        self.logger.info(f"Found {len(forcing_files)} forcing files in {forcing_path}")
+        if forcing_files:
+            preview = [Path(f).name for f in sorted(forcing_files)[:5]]
+            more = len(forcing_files) - len(preview)
+            self.logger.debug(
+                "Forcing files: %s%s",
+                ", ".join(preview),
+                f" ... and {more} more" if more > 0 else "",
+            )
 
         if not forcing_files:
             raise FileNotFoundError(f"No forcing files found in {forcing_path}")
+
+        # Scope to THIS run's HRU set: a shared store may hold a lumped (hru=1)
+        # forcing beside an elevation (hru=12) forcing; concatenating both on
+        # 'time' would raise on conflicting 'hru' sizes (issue #339).
+        forcing_files = [str(f) for f in self._select_run_forcing(sorted(Path(f) for f in forcing_files))]
 
         forcing_files.sort()
         datasets = [xr.open_dataset(file) for file in forcing_files]
@@ -154,7 +173,7 @@ class LSTMPreProcessor(BaseModelPreProcessor):
         forcing_df = combined_ds.to_dataframe().reset_index()
 
         # Auto-rename legacy SUMMA-style variable names to CFIF if present
-        from symfluence.data.preprocessing.cfif.variables import SUMMA_TO_CFIF_MAPPING
+        from symfluence.core.modeling.cfif.variables import SUMMA_TO_CFIF_MAPPING
         legacy_col_renames = {k: v for k, v in SUMMA_TO_CFIF_MAPPING.items() if k in forcing_df.columns and v not in forcing_df.columns}
         if legacy_col_renames:
             forcing_df = forcing_df.rename(columns=legacy_col_renames)
@@ -225,10 +244,10 @@ class LSTMPreProcessor(BaseModelPreProcessor):
         forcing_df = forcing_df.loc[pd.IndexSlice[start_date:end_date, :], :]
         streamflow_df = streamflow_df.loc[start_date:end_date]
 
-        self.logger.info(f"Loaded forcing data with shape: {forcing_df.shape}")
-        self.logger.info(f"Loaded streamflow data with shape: {streamflow_df.shape}")
+        self.logger.debug(f"Loaded forcing data with shape: {forcing_df.shape}")
+        self.logger.debug(f"Loaded streamflow data with shape: {streamflow_df.shape}")
         if not snow_df.empty:
-            self.logger.info(f"Loaded snow data with shape: {snow_df.shape}")
+            self.logger.debug(f"Loaded snow data with shape: {snow_df.shape}")
 
         return forcing_df, streamflow_df, snow_df
 
@@ -238,7 +257,8 @@ class LSTMPreProcessor(BaseModelPreProcessor):
         streamflow_df: pd.DataFrame,
         snow_df: Optional[pd.DataFrame] = None,
         fit_scalers: bool = True,
-        train_end_idx: Optional[int] = None
+        train_end_idx: Optional[int] = None,
+        scaler_fit_dates: Optional[pd.DatetimeIndex] = None
     ) -> Tuple[torch.Tensor, torch.Tensor, pd.DatetimeIndex, pd.DataFrame, List[int]]:
         """
         Preprocess data for LSTM model (clean, scale, sequence).
@@ -280,8 +300,7 @@ class LSTMPreProcessor(BaseModelPreProcessor):
         # Prepare features (forcing data)
         features = forcing_df.reset_index()
         feature_columns = features.columns.drop(
-            ['time', 'hruId', 'hru', 'latitude', 'longitude']
-            if 'time' in features.columns and 'hruId' in features.columns else []
+            [c for c in ['time', 'hruId', 'hru', 'latitude', 'longitude'] if c in features.columns]
         )
 
         if self.spatial_mode == SpatialMode.LUMPED:
@@ -296,7 +315,13 @@ class LSTMPreProcessor(BaseModelPreProcessor):
 
         # Scale features
         if fit_scalers:
-            if train_end_idx is not None:
+            if scaler_fit_dates is not None:
+                fit_times = features_to_scale.index.get_level_values('time')
+                fit_mask = fit_times.isin(scaler_fit_dates)
+                if not fit_mask.any():
+                    raise ValidationError('No feature samples within scaler training dates')
+                self.feature_scaler.fit(features_to_scale.loc[fit_mask])
+            elif train_end_idx is not None:
                 # Fit scaler only on training data to prevent data leakage
                 self.feature_scaler.fit(features_to_scale[:train_end_idx])
             else:
@@ -330,9 +355,14 @@ class LSTMPreProcessor(BaseModelPreProcessor):
         else:
             targets_to_scale = targets_raw.values
 
-        # Scale targets
+        # Scale targets using exactly the same training dates as the features.
         if fit_scalers:
-            if train_end_idx is not None:
+            if scaler_fit_dates is not None:
+                fit_mask = common_dates.isin(scaler_fit_dates)
+                if self.spatial_mode == SpatialMode.DISTRIBUTED:
+                    fit_mask = np.repeat(fit_mask, n_hrus)
+                self.target_scaler.fit(targets_to_scale[fit_mask])
+            elif train_end_idx is not None:
                 # Fit scaler only on training data to prevent data leakage
                 # For distributed mode, we need to account for n_hrus
                 if self.spatial_mode == SpatialMode.DISTRIBUTED:
@@ -350,32 +380,121 @@ class LSTMPreProcessor(BaseModelPreProcessor):
         scaled_targets = np.clip(scaled_targets, -10, 10)
 
         # Create sequences
-        X, y = [], []
-
         if self.spatial_mode == SpatialMode.LUMPED:
-            for i in range(len(scaled_features) - self.lookback):
-                X.append(scaled_features[i:(i + self.lookback)])
-                y.append(scaled_targets[i + self.lookback])
-
-            X_tensor = torch.FloatTensor(np.array(X)).to(self.device)
-            y_tensor = torch.FloatTensor(np.array(y)).to(self.device)
+            n_sequences = len(scaled_features) - self.lookback
+            source_features = scaled_features
+            source_targets = scaled_targets
         else:
             # Distributed mode: Sequences are (timesteps, hrus, features)
             # Reshape scaled_features to (timesteps, hrus, n_features)
             n_timesteps = len(common_dates)
             n_features = len(feature_columns)
-            feat_reshaped = scaled_features.reshape(n_timesteps, n_hrus, n_features)
-            targ_reshaped = scaled_targets.reshape(n_timesteps, n_hrus, self.output_size)
+            n_sequences = n_timesteps - self.lookback
+            source_features = scaled_features.reshape(n_timesteps, n_hrus, n_features)
+            source_targets = scaled_targets.reshape(n_timesteps, n_hrus, self.output_size)
 
-            for i in range(n_timesteps - self.lookback):
-                X.append(feat_reshaped[i:(i + self.lookback)]) # (lookback, hrus, features)
-                y.append(targ_reshaped[i + self.lookback])     # (hrus, output_size)
+        X_tensor = self._build_sequence_tensor(source_features, n_sequences)
+        y_tensor = torch.from_numpy(
+            np.ascontiguousarray(
+                source_targets[self.lookback:self.lookback + n_sequences],
+                dtype=np.float32,
+            )
+        ).to(self.device)
 
-            X_tensor = torch.FloatTensor(np.array(X)).to(self.device) # (B, T, N, F)
-            y_tensor = torch.FloatTensor(np.array(y)).to(self.device) # (B, N, O)
-
-        self.logger.info(f"Preprocessed data shape: X: {X_tensor.shape}, y: {y_tensor.shape}")
+        self.logger.debug(f"Preprocessed data shape: X: {X_tensor.shape}, y: {y_tensor.shape}")
         return X_tensor, y_tensor, pd.DatetimeIndex(common_dates), features_avg, hru_ids
+
+    def _build_sequence_tensor(self, source: np.ndarray, n_sequences: int) -> "torch.Tensor":
+        """
+        Build the (n_sequences, lookback, ...) input tensor for the LSTM.
+
+        The sequences are overlapping windows over `source`, so they are formed
+        with a strided view and materialised once, directly in the float32 dtype
+        the model consumes. Accumulating the windows in a Python list and
+        calling ``np.array`` on it instead produced a full float64 copy
+        (8 bytes per element) that was then copied again into a float32 tensor —
+        three times the necessary footprint. For an hourly multi-year lumped
+        domain with a 365-step lookback that is ~2.1 GB of transient allocation
+        instead of ~0.7 GB, which is enough to exhaust a loaded machine at
+        exactly the point the model starts.
+
+        Args:
+            source: Scaled features, shape (timesteps, ...).
+            n_sequences: Number of windows to emit.
+
+        Returns:
+            Input tensor of shape (n_sequences, lookback, *source.shape[1:]).
+
+        Raises:
+            ModelExecutionError: If `n_sequences` is not positive, or the tensor
+                does not fit in memory.
+        """
+        from symfluence.core.exceptions import ModelExecutionError
+
+        if n_sequences <= 0:
+            raise ModelExecutionError(
+                f"LSTM lookback of {self.lookback} timesteps exceeds the "
+                f"{len(source)} timesteps of overlapping forcing and observation "
+                "data; no training sequences can be formed. Shorten the lookback "
+                "or widen the simulation period."
+            )
+
+        required_bytes = int(
+            n_sequences * self.lookback * np.prod(source.shape[1:], dtype=np.int64) * 4
+        )
+        self._warn_if_sequence_tensor_is_large(required_bytes)
+
+        try:
+            windows = np.lib.stride_tricks.sliding_window_view(
+                source, window_shape=self.lookback, axis=0
+            )[:n_sequences]
+            # sliding_window_view puts the window axis last; the LSTM wants it
+            # directly after the batch axis.
+            sequences = np.ascontiguousarray(
+                np.moveaxis(windows, -1, 1), dtype=np.float32
+            )
+            return torch.from_numpy(sequences).to(self.device)
+        except MemoryError as e:
+            # numpy's _ArrayMemoryError subclasses MemoryError, so this covers
+            # both the interpreter's and numpy's allocation failures.
+            raise ModelExecutionError(
+                f"Ran out of memory building the LSTM input tensor "
+                f"({required_bytes / 1e9:.2f} GB for {n_sequences} sequences of "
+                f"{self.lookback} timesteps). Reduce the LSTM lookback or the "
+                "simulation period, or run on a machine with more free memory."
+            ) from e
+
+    def _warn_if_sequence_tensor_is_large(self, required_bytes: int) -> None:
+        """
+        Log the LSTM input tensor footprint against the memory actually free.
+
+        A native allocation failure inside the compiled stack does not always
+        surface as a Python MemoryError — on Windows an allocation refused
+        because the system commit limit is exhausted can crash the interpreter
+        outright. Recording the size before the allocation makes that failure
+        attributable instead of silent.
+        """
+        required_gb = required_bytes / 1e9
+        try:
+            import psutil
+
+            available_bytes = psutil.virtual_memory().available
+        except (ImportError, OSError):
+            self.logger.info(f"LSTM input tensor requires {required_gb:.2f} GB")
+            return
+
+        available_gb = available_bytes / 1e9
+        message = (
+            f"LSTM input tensor requires {required_gb:.2f} GB "
+            f"({available_gb:.2f} GB currently available)"
+        )
+        if required_bytes > available_bytes:
+            self.logger.warning(
+                f"{message}. The allocation exceeds free memory and may fail or "
+                "be killed by the operating system."
+            )
+        else:
+            self.logger.info(message)
 
     def set_scalers(self, feature_scaler, target_scaler, output_size, target_names):
         """

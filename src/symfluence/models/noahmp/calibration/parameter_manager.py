@@ -15,9 +15,9 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
+from symfluence.core.calibration.parameters.base_parameter_manager import BaseParameterManager
+from symfluence.core.calibration.parameters.parameter_bounds_registry import get_noahmp_bounds
 from symfluence.core.registries import R
-from symfluence.optimization.core.base_parameter_manager import BaseParameterManager
-from symfluence.optimization.core.parameter_bounds_registry import get_noahmp_bounds
 
 
 @R.parameter_managers.add('NOAHMP')
@@ -34,7 +34,6 @@ class NoahMPParameterManager(BaseParameterManager):
 
         params_str = self._get_config_value(
             lambda: self.config.model.noahmp.params_to_calibrate,
-            default='refkdt,dksat,bexp,smcmax,slope,noah_czil',
             dict_key='NOAHMP_PARAMS_TO_CALIBRATE',
         )
         self.noahmp_params = [

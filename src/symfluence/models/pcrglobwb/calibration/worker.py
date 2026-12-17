@@ -14,19 +14,20 @@ from typing import Dict, Optional
 import numpy as np
 import pandas as pd
 
+from symfluence.core.calibration.workers.streamflow_worker import StreamflowWorker
+from symfluence.core.mixins.config import resolve_config_value
+from symfluence.core.path_resolver import resolve_install_dir
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.evaluation.utilities import StreamflowMetrics
 from symfluence.models.lisflood.runner import _find_pcraster_site_packages
-from symfluence.optimization.workers.base_worker import BaseWorker
 
 from .parameter_manager import PCRGLOBWBParameterManager
 
 
 @R.workers.add('PCRGLOBWB')
-class PCRGLOBWBWorker(BaseWorker):
+class PCRGLOBWBWorker(StreamflowWorker):
     """Calibration worker for PCR-GLOBWB."""
 
-    _streamflow_metrics = StreamflowMetrics()
 
     def apply_parameters(self, params: Dict[str, float], settings_dir: Path, **kwargs) -> bool:
         routing_params = {k: v for k, v in params.items() if k.startswith('ROUTE_')}
@@ -110,12 +111,13 @@ class PCRGLOBWBWorker(BaseWorker):
         env = dict(os.environ)
 
         # PCR-GLOBWB install path
-        install_path = config.get('PCRGLOBWB_INSTALL_PATH', 'default')
-        data_dir = config.get('SYMFLUENCE_DATA_DIR', '.')
-        if install_path == 'default' or not install_path:
-            pcrglobwb_dir = Path(data_dir) / 'installs' / 'pcrglobwb'
-        else:
-            pcrglobwb_dir = Path(install_path)
+        install_path = resolve_config_value(
+            config,
+            lambda: config.model.pcrglobwb.install_path,
+            dict_key='PCRGLOBWB_INSTALL_PATH',
+        )
+        data_dir = resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR')
+        pcrglobwb_dir = resolve_install_dir(install_path, data_dir, 'installs/pcrglobwb')
 
         env['PYTHONPATH'] = str(pcrglobwb_dir)
 
@@ -127,13 +129,17 @@ class PCRGLOBWBWorker(BaseWorker):
             env['CONDA_PREFIX'] = pcraster_prefix
             env['PATH'] = f"{pcraster_prefix}/bin:{env.get('PATH', '')}"
 
-        exe_name = config.get('PCRGLOBWB_EXE', 'deterministic_runner.py')
+        exe_name = resolve_config_value(config, lambda: config.model.pcrglobwb.exe, dict_key='PCRGLOBWB_EXE')
         runner_script = pcrglobwb_dir / exe_name
         cmd = [sys.executable, str(runner_script), str(ini_path)]
 
-        timeout = int(config.get('PCRGLOBWB_TIMEOUT', 14400))
+        timeout = int(resolve_config_value(
+            config,
+            lambda: config.model.pcrglobwb.timeout,
+            dict_key='PCRGLOBWB_TIMEOUT',
+        ))
         try:
-            result = subprocess.run(
+            result = run_subprocess(
                 cmd, cwd=str(settings_dir), env=env,
                 capture_output=True, text=True, timeout=timeout,
             )
@@ -146,39 +152,10 @@ class PCRGLOBWBWorker(BaseWorker):
             self.logger.warning(f"PCR-GLOBWB timed out after {timeout}s")
             return False
 
-    def calculate_metrics(self, output_dir: Path, config: Dict, **kwargs) -> Dict[str, float]:
-        try:
-            sim = self._load_simulated_streamflow(output_dir, config)
-            obs = self._load_observations(config)
-
-            if sim is None or obs is None or len(sim) == 0 or len(obs) == 0:
-                return {'KGE': -999.0, 'NSE': -999.0}
-
-            # Resample sub-daily to daily if needed
-            if hasattr(sim.index, 'freq') and sim.index.freq and sim.index.freq.n < 86400:
-                sim = sim.resample('D').mean()
-
-            # Filter to calibration period
-            cal_period = config.get('CALIBRATION_PERIOD', '')
-            if cal_period:
-                parts = cal_period.split(',')
-                if len(parts) == 2:
-                    sim = sim[parts[0].strip():parts[1].strip()]
-                    obs = obs[parts[0].strip():parts[1].strip()]
-
-            # Align
-            combined = pd.concat([sim.rename('sim'), obs.rename('obs')], axis=1).dropna()
-            if len(combined) < 30:
-                self.logger.warning(f"Only {len(combined)} aligned data points")
-                return {'KGE': -999.0, 'NSE': -999.0}
-
-            metrics = self._streamflow_metrics.calculate_metrics(
-                combined['obs'].values, combined['sim'].values
-            )
-            return metrics
-        except Exception as e:  # noqa: BLE001
-            self.logger.error(f"Metric calculation failed: {e}")
-            return {'KGE': -999.0, 'NSE': -999.0}
+    def read_simulated_streamflow(self, output_dir: Path, config: Dict, **kwargs) -> Optional[pd.Series]:
+        """This trial's outlet discharge (m3/s), daily means when the output is sub-daily."""
+        sim = self._load_simulated_streamflow(Path(output_dir), config)
+        return None if sim is None else self.daily_mean_if_subdaily(sim)
 
     def _load_simulated_streamflow(self, output_dir: Path, config: Dict) -> Optional[pd.Series]:
         """Load discharge from PCR-GLOBWB NetCDF output."""
@@ -218,19 +195,6 @@ class PCRGLOBWBWorker(BaseWorker):
         self.logger.error(f"No discharge output found in {output_dir}")
         return None
 
-    def _load_observations(self, config: Dict) -> Optional[pd.Series]:
-        """Load observed streamflow (model-ready store first, CSV fallback)."""
-        data_dir = config.get('SYMFLUENCE_DATA_DIR', '.')
-        domain = config.get('DOMAIN_NAME', '')
-        project_dir = Path(data_dir) / f'domain_{domain}'
-        values, index = self._streamflow_metrics.load_observations(
-            config, project_dir, domain, resample_freq=None,
-        )
-        if values is None or index is None:
-            self.logger.error("Observations not found (store or preprocessed CSV)")
-            return None
-        return pd.Series(values, index=index, name='discharge_cms').dropna()
-
     @staticmethod
     def _apply_routing(q: pd.Series, params: Dict[str, float]) -> pd.Series:
         """Two-store linear reservoir routing for lumped mode smoothing."""
@@ -252,8 +216,8 @@ class PCRGLOBWBWorker(BaseWorker):
         return pd.Series(np.maximum(q_out, 0.0), index=q.index, name=q.name)
 
     def _get_original_settings_dir(self) -> Path:
-        data_dir = self.config.get('SYMFLUENCE_DATA_DIR', '.')
-        domain = self.config.get('DOMAIN_NAME', '')
+        data_dir = resolve_config_value(self.config, lambda: self.config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR')
+        domain = resolve_config_value(self.config, lambda: self.config.domain.name, '', 'DOMAIN_NAME')
         return Path(data_dir) / f'domain_{domain}' / 'settings' / 'PCRGLOBWB'
 
     def _patch_ini_output(self, settings_dir: Path, output_dir: Path) -> None:

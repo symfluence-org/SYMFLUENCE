@@ -1,547 +1,211 @@
 Getting Started
 ===============
 
-This guide walks you through setting up and running your first SYMFLUENCE workflow — from creating a configuration file to executing a full hydrological simulation.
-
----
+This guide takes you from a fresh install to a complete simulation: the Bow
+River at Banff, Alberta, modeled with SUMMA and ERA5 forcing.
 
 Quick Start
 -----------
 
-1. **Create your configuration**
+.. code-block:: bash
 
-   Copy and edit the provided template:
+   # Create a configuration from a built-in preset
+   symfluence project init bow-river
 
-   .. code-block:: bash
+   # Validate it
+   symfluence config validate --config config_Bow_at_Banff.yaml
 
-      cp src/symfluence/resources/config_templates/config_template.yaml my_project.yaml
+   # Run the full workflow
+   symfluence workflow run --config config_Bow_at_Banff.yaml
 
-2. **Define your study domain**
+``symfluence project list-presets`` lists the built-in presets. All data and
+results land under the ``SYMFLUENCE_DATA_DIR`` set in your configuration
+(default: ``~/symfluence_data``), in ``domain/<DOMAIN_NAME>/``.
 
-   You can specify:
-   - A pour point (latitude/longitude)
-   - A bounding box
-   - An existing shapefile
+The Workflow
+------------
 
-   Example (YAML):
+Every SYMFLUENCE run follows the same pipeline:
 
-   .. code-block:: yaml
+1. **Domain definition** — delineate the watershed and discretize it into HRUs
+2. **Data acquisition** — download attributes (DEM, soil, land cover) and forcing data
+3. **Preprocessing** — remap forcing to the domain and build model input files
+4. **Simulation** — run the hydrological model, with routing where required
+5. **Evaluation** — extract streamflow, compute metrics, generate plots
 
-      # Pour point coordinates
-      POUR_POINT_COORDS: 51.1722/-115.5717
+``symfluence workflow run`` executes the whole pipeline. Each stage can also be
+run on its own with ``symfluence workflow step <step_name>``;
+``symfluence workflow list-steps`` shows all steps and their aliases.
 
-      # Or bounding box (lat_max/lon_min/lat_min/lon_max)
-      BOUNDING_BOX_COORDS: 52.0/-116.0/50.0/-114.0
+Walkthrough: Bow River at Banff
+-------------------------------
 
-3. **Run the workflow**
+The same run as the Quick Start, one stage at a time — useful for
+understanding what each stage produces, and for restarting one that fails.
 
-   .. code-block:: bash
+Prerequisites:
 
-      # Run project setup
-      symfluence workflow step setup_project --config my_project.yaml
+- SYMFLUENCE and its model binaries installed (see :doc:`installation`);
+  verify with ``symfluence binary doctor``
+- ~10 GB free disk space and an internet connection
+- 1.5–3 hours end to end, most of it data download
 
-      # Run full workflow
-      symfluence workflow run --config my_project.yaml
-
-      # Or run individual steps
-      symfluence workflow steps setup_project calibrate_model --config my_project.yaml
-
----
-
-Complete Walkthrough
----------------------
-
-This section provides a step-by-step walkthrough of a complete SYMFLUENCE workflow with expected outputs and verification steps.
-
-**Example Domain**: Bow River at Banff, Alberta, Canada
-
-Prerequisites
-~~~~~~~~~~~~~
-
-1. SYMFLUENCE installed (see :doc:`installation`)
-2. At least 10 GB free disk space
-3. Internet connection for data acquisition
-4. 2-4 hours for complete workflow (depending on system)
-
-Step 1: Initialize Project
-~~~~~~~~~~~~~~~~~~~~~~~~~~~
+**1. Create and check the configuration**
 
 .. code-block:: bash
 
-   # Create project directory
-   export SYMFLUENCE_DATA_DIR="/path/to/data"
-   cd $SYMFLUENCE_DATA_DIR
+   symfluence project init bow-river
 
-   # Initialize configuration from template
-   symfluence project init bow_river
-
-**Expected Output:**
-
-.. code-block:: text
-
-   ✓ Created project directory: bow_river/
-   ✓ Copied configuration template: bow_river/config.yaml
-   ✓ Project initialized successfully
-
-**Verification:**
-
-.. code-block:: bash
-
-   ls bow_river/
-   # Should show: config.yaml
-
-**Estimated Time:** < 1 minute
-
-Step 2: Configure Your Project
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Edit the configuration file:
-
-.. code-block:: bash
-
-   nano bow_river/config.yaml
-
-Key parameters to set:
+This writes ``config_Bow_at_Banff.yaml`` to the current directory. The preset
+pins the essentials — domain, gauge, model, forcing, a one-year test period:
 
 .. code-block:: yaml
 
-   # Domain definition
    DOMAIN_NAME: "Bow_at_Banff"
    POUR_POINT_COORDS: "51.1722/-115.5717"
-   DOMAIN_DEFINITION_METHOD: "semidistributed"
-
-   # Time period (start small for testing)
-   EXPERIMENT_TIME_START: "2018-01-01"
-   EXPERIMENT_TIME_END: "2018-12-31"
-   SPINUP_PERIOD: "2017-10-01,2017-12-31"
-
-   # Model selection
    HYDROLOGICAL_MODEL: "SUMMA"
-
-   # Forcing data
    FORCING_DATASET: "ERA5"
 
-**Verification:**
+Adjust anything you like, then validate:
 
 .. code-block:: bash
 
-   # Validate configuration
-   symfluence config validate --config bow_river/config.yaml
+   symfluence config validate --config config_Bow_at_Banff.yaml
 
-**Expected Output:**
+**2. Set up the project and domain**
+
+.. code-block:: bash
+
+   symfluence workflow step setup_project --config config_Bow_at_Banff.yaml
+   symfluence workflow step define_domain --config config_Bow_at_Banff.yaml
+   symfluence workflow step discretize_domain --config config_Bow_at_Banff.yaml
+
+``setup_project`` creates the directory tree under
+``$SYMFLUENCE_DATA_DIR/domain/Bow_at_Banff/``. ``define_domain`` downloads a
+DEM and delineates the catchment from the pour point (5–15 minutes);
+``discretize_domain`` splits it into HRUs. Both write shapefiles to
+``shapefiles/catchment/``.
+
+**3. Acquire data**
+
+.. code-block:: bash
+
+   symfluence workflow step acquire_attributes --config config_Bow_at_Banff.yaml
+   symfluence workflow step acquire_forcings --config config_Bow_at_Banff.yaml
+
+Attributes (elevation, land cover, soil) go to ``attributes/``; forcing data
+goes to ``forcing/raw_data/``. This is the long part — 30–90 minutes depending
+on network and archive queues. ERA5 needs no credentials; CARRA/CERRA require
+CDS API credentials (see :doc:`installation`).
+
+**4. Preprocess**
+
+.. code-block:: bash
+
+   symfluence workflow step model_agnostic_preprocessing --config config_Bow_at_Banff.yaml
+   symfluence workflow step model_specific_preprocessing --config config_Bow_at_Banff.yaml
+
+The first step remaps forcing onto the catchment
+(``forcing/basin_averaged_forcing/``); the second builds SUMMA's input and
+settings files (``forcing/SUMMA_input/``, ``settings/SUMMA/``).
+
+**5. Run and evaluate**
+
+.. code-block:: bash
+
+   symfluence workflow step run_model --config config_Bow_at_Banff.yaml
+   symfluence workflow step postprocess_results --config config_Bow_at_Banff.yaml
+
+``run_model`` executes SUMMA and routes the output with mizuRoute
+(10–30 minutes for this domain). ``postprocess_results`` extracts streamflow to
+``results/``, scores it against the gauge observations and writes the run
+summary described in `Checking results`_. A low baseline score is normal — see
+:doc:`calibration` for parameter optimization.
+
+If a step fails, check the run log in
+``domain/Bow_at_Banff/_workLog_Bow_at_Banff/`` and see :doc:`troubleshooting`.
+``symfluence workflow status`` shows how far a run got, and
+``symfluence workflow resume`` continues from the last completed step.
+
+Checking results
+----------------
+
+Every run that produces streamflow answers "how good is my model?" in
+``domain/<DOMAIN_NAME>/results/<EXPERIMENT_ID>/``:
+
+``metrics.json``
+   Machine-readable scores, written after ``postprocess_results`` and again
+   after the calibration final evaluation (``"stage"`` says which; the latest
+   wins, so after calibration it describes the calibrated model).
+``metrics.csv``
+   The same scores, one row per model and period.
+``summary.png``
+   One page: hydrograph with the calibration / evaluation / test periods
+   shaded (spin-up greyed), flow duration curve and the metrics table.
+   Written after postprocessing; ``SUMMARY_REPORT: false`` turns it off.
+
+``symfluence workflow run`` ends with the same scores as a table::
+
+   Run performance (postprocess): Bow_at_Banff / run_1
+   Model  Period       KGE    r      alpha  beta   NSE    PBIAS %  n
+   SUMMA  calibration  0.612  0.851  1.204  1.081  0.583  +8.1     1826
+   SUMMA  evaluation   0.574  0.822  1.251  1.103  0.540  +10.3    1461
+   SUMMA  full         0.598  0.840  1.222  1.090  0.566  +9.0     3652
+
+Each configured period (``CALIBRATION_PERIOD``, ``EVALUATION_PERIOD`` and,
+where supported, ``TEST_PERIOD``) is scored, plus ``full`` — the whole
+overlapping record after spin-up (``SPINUP_PERIOD`` /
+``EVALUATION_SPINUP_YEARS``). Daily observations are compared with daily-mean
+simulation; when both are sub-daily they are matched at their native step.
+
+The ``metrics.json`` schema (``schema_version: 1``; keys are only added
+within a version):
 
 .. code-block:: text
 
-   ✓ YAML syntax valid
-   ✓ All required parameters present
-   ✓ Parameter types correct
-   ✓ Date ranges valid
-   Configuration validation passed
-
-**Estimated Time:** 5-10 minutes
-
-Step 3: Set Up Project Structure
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: bash
-
-   symfluence workflow step setup_project --config bow_river/config.yaml
-
-**Expected Output:**
-
-.. code-block:: text
-
-   [INFO] Starting project setup
-   [INFO] Creating directory structure
-   [INFO] Initializing logging system
-   ✓ Created: attributes/
-   ✓ Created: forcing/
-   ✓ Created: shapefiles/
-   ✓ Created: settings/
-   ✓ Created: simulations/
-   ✓ Created: results/
-   ✓ Created: _workLog_Bow_at_Banff/
-   [INFO] Project setup complete
-
-**Verification:**
-
-.. code-block:: bash
-
-   ls $SYMFLUENCE_DATA_DIR/domain/Bow_at_Banff/
-   # Should show: attributes/ forcing/ shapefiles/ settings/ etc.
-
-**Estimated Time:** < 1 minute
-
-Step 4: Delineate Domain
-~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: bash
-
-   symfluence workflow step define_domain --config bow_river/config.yaml
-
-**Expected Output:**
-
-.. code-block:: text
-
-   [INFO] Starting domain delineation
-   [INFO] Downloading DEM data for region
-   [INFO] Running TauDEM flow accumulation
-   [INFO] Identifying stream network (threshold: 7500 cells)
-   [INFO] Delineating catchment from pour point
-   ✓ Catchment area: 2210 km²
-   ✓ Stream length: 45 km
-   ✓ Mean elevation: 1650 m
-   [INFO] Saved catchment shapefile: shapefiles/catchment/Bow_at_Banff.shp
-   [INFO] Domain delineation complete
-
-**Verification:**
-
-.. code-block:: bash
-
-   # Check shapefile exists
-   ls $SYMFLUENCE_DATA_DIR/domain/Bow_at_Banff/shapefiles/catchment/
-   # Should show: Bow_at_Banff.shp, .shx, .dbf, .prj
-
-   # Check catchment statistics in log
-   tail -20 _workLog_Bow_at_Banff/domain_delineation.log
-
-**Estimated Time:** 5-15 minutes
-
-Step 5: Discretize Domain
-~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: bash
-
-   symfluence workflow step discretize_domain --config bow_river/config.yaml
-
-**Expected Output:**
-
-.. code-block:: text
-
-   [INFO] Starting domain discretization
-   [INFO] Discretization method: elevation
-   [INFO] Elevation band size: 400 m
-   [INFO] Generating elevation bands
-   ✓ Created 8 HRUs
-   ✓ Elevation range: 1300-2900 m
-   ✓ Saved: shapefiles/catchment/Bow_at_Banff_HRUs_elevation.shp
-   [INFO] Discretization complete
-
-**Verification:**
-
-.. code-block:: bash
-
-   # Visualize HRUs (if QGIS installed)
-   qgis shapefiles/catchment/Bow_at_Banff_HRUs_elevation.shp
-
-   # Or check HRU count
-   ogrinfo -al shapefiles/catchment/Bow_at_Banff_HRUs_elevation.shp | grep "Feature Count"
-
-**Estimated Time:** 5-10 minutes
-
-Step 6: Acquire Attribute Data
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: bash
-
-   symfluence workflow step acquire_attributes --config bow_river/config.yaml
-
-**Expected Output:**
-
-.. code-block:: text
-
-   [INFO] Acquiring attribute data
-   [INFO] Downloading DEM (Copernicus 30m)
-   ✓ Downloaded: attributes/elevation/dem/Bow_at_Banff_elv.tif
-   [INFO] Downloading land cover (MODIS)
-   ✓ Downloaded: attributes/landclass/Bow_at_Banff_land_classes.tif
-   [INFO] Downloading soil data (USDA-NRCS)
-   ✓ Downloaded: attributes/soilclass/Bow_at_Banff_soil_classes.tif
-   [INFO] Attribute acquisition complete
-
-**Verification:**
-
-.. code-block:: bash
-
-   ls attributes/*/
-   # Should show DEM, land cover, and soil files
-
-   # Check DEM metadata
-   gdalinfo attributes/elevation/dem/Bow_at_Banff_elv.tif
-
-**Estimated Time:** 10-30 minutes (depends on network speed)
-
-Step 7: Acquire Forcing Data
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: bash
-
-   symfluence workflow step acquire_forcings --config bow_river/config.yaml
-
-**Expected Output:**
-
-.. code-block:: text
-
-   [INFO] Acquiring forcing data: ERA5
-   [INFO] Time period: 2017-10-01 to 2018-12-31
-   [INFO] Variables: airtemp, pptrate, spechum, windspd, SWRadAtm, LWRadAtm
-   [INFO] Downloading data from CDS
-   ✓ Downloaded: forcing/raw_data/ERA5_201710.nc
-   ✓ Downloaded: forcing/raw_data/ERA5_201711.nc
-   ...
-   ✓ Downloaded 15 monthly files
-   [INFO] Forcing acquisition complete
-
-**Verification:**
-
-.. code-block:: bash
-
-   ls forcing/raw_data/
-   # Should show ERA5_*.nc files
-
-   # Check one file
-   ncdump -h forcing/raw_data/ERA5_201801.nc | head -20
-
-**Estimated Time:** 20-60 minutes (depends on CDS queue)
-
-Step 8: Preprocess Data
-~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: bash
-
-   symfluence workflow step model_agnostic_preprocessing --config bow_river/config.yaml
-
-**Expected Output:**
-
-.. code-block:: text
-
-   [INFO] Starting model-agnostic preprocessing
-   [INFO] Merging forcing files
-   [INFO] Spatial remapping to catchment
-   [INFO] Temporal interpolation
-   [INFO] Variable unit conversions
-   ✓ Processed: forcing/basin_averaged_forcing/Bow_at_Banff_ERA5_merged.nc
-   [INFO] Preprocessing complete
-
-**Verification:**
-
-.. code-block:: bash
-
-   # Check merged file
-   ncdump -h forcing/basin_averaged_forcing/Bow_at_Banff_ERA5_merged.nc
-
-   # Verify time coverage
-   ncdump -v time forcing/basin_averaged_forcing/Bow_at_Banff_ERA5_merged.nc | tail -10
-
-**Estimated Time:** 10-20 minutes
-
-Step 9: Model-Specific Preprocessing
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: bash
-
-   symfluence workflow step model_specific_preprocessing --config bow_river/config.yaml
-
-**Expected Output:**
-
-.. code-block:: text
-
-   [INFO] Starting SUMMA preprocessing
-   [INFO] Processing forcing data to SUMMA format
-   [INFO] Generating attribute files
-   ✓ Created: forcing/SUMMA_input/Bow_at_Banff_forcing.nc
-   ✓ Created: forcing/SUMMA_input/Bow_at_Banff_attributes.nc
-   [INFO] Creating SUMMA configuration files
-   ✓ Created: settings/SUMMA/fileManager.txt
-   ✓ Created: settings/SUMMA/decisionsFile.txt
-   ✓ Created: settings/SUMMA/outputControl.txt
-   [INFO] SUMMA preprocessing complete
-
-**Verification:**
-
-.. code-block:: bash
-
-   ls forcing/SUMMA_input/
-   ls settings/SUMMA/
-
-**Estimated Time:** 5-15 minutes
-
-Step 10: Run Model
-~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: bash
-
-   symfluence workflow step run_model --config bow_river/config.yaml
-
-**Expected Output:**
-
-.. code-block:: text
-
-   [INFO] Starting SUMMA execution
-   [INFO] Running 8 HRUs
-   HRU 1/8 complete (12.5%)
-   HRU 2/8 complete (25.0%)
-   ...
-   HRU 8/8 complete (100%)
-   [INFO] SUMMA execution complete
-   [INFO] Adding MIZUROUTE to workflow (dependency of SUMMA)
-   [INFO] Running MIZUROUTE
-   ✓ Routing complete
-   [INFO] Model execution complete
-
-**Verification:**
-
-.. code-block:: bash
-
-   # Check SUMMA output
-   ls simulations/*/SUMMA/
-
-   # Check mizuRoute output
-   ls simulations/*/mizuRoute/
-
-**Estimated Time:** 10-30 minutes
-
-Step 11: Extract Results
-~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: bash
-
-   symfluence workflow step postprocess_results --config bow_river/config.yaml
-
-**Expected Output:**
-
-.. code-block:: text
-
-   [INFO] Post-processing SUMMA results
-   [INFO] Extracting streamflow
-   ✓ Saved: results/baseline_01_results.csv
-   [INFO] Generating plots
-   ✓ Created: results/streamflow_timeseries.png
-   [INFO] Calculating baseline metrics
-   ============================================================
-   BASELINE MODEL PERFORMANCE (before calibration)
-   ============================================================
-     SUMMA:
-       KGE  = 0.4521
-       KGE' = 0.4312
-       NSE  = 0.3987
-       Bias = +12.3%
-       Valid data points: 365
-     Note: KGE < 0.5 suggests calibration may significantly improve results
-   ============================================================
-
-**Verification:**
-
-.. code-block:: bash
-
-   # View results
-   head results/baseline_01_results.csv
-
-   # View plot
-   open results/streamflow_timeseries.png  # macOS
-   # or
-   xdg-open results/streamflow_timeseries.png  # Linux
-
-**Estimated Time:** 2-5 minutes
-
-Summary of Expected Outputs
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-After completing all steps, your project directory should contain:
-
-.. code-block:: text
-
-   domain/Bow_at_Banff/
-   ├── attributes/
-   │   ├── elevation/dem/Bow_at_Banff_elv.tif
-   │   ├── landclass/Bow_at_Banff_land_classes.tif
-   │   └── soilclass/Bow_at_Banff_soil_classes.tif
-   ├── forcing/
-   │   ├── raw_data/ERA5_*.nc (15 files)
-   │   ├── basin_averaged_forcing/Bow_at_Banff_ERA5_merged.nc
-   │   └── SUMMA_input/Bow_at_Banff_forcing.nc
-   ├── shapefiles/
-   │   ├── catchment/Bow_at_Banff.shp
-   │   └── catchment/Bow_at_Banff_HRUs_elevation.shp
-   ├── settings/
-   │   ├── SUMMA/fileManager.txt
-   │   └── mizuRoute/mizuRoute_control.txt
-   ├── simulations/
-   │   └── baseline_01/
-   │       ├── SUMMA/output/
-   │       └── mizuRoute/output/
-   ├── results/
-   │   ├── baseline_01_results.csv
-   │   └── streamflow_timeseries.png
-   └── _workLog_Bow_at_Banff/
-       ├── system.log
-       ├── domain_delineation.log
-       ├── data_acquisition.log
-       └── model_run.log
-
-**Total Disk Usage:** ~8-10 GB
-
-**Total Time:** 1.5-3 hours (mostly data acquisition)
-
-Troubleshooting Common Issues
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-If you encounter issues, see:
-
-- **Data acquisition fails**: Check internet connection and CDS credentials (:doc:`installation`)
-- **Domain delineation fails**: Verify pour point coordinates and TauDEM installation (:doc:`troubleshooting`)
-- **Model execution fails**: Check log files in ``_workLog_*/`` (:doc:`troubleshooting`)
-- **Poor baseline performance**: Normal before calibration; see :doc:`calibration`
-
-Next Steps
-~~~~~~~~~~
-
-After completing this walkthrough:
-
-1. **Calibrate your model**: See :doc:`calibration` for parameter optimization
-2. **Try different models**: Change ``HYDROLOGICAL_MODEL`` to FUSE, GR, or HYPE
-3. **Extend time period**: Increase simulation length for longer analysis
-4. **Add observation data**: Include streamflow observations for validation
-5. **Explore examples**: See :doc:`examples` for advanced workflows
-
----
-
-Example: Bow River Watershed
-----------------------------
-
-.. literalinclude:: ../../src/symfluence/resources/config_templates/config_template.yaml
-   :language: yaml
-   :caption: Example configuration (excerpt)
-   :lines: 1-40
-
-This example performs:
-1. Domain delineation and forcing data setup
-2. Model configuration (e.g., SUMMA, FUSE, NextGen, GR4J, LSTM)
-3. Simulation execution
-4. Routing using mizuRoute
-5. Output evaluation and visualization
-
----
-
-Understanding the Workflow
---------------------------
-
-Each SYMFLUENCE run follows a structured pipeline:
-
-1. **Domain Definition** — delineate watershed or region
-2. **Data Acquisition** — retrieve and preprocess forcing datasets (ERA5, Daymet, etc.)
-3. **Model Setup** — configure supported models
-4. **Simulation** — execute model runs
-5. **Routing & Evaluation** — route flows and compute diagnostics
-6. **Reporting** — generate plots, metrics, and summaries
-
-Each step can be called individually using the workflow command: ``symfluence workflow step <step_name>`` (e.g., ``workflow step setup_project`` or ``workflow step calibrate_model``).
-
----
+   schema_version, stage ("postprocess" | "calibration"), generated_at,
+   domain, experiment_id,
+   target:     {variable, station_id, observations_path, observations_found}
+   periods:    {spinup, calibration, evaluation, test}   # [start, end] or null
+   resolution: "daily" | "native"
+   models:
+     <MODEL>:
+       source:     where the simulation (or final evaluation) came from
+       metrics:    {<period>: {KGE, r, alpha, beta, NSE, logNSE, PBIAS,
+                               RMSE, n_obs, start, end}}
+       benchmarks: {<period>: {<benchmark>: {KGE, KGE_skill}}}
+   warnings:   [messages]
+   provenance: {symfluence_version, results_csv, final_evaluation,
+                run_manifest, run_id}
+
+Missing values are ``null``. Benchmark scores (mean flow, day-of-year
+climatology, persistence; fitted on the calibration period) appear when the
+benchmark module is available and a calibration period is set.
+
+If the observations are missing, unreadable or do not overlap the
+simulation, the run still succeeds but logs a WARNING naming the expected
+file (by default
+``data/observations/streamflow/preprocessed/<DOMAIN_NAME>_streamflow_processed.csv``,
+or ``OBSERVATIONS_PATH``), prints it under the table, and records it in
+``warnings``. Run ``process_observed_data`` or set ``OBSERVATIONS_PATH`` and
+rerun ``postprocess_results``.
+
+From Python, the same information comes back from the run itself:
+
+.. code-block:: python
+
+   from symfluence import SYMFLUENCE
+
+   result = SYMFLUENCE("config_Bow_at_Banff.yaml").run()
+   result.status                       # 'completed', 'partial' or 'failed'
+   result.metrics["models"]["SUMMA"]["metrics"]["evaluation"]["KGE"]
+   result.outputs["summary_figure"]    # Path to summary.png
 
 Next Steps
 ----------
 
-- Explore the :doc:`configuration` structure in detail
-- Try the progressive :doc:`examples` for advanced applications
-- Visit :doc:`troubleshooting` for setup or runtime guidance
+- :doc:`calibration` — calibrate the model you just ran
+- :doc:`configuration` — the full YAML reference; try other models
+  (``HYDROLOGICAL_MODEL: FUSE``, ``GR``, ``HYPE``, ...)
+- :doc:`examples` — progressive tutorials from point scale to continental
+- :doc:`agent_guide` — drive all of the above with an AI agent

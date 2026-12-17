@@ -4,22 +4,20 @@
 """LISFLOOD Model Preprocessor."""
 from __future__ import annotations
 
-from datetime import datetime
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict
 from xml.etree import ElementTree as ET  # nosec B405
 
-import geopandas as gpd
 import numpy as np
 import pandas as pd
 import xarray as xr
 
-from symfluence.core.registries import R
-from symfluence.data.model_ready.forcing_reader import (
+from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
+from symfluence.core.modeling.model_ready.forcing_reader import (
     forcing_timestep_seconds,
     open_canonical_forcing,
 )
-from symfluence.models.base.base_preprocessor import BaseModelPreProcessor
+from symfluence.core.registries import R
 
 
 @R.preprocessors.add("LISFLOOD")
@@ -68,28 +66,14 @@ class LisfloodPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         for d in [self.settings_dir, self.maps_dir, self.forcing_out_dir, self.tables_dir, self.inits_dir]:
             d.mkdir(parents=True, exist_ok=True)
 
-    def _get_simulation_dates(self) -> Tuple[datetime, datetime]:
-        start_str = self._get_config_value(lambda: self.config.domain.time_start)
-        end_str = self._get_config_value(lambda: self.config.domain.time_end)
-        return pd.to_datetime(start_str).to_pydatetime(), pd.to_datetime(end_str).to_pydatetime()
-
     def _get_catchment_properties(self) -> Dict:
-        try:
-            catchment_path = self.get_catchment_path()
-            if catchment_path.exists():
-                gdf = gpd.read_file(catchment_path)
-                centroid = gdf.geometry.centroid.iloc[0]
-                lon, lat = centroid.x, centroid.y
-                utm_zone = int((lon + 180) / 6) + 1
-                hemisphere = "north" if lat >= 0 else "south"
-                utm_crs = f"EPSG:{32600 + utm_zone if hemisphere == 'north' else 32700 + utm_zone}"
-                gdf_proj = gdf.to_crs(utm_crs)
-                area_m2 = gdf_proj.geometry.area.sum()
-                elev = float(gdf.get("elev_mean", [1500])[0]) if "elev_mean" in gdf.columns else 1500.0
-                return {"lat": lat, "lon": lon, "area_m2": area_m2, "elev": elev}
-        except Exception as e:  # noqa: BLE001
-            self.logger.warning(f"Could not read catchment properties: {e}")
-        return {"lat": 51.17, "lon": -115.57, "area_m2": 2.21e9, "elev": 1500.0}
+        # Raises if the catchment shapefile is missing; never fall back to a
+        # default location (that silently builds the model somewhere else).
+        props = self.get_catchment_location()
+        if props['elev'] is None:
+            self.logger.warning("Catchment shapefile has no elev_mean column; using 1500 m for LISFLOOD elevation maps")
+            props['elev'] = 1500.0
+        return props
 
     # ------------------------------------------------------------------
     # Static map helpers
@@ -130,8 +114,7 @@ class LisfloodPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         forest_frac = float(
             self._get_config_value(
                 lambda: self.config.model.lisflood.forest_fraction,
-                default=0.3,
-                dict_key="LISFLOOD_FOREST_FRACTION",
+                dict_key='LISFLOOD_FOREST_FRACTION',
             )
         )
 
@@ -374,14 +357,15 @@ class LisfloodPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         model_dt = int(
             self._get_config_value(
                 lambda: self.config.model.lisflood.forcing_timestep,
-                default=86400,
-                dict_key="LISFLOOD_FORCING_TIMESTEP",
+                dict_key='LISFLOOD_FORCING_TIMESTEP',
             )
         )
 
         forcing_files = sorted(forcing_path.glob("*.nc"))
         if not forcing_files:
             forcing_files = sorted(forcing_path.glob("**/*.nc"))
+        # Only the forcing remapped onto this run's HRUs (issue #339).
+        forcing_files = self._select_run_forcing(forcing_files)
         if not forcing_files:
             raise FileNotFoundError(f"No forcing files found in {forcing_path}")
 
@@ -408,7 +392,7 @@ class LisfloodPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         # PET at source resolution (mm/timestep)
         doy = np.array([t.timetuple().tm_yday for t in raw_times])
-        from symfluence.models.mixins.pet_calculator import PETCalculatorMixin
+        from symfluence.core.modeling.mixins.pet_calculator import PETCalculatorMixin
 
         pet_mm_day = PETCalculatorMixin.oudin_pet_numpy(temp, doy, props["lat"])
         pet = pet_mm_day * (source_dt / 86400.0)
@@ -464,10 +448,11 @@ class LisfloodPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         raise ValueError(f"None of {var_names} found in forcing. Available: {list(ds.data_vars)}")
 
     def _estimate_pet(self, temp_c, times, lat_deg):
-        from symfluence.models.mixins.pet_calculator import PETCalculatorMixin
+        from symfluence.core.modeling.mixins.pet_calculator import PETCalculatorMixin
 
         pet_method = self._get_config_value(
-            lambda: self.config.model.lisflood.pet_method, default="oudin", dict_key="LISFLOOD_PET_METHOD"
+            lambda: self.config.model.lisflood.pet_method,
+            dict_key='LISFLOOD_PET_METHOD',
         )
 
         doy = np.array([t.timetuple().tm_yday for t in times])
@@ -481,7 +466,7 @@ class LisfloodPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
     def _get_forcing_path(self) -> Path:
         forcing_path = self._get_config_value(
-            lambda: self.config.data.forcing_path, default=None, dict_key="FORCING_PATH"
+            lambda: self.config.paths.forcing_path, default=None, dict_key="FORCING_PATH"
         )
         if forcing_path and forcing_path != "default":
             return Path(forcing_path)
@@ -520,8 +505,7 @@ class LisfloodPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         model_dt = int(
             self._get_config_value(
                 lambda: self.config.model.lisflood.forcing_timestep,
-                default=86400,
-                dict_key="LISFLOOD_FORCING_TIMESTEP",
+                dict_key='LISFLOOD_FORCING_TIMESTEP',
             )
         )
         timestep_secs = str(model_dt)
@@ -752,7 +736,7 @@ class LisfloodPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         # ---- write ----
         settings_file = self._get_config_value(
             lambda: self.config.model.lisflood.settings_file,
-            default="settings.xml",
+            dict_key='LISFLOOD_SETTINGS_FILE',
         )
         tree = ET.ElementTree(root)
         ET.indent(tree, space="  ")
@@ -766,7 +750,7 @@ class LisfloodPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
     # ------------------------------------------------------------------
     # lfbinding dictionary builder
     # ------------------------------------------------------------------
-    def _build_lfbinding_dict(  # noqa: PLR0913
+    def _build_lfbinding_dict(
         self,
         cal_start: str,
         sim_start: str,

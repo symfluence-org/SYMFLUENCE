@@ -6,6 +6,7 @@ import pytest
 
 from symfluence.core.registries import R, Registries
 from symfluence.core.registry import Registry
+from symfluence.testing import registry_snapshot
 
 # ======================================================================
 # Fixtures — isolated registries (clear before and after each test)
@@ -14,22 +15,19 @@ from symfluence.core.registry import Registry
 
 @pytest.fixture(autouse=True)
 def _clean_registries():
-    """Save and restore all registries around each test."""
-    saved = {}
-    for name, reg in Registries.all_registries().items():
-        saved[name] = (
-            dict(reg._entries),
-            dict(reg._meta),
-            dict(reg._aliases),
-        )
-        reg.clear()
-    yield
-    for name, reg in Registries.all_registries().items():
-        reg.clear()
-        entries, meta, aliases = saved[name]
-        reg._entries.update(entries)
-        reg._meta.update(meta)
-        reg._aliases.update(aliases)
+    """Save and restore all registries around each test.
+
+    The seed-then-snapshot ordering this depends on is subtle enough that it now
+    lives in ``symfluence.testing.registry_snapshot`` — a supported surface, so
+    the extracted models repo does not have to reimplement it against
+    ``Registry``'s private attributes. See that function for why spending the
+    lazy population first is load-bearing: it is what stopped
+    ``test_lowercase_delineation`` and ``test_lowercase_data_registries`` from
+    having the real ``LumpedWatershedDelineator`` replace their fake between the
+    ``add`` and the ``get``.
+    """
+    with registry_snapshot(clear=True):
+        yield
 
 
 class _FakePreprocessor:
@@ -79,7 +77,7 @@ class TestRegistryInstances:
             "preprocessors", "runners", "postprocessors", "visualizers",
             "config_adapters", "config_schemas", "config_defaults",
             "config_transformers", "config_validators",
-            "result_extractors",
+            "result_extractors", "output_adapters",
             "optimizers", "workers", "parameter_managers",
             "calibration_targets", "objectives",
             "acquisition_handlers", "dataset_handlers", "observation_handlers",

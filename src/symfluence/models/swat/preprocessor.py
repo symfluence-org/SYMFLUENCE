@@ -19,14 +19,15 @@ The heavy lifting is delegated to sub-module generators:
 from __future__ import annotations
 
 import logging
-from datetime import datetime
-from typing import Dict, Optional, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional
 
 import numpy as np
-import pandas as pd
+import xarray as xr
 
+from symfluence.core.exceptions import FileOperationError
+from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
 from symfluence.core.registries import R
-from symfluence.models.base.base_preprocessor import BaseModelPreProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -167,16 +168,6 @@ class SWATPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         self.forcing_dir.mkdir(parents=True, exist_ok=True)
         logger.info(f"Created SWAT settings directory at {self.setup_dir}")
         logger.info(f"Created SWAT forcing directory at {self.forcing_dir}")
-
-    def _get_simulation_dates(self) -> Tuple[datetime, datetime]:
-        """Get simulation start and end dates from configuration."""
-        start_str = self._get_config_value(lambda: self.config.domain.time_start)
-        end_str = self._get_config_value(lambda: self.config.domain.time_end)
-
-        start_date = pd.to_datetime(start_str)
-        end_date = pd.to_datetime(end_str)
-
-        return start_date.to_pydatetime(), end_date.to_pydatetime()
 
     def _get_catchment_properties(self) -> Dict:
         """
@@ -332,7 +323,8 @@ class SWATPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         with ds.attrs['timestep_seconds'] set, so the forcing generator never
         re-parses raw variable names.
         """
-        forcing_files = list(self.forcing_basin_path.glob("*.nc"))
+        # Only the forcing remapped onto this run's HRUs (issue #339).
+        forcing_files = self._select_run_forcing(sorted(self.forcing_basin_path.glob("*.nc")))
 
         if not forcing_files:
             merged_path = self.project_forcing_dir / 'merged_path'
@@ -342,11 +334,80 @@ class SWATPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         if not forcing_files:
             raise FileNotFoundError(f"No forcing data found in {self.forcing_basin_path}")
 
+        # A legacy untokened store can still mix remaps (a 1-HRU lumped basin
+        # average beside a 12-band elevation split). open_canonical_forcing
+        # refuses to merge mixed spatial shapes and raises ("hru {1, 12}"), which
+        # the forcing generator would otherwise swallow and replace with
+        # FABRICATED synthetic weather. Pick one spatially-compatible remap
+        # (mirrors mHM/RHESSys #376).
+        forcing_files = self._select_forcing_files(forcing_files)
+
         logger.info(f"Loading forcing from {len(forcing_files)} files")
-        from symfluence.data.model_ready.forcing_reader import open_canonical_forcing
+        from symfluence.core.modeling.model_ready.forcing_reader import open_canonical_forcing
         ds = open_canonical_forcing(forcing_files)
         ds = self.subset_to_simulation_time(ds, "Forcing")
         return ds
+
+    def _select_forcing_files(self, forcing_files: List[Path]) -> List[Path]:
+        """Deterministically choose the spatially-compatible forcing file(s).
+
+        Runs after ``_select_run_forcing`` has narrowed the basin store to the
+        files remapped onto this run's HRU set (issue #339). What remains to
+        resolve is several forcing datasets under one token and legacy
+        untokened stores: prefer the canonical ``{domain}_{dataset}_remapped_*``
+        name, then, since SWAT basin-averages its forcing to a single gage,
+        drop multi-point candidates when a single-point one is present so
+        ``open_canonical_forcing`` is handed one shape.
+
+        Raises:
+            FileOperationError: if incompatibly-shaped candidates remain.
+        """
+        files = sorted(forcing_files)
+        if len(files) <= 1:
+            return files
+
+        domain = self.domain_name.lower()
+        dataset = str(self.forcing_dataset or '').lower()
+
+        candidates = [f for f in files if f.name.lower().startswith(f"{domain}_{dataset}_remapped")]
+        if not candidates and dataset:
+            candidates = [f for f in files if dataset in f.name.lower()]
+        if not candidates:
+            candidates = [f for f in files if f.name.lower().startswith(domain)]
+        if not candidates:
+            candidates = files
+        if len(candidates) == 1:
+            return candidates
+
+        # SWAT basin-averages to one gage -> the 1-point remap is always correct.
+        sizes = {f: self._forcing_spatial_size(f) for f in candidates}
+        single = [f for f in candidates if sizes[f] == 1]
+        if single:
+            candidates = single
+
+        distinct = {sizes[f] for f in candidates}
+        if len(distinct) > 1:
+            listing = "\n".join(
+                f"  {f.name}: {sizes[f]} spatial point(s)" for f in candidates
+            )
+            raise FileOperationError(
+                f"Ambiguous SWAT forcing in {self.forcing_basin_path}: "
+                f"{len(candidates)} files match (domain={self.domain_name}, "
+                f"forcing={self.forcing_dataset}) but have incompatible spatial "
+                f"shapes; refusing to merge them.\n{listing}\n"
+                "Remove the stale/incompatible forcing file(s)."
+            )
+        return candidates
+
+    @staticmethod
+    def _forcing_spatial_size(path: Path) -> int:
+        """Return the number of spatial points (product of non-time dims)."""
+        with xr.open_dataset(path) as ds:
+            size = 1
+            for dim, length in ds.sizes.items():
+                if dim != 'time':
+                    size *= int(length)
+            return size
 
     def _extract_variable(self, ds, candidates, default_val=0.0):
         """Extract a variable from dataset by trying multiple candidate names."""

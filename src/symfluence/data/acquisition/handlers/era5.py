@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -21,11 +22,41 @@ import xarray as xr
 from symfluence.core.exceptions import DataAcquisitionError
 from symfluence.core.registries import R
 from symfluence.core.validation import validate_bounding_box, validate_numeric_range
+from symfluence.data.acquisition.cds_datasets import (
+    diagnose_cds_credentials,  # noqa: F401 — re-export for existing callers
+)
 from symfluence.geospatial.coordinate_utils import BoundingBox, get_bbox_extent
 
 from ..base import BaseAcquisitionHandler
 from .era5_cds import ERA5CDSAcquirer
-from .era5_processing import era5_to_summa_schema
+from .era5_processing import (
+    ACCUMULATION_HOURS_ATTR,
+    ARCO_ACCUMULATED_VARIABLES,
+    era5_to_summa_schema,
+)
+
+# Number of concurrent Zarr chunk reads used when materialising an ARCO
+# time-chunk.  The ARCO-ERA5 store is chunked (1 hour, 721 lat, 1440 lon), so a
+# request for a small domain is dominated by network latency on thousands of
+# independent object GETs, not by CPU.  Oversubscribing threads relative to
+# cores is therefore the correct trade-off here.  Override with
+# SYMFLUENCE_ERA5_ARCO_THREADS.
+_ARCO_READ_THREADS_DEFAULT = 32
+
+# ARCO serves one global field per (hour, variable) chunk, so its transfer cost
+# is independent of domain size. Below this many 0.25-deg cells, CDS's
+# server-side subsetting wins by orders of magnitude even with its queue.
+ARCO_CELL_BREAKEVEN = 200
+
+
+def _arco_read_threads() -> int:
+    """Concurrency for ARCO Zarr chunk reads (network-latency bound)."""
+    try:
+        n = int(os.environ.get("SYMFLUENCE_ERA5_ARCO_THREADS", _ARCO_READ_THREADS_DEFAULT))
+    except ValueError:
+        n = _ARCO_READ_THREADS_DEFAULT
+    return max(1, n)
+
 
 # Patterns indicating HDF5/netCDF engine issues on parallel filesystems
 _HDF_ERROR_PATTERNS = (
@@ -36,6 +67,13 @@ _HDF_ERROR_PATTERNS = (
     "Resource temporarily",
     "unable to synchronously",
 )
+
+
+# The HDF5 C library underneath netCDF4/h5netcdf is only thread-safe when it was
+# compiled that way, which the wheels are not.  Chunk writes from the parallel
+# acquisition path must therefore be serialised, even though they target
+# different files.
+_NETCDF_WRITE_LOCK = threading.Lock()
 
 
 def _safe_to_netcdf(ds: xr.Dataset, path: Path, encoding: dict = None,
@@ -53,6 +91,9 @@ def _safe_to_netcdf(ds: xr.Dataset, path: Path, encoding: dict = None,
     filesystems (Lustre / GPFS / BeeGFS) even when the HDF5 C library was
     compiled with forced locking or loaded before HDF5_USE_FILE_LOCKING was
     set.
+
+    Callers may invoke this concurrently from threads; the HDF5 write itself is
+    serialised (see ``_NETCDF_WRITE_LOCK``).
     """
     # Belt-and-suspenders: re-enforce locking env var in case the HDF5 C
     # library hasn't been loaded yet (it reads the var at dlopen time).
@@ -60,6 +101,14 @@ def _safe_to_netcdf(ds: xr.Dataset, path: Path, encoding: dict = None,
 
     # Materialise into memory so the write is a pure local operation
     ds = ds.load()
+
+    with _NETCDF_WRITE_LOCK:
+        _write_netcdf_with_fallbacks(ds, path, encoding, logger)
+
+
+def _write_netcdf_with_fallbacks(ds: xr.Dataset, path: Path, encoding: dict = None,
+                                 logger: logging.Logger = None) -> None:
+    """Engine-fallback ladder for a NetCDF write. Must hold ``_NETCDF_WRITE_LOCK``."""
 
     # Clear cloud-store (Zarr) encoding that can confuse NetCDF writers
     for var in ds.data_vars:
@@ -113,7 +162,8 @@ def _safe_to_netcdf(ds: xr.Dataset, path: Path, encoding: dict = None,
     import shutil
     import tempfile
 
-    tmpdir = os.environ.get('TMPDIR') or tempfile.gettempdir()  # nosec B108 — respects $TMPDIR
+    # Security rationale: respects $TMPDIR
+    tmpdir = os.environ.get('TMPDIR') or tempfile.gettempdir()
     fd, tmp_path = tempfile.mkstemp(suffix='.nc', dir=tmpdir)
     os.close(fd)
     try:
@@ -158,112 +208,6 @@ def has_cds_credentials() -> bool:
     return os.path.exists(os.path.expanduser('~/.cdsapirc')) or 'CDSAPI_KEY' in os.environ
 
 
-def diagnose_cds_credentials() -> Optional[str]:
-    """Inspect ``~/.cdsapirc`` and ``CDSAPI_*`` env vars and return a
-    human-readable description of any problem, or ``None`` if the
-    setup looks usable against the post-September-2024 CDS endpoint.
-
-    Diagnoses the specific failure modes that bit users during the
-    2024 CDS migration and that our own reviewers hit during paper
-    reproduction. Designed to be called from error-raise sites so the
-    message the user sees points at a concrete thing to fix rather
-    than a generic "credentials not found".
-
-    Returns:
-        ``None`` when credentials look valid for the new CDS endpoint,
-        otherwise a multi-line string suitable for embedding in an
-        exception message.
-    """
-    rc_path = Path(os.path.expanduser('~/.cdsapirc'))
-    env_key = os.environ.get('CDSAPI_KEY')
-    env_url = os.environ.get('CDSAPI_URL')
-
-    if not rc_path.exists() and not env_key:
-        return (
-            "No CDS API credentials found. SYMFLUENCE looked for:\n"
-            f"  1. {rc_path} (the standard cdsapi config file)\n"
-            "  2. CDSAPI_KEY / CDSAPI_URL environment variables\n"
-            "and neither was present. To set up CDS access:\n"
-            "  1. Register at https://cds.climate.copernicus.eu and "
-            "accept the data-use terms for the dataset you need\n"
-            "     (for ERA5, visit the ERA5 catalog page and click "
-            "'Accept terms' at least once).\n"
-            "  2. Copy your API key from https://cds.climate.copernicus.eu/profile\n"
-            "  3. Create ~/.cdsapirc with exactly these two lines:\n"
-            "       url: https://cds.climate.copernicus.eu/api\n"
-            "       key: <YOUR_API_KEY>\n"
-            "Alternative: you can skip ~/.cdsapirc and install gcsfs "
-            "(``pip install gcsfs``) to use the ARCO-ERA5 path on "
-            "Google Cloud, which needs no credentials."
-        )
-
-    problems: List[str] = []
-    if env_key and ':' in env_key:
-        problems.append(
-            "CDSAPI_KEY looks like the pre-September-2024 '<UID>:<API_KEY>' "
-            "format, which the new CDS rejects. Regenerate your key at "
-            "https://cds.climate.copernicus.eu/profile — the new format is a "
-            "single token, no colon."
-        )
-    if env_url and '/api/v2' in env_url:
-        problems.append(
-            f"CDSAPI_URL is set to {env_url!r}, which is the "
-            "pre-September-2024 endpoint. Change it to "
-            "'https://cds.climate.copernicus.eu/api' (no /v2)."
-        )
-
-    if rc_path.exists():
-        try:
-            rc_text = rc_path.read_text(encoding='utf-8', errors='replace')
-        except OSError as exc:
-            return (
-                f"~/.cdsapirc exists at {rc_path} but could not be read: "
-                f"{exc}. Check the file permissions."
-            )
-        rc_lines = [
-            ln.strip() for ln in rc_text.splitlines()
-            if ln.strip() and not ln.lstrip().startswith('#')
-        ]
-        rc_map = {}
-        for ln in rc_lines:
-            if ':' in ln:
-                k, _, v = ln.partition(':')
-                rc_map[k.strip().lower()] = v.strip()
-        rc_url = rc_map.get('url', '')
-        rc_key = rc_map.get('key', '')
-
-        if not rc_url:
-            problems.append(
-                f"~/.cdsapirc at {rc_path} is missing a 'url:' line. "
-                "Add: url: https://cds.climate.copernicus.eu/api"
-            )
-        elif '/api/v2' in rc_url:
-            problems.append(
-                f"~/.cdsapirc url is '{rc_url}', which is the "
-                "pre-September-2024 endpoint. Change to "
-                "'https://cds.climate.copernicus.eu/api' (no /v2)."
-            )
-        if not rc_key:
-            problems.append(
-                f"~/.cdsapirc at {rc_path} is missing a 'key:' line. "
-                "Add: key: <YOUR_API_KEY> (copy from "
-                "https://cds.climate.copernicus.eu/profile)."
-            )
-        elif ':' in rc_key:
-            problems.append(
-                "~/.cdsapirc key looks like the pre-September-2024 "
-                "'<UID>:<API_KEY>' format, which the new CDS rejects. "
-                "Regenerate at https://cds.climate.copernicus.eu/profile — "
-                "the new format is a single token, no colon."
-            )
-
-    if problems:
-        return (
-            "CDS credential setup has issue(s) that will prevent downloads:\n  - "
-            + "\n  - ".join(problems)
-        )
-    return None
-
 
 @R.acquisition_handlers.add('ERA5')
 class ERA5Acquirer(BaseAcquisitionHandler):
@@ -281,6 +225,16 @@ class ERA5Acquirer(BaseAcquisitionHandler):
     Both pathways produce equivalent SUMMA-compatible forcing files with proper
     unit conversions and variable standardization.
     """
+    def _arco_cell_count(self) -> int:
+        """Approximate number of 0.25-deg ERA5 cells the domain bbox covers."""
+        if not self.bbox:
+            return ARCO_CELL_BREAKEVEN + 1  # unknown extent: don't force CDS
+        lat_span = abs(self.bbox['lat_max'] - self.bbox['lat_min'])
+        lon_span = abs(self.bbox['lon_max'] - self.bbox['lon_min'])
+        n_lat = max(1, int(lat_span / 0.25) + 1)
+        n_lon = max(1, int(lon_span / 0.25) + 1)
+        return n_lat * n_lon
+
     def download(self, output_dir: Path) -> Path:
         """
         Download ERA5 data using automatically selected pathway.
@@ -318,21 +272,44 @@ class ERA5Acquirer(BaseAcquisitionHandler):
             env_use_cds = os.environ.get('ERA5_USE_CDS')
             if env_use_cds:
                 use_cds = env_use_cds.lower() in ('true', 'yes', '1', 'on')
-                self.logger.info(f"Using ERA5_USE_CDS from environment: {use_cds}")
+                self.logger.debug(f"Using ERA5_USE_CDS from environment: {use_cds}")
 
-        self.logger.info(f"ERA5_USE_CDS config value: {use_cds} (type: {type(use_cds)})")
+        self.logger.debug(f"ERA5_USE_CDS config value: {use_cds} (type: {type(use_cds)})")
 
         if use_cds is None:
-            # Auto-detect preference: ARCO (faster) > CDS
-            # Both pathways now have the longwave radiation fix, so prefer ARCO for speed
+            # Auto-detect. ARCO has no queue, but the store chunks each variable
+            # as one *global* field per hour, so a request pulls whole-globe
+            # chunks however small the domain is: transfer scales with
+            # hours x variables, not with area. For a handful of cells that is
+            # ~14 GB per month to keep a few KB, and CDS — which subsets
+            # server-side — is faster by orders of magnitude despite its queue.
             from importlib.util import find_spec
-            if find_spec("gcsfs") and find_spec("xarray"):
-                self.logger.info("Auto-detecting ERA5 pathway: ARCO (Google Cloud) - faster, no queue")
-                self.logger.info("  To use CDS instead, set ERA5_USE_CDS=true in config or environment")
+
+            small_domain = self._arco_cell_count() <= ARCO_CELL_BREAKEVEN
+            if small_domain and has_cds_credentials():
+                self.logger.debug(
+                    "Auto-detected CDS pathway: the domain covers ~%d grid "
+                    "cell(s); ARCO would stream whole-globe chunks for them "
+                    "(set ERA5_USE_CDS=false to force ARCO)",
+                    self._arco_cell_count(),
+                )
+                use_cds = True
+            elif find_spec("gcsfs") and find_spec("xarray"):
+                if small_domain:
+                    self.logger.warning(
+                        "Small domain (~%d cells) on the ARCO pathway: expect whole-globe "
+                        "chunk transfers. Add CDS credentials (~/.cdsapirc) for a "
+                        "server-side subset.",
+                        self._arco_cell_count(),
+                    )
+                self.logger.debug(
+                    "Auto-detected ARCO pathway (no queue); set ERA5_USE_CDS=true "
+                    "in config or environment to use CDS instead"
+                )
                 use_cds = False
             else:
                 if has_cds_credentials():
-                    self.logger.info("gcsfs not available, falling back to CDS pathway")
+                    self.logger.debug("gcsfs not available, falling back to CDS pathway")
                     use_cds = True
                 else:
                     self.logger.error("Neither gcsfs nor CDS credentials available for ERA5 download")
@@ -353,12 +330,10 @@ class ERA5Acquirer(BaseAcquisitionHandler):
             if isinstance(use_cds, str):
                 use_cds = use_cds.lower() in ('true', 'yes', '1', 'on')
 
-        self.logger.info(f"Using CDS pathway: {use_cds}")
-
         if use_cds:
-            self.logger.info("Using CDS pathway for ERA5")
+            self.logger.info("ERA5 pathway: CDS")
             try:
-                return ERA5CDSAcquirer(self.config, self.logger).download(output_dir)
+                return self._download_cds_with_retry(output_dir)
             except (
                 ImportError,
                 OSError,
@@ -396,8 +371,62 @@ class ERA5Acquirer(BaseAcquisitionHandler):
                 else:
                     self.logger.warning(base_msg, e)
 
-        self.logger.info("Using ARCO (Google Cloud) pathway for ERA5")
+        self.logger.info("ERA5 pathway: ARCO (Google Cloud)")
         return ERA5ARCOAcquirer(self.config, self.logger).download(output_dir)
+
+    # Substrings identifying a transient transport failure rather than a
+    # misconfigured CDS account. Matched against the exception text because
+    # the CDS client wraps urllib3/requests errors in its own types.
+    # The same failure set the caller treats as "CDS did not work", kept
+    # in sync so the retry sees exactly the errors the fallback would.
+    _CDS_ERRORS = (
+        ImportError, OSError, ValueError, TypeError, KeyError,
+        RuntimeError, PermissionError, DataAcquisitionError,
+    )
+
+    _CDS_TRANSIENT_MARKERS = (
+        "connectionpool", "max retries exceeded", "connection reset",
+        "connection aborted", "timed out", "timeout", "temporarily unavailable",
+        "502", "503", "504", "bad gateway", "service unavailable",
+    )
+
+    def _download_cds_with_retry(self, output_dir: Path, attempts: int = 3):
+        """Download via CDS, retrying transient transport failures.
+
+        Falling back to ARCO on the *first* error treats a dropped connection
+        the same as a bad API key, and the two want opposite responses. ARCO
+        cannot subset server-side, so on a small domain it transfers
+        whole-globe chunks: a single transient CDS hiccup was observed
+        downgrading a ~20-cell domain onto a pathway that then held ~15 GB
+        resident, starving every other job on the machine for hours. Retry
+        the transport failures; leave genuine setup errors to fall straight
+        through to the existing diagnostics.
+        """
+        import time
+
+        last_exc: Optional[BaseException] = None
+        for attempt in range(1, attempts + 1):
+            try:
+                return ERA5CDSAcquirer(self.config, self.logger).download(output_dir)
+            except self._CDS_ERRORS as exc:
+                text = f"{type(exc).__name__}: {exc}".lower()
+                if not any(m in text for m in self._CDS_TRANSIENT_MARKERS):
+                    raise
+                last_exc = exc
+                if attempt == attempts:
+                    break
+                delay = 30 * 2 ** (attempt - 1)
+                self.logger.warning(
+                    "CDS attempt %d/%d hit a transient transport error (%s). "
+                    "Retrying in %ds rather than falling back to ARCO, which "
+                    "cannot subset server-side and would transfer whole-globe "
+                    "chunks for this domain.",
+                    attempt, attempts, exc, delay,
+                )
+                time.sleep(delay)
+        if last_exc is None:  # unreachable: the loop returns or sets it
+            raise DataAcquisitionError("CDS download failed without an exception")
+        raise last_exc
 
 class ERA5ARCOAcquirer(BaseAcquisitionHandler):
     """
@@ -455,7 +484,8 @@ class ERA5ARCOAcquirer(BaseAcquisitionHandler):
         except ImportError as e:
             raise ImportError("gcsfs and xarray are required for ERA5 cloud access.") from e
 
-        gcs = gcsfs.GCSFileSystem(token="anon")  # nosec B106 - anonymous access to public GCS
+        # Security rationale: anonymous access to public GCS
+        gcs = gcsfs.GCSFileSystem(token="anon")  # nosec B106
         default_store = "gcp-public-data-arco-era5/ar/full_37-1h-0p25deg-chunk-1.zarr-v3"
         zarr_store = self._get_config_value(
             lambda: self.config.forcing.era5.zarr_path, default=default_store
@@ -493,7 +523,8 @@ class ERA5ARCOAcquirer(BaseAcquisitionHandler):
         lon_res = bbox_info["lon_resolution"]
 
         step = self._get_config_value(
-            lambda: self.config.forcing.era5.time_step_hours, default=1
+            lambda: self.config.forcing.era5.time_step_hours,
+            dict_key='ERA5_TIME_STEP_HOURS',
         )
         step = int(step)
 
@@ -543,146 +574,239 @@ class ERA5ARCOAcquirer(BaseAcquisitionHandler):
                 "Hydrological model may produce incomplete results."
             )
 
+        # --- Narrow the lazy view ONCE, before any time slicing --------------
+        # The ARCO store holds 273 variables (including 37-level fields), each
+        # chunked (1 hour, 721 lat, 1440 lon).  Two consequences drive this
+        # ordering:
+        #   * Slicing the whole 273-variable dataset rebuilds a dask graph over
+        #     every array on every monthly chunk.  Selecting the requested
+        #     variables first makes that graph ~40x cheaper to build.
+        #   * The spatial subset is time-invariant, so it belongs outside the
+        #     chunk loop.  Applying it here means each chunk's dask graph
+        #     already carries the tiny selection and the per-chunk work is a
+        #     pure time slice.
+        ds_sp = _subset_era5_bbox(
+            ds[available_vars],
+            lat_min_raw,
+            lat_max_raw,
+            lon_min,
+            lon_max,
+            wrap_longitude,
+            lat_descending,
+            (lon_min_value, lon_max_value),
+        )
+        if (
+            "latitude" not in ds_sp.dims
+            or "longitude" not in ds_sp.dims
+            or ds_sp.sizes.get("latitude", 0) == 0
+            or ds_sp.sizes.get("longitude", 0) == 0
+        ):
+            self.logger.warning(
+                "Empty spatial dimensions after bounding box selection. "
+                f"Verify BOUNDING_BOX_COORDS covers at least one ERA5 cell "
+                f"(~{lat_res:.2f}° lat x {lon_res:.2f}° lon)."
+            )
+            return output_dir
+
+        _warn_arco_transfer_volume(ds, ds_sp, available_vars, era5_start, era5_end, self.logger)
+
         output_dir.mkdir(parents=True, exist_ok=True)
         chunk_files = []
 
         # Check for skip_existing option (default True to resume interrupted downloads)
         skip_existing = self._get_config_value(
-            lambda: self.config.forcing.skip_existing_files, default=True
+            lambda: None, default=True, dict_key='FORCING_SKIP_EXISTING_FILES'
         )
 
         # Default to parallel processing if not specified
-        n_workers_cfg = self._get_config_value(lambda: self.config.system.num_processes)
+        n_workers_cfg = self._get_config_value(
+            lambda: self.config.system.num_processes, dict_key='NUM_PROCESSES'
+        )
         if n_workers_cfg is not None:
             n_workers = int(n_workers_cfg)
         else:
-            import os
             # Use available CPUs but cap at 8 to avoid overwhelming I/O
             n_workers = min(8, os.cpu_count() or 1)
 
-        self.logger.info(f"Processing ERA5 with {n_workers} workers")
+        self.logger.debug(f"Processing ERA5 with {n_workers} workers")
 
+        # Pre-check which chunks need downloading (skip existing valid files)
+        chunks_to_process = []
+        for i, (chunk_start, chunk_end) in enumerate(chunks, start=1):
+            file_year, file_month = chunk_start.year, chunk_start.month
+            chunk_file = output_dir / f"domain_{domain_name}_ERA5_merged_{file_year}{file_month:02d}.nc"
+
+            if skip_existing and chunk_file.exists():
+                try:
+                    with xr.open_dataset(chunk_file) as existing:
+                        if "time" in existing.dims and existing.sizes["time"] > 0:
+                            self.logger.debug(f"ERA5 chunk {i}/{len(chunks)} ({chunk_file.name}) already exists, skipping")
+                            chunk_files.append(chunk_file)
+                            continue
+                except (OSError, ValueError, KeyError):
+                    self.logger.debug(f"Existing file {chunk_file.name} is invalid, re-downloading")
+
+            chunks_to_process.append((i, chunk_start, chunk_end))
+
+        n_cached = len(chunk_files)
+        if not chunks_to_process:
+            self.logger.info(f"ERA5 chunks: {n_cached}/{len(chunks)} cached, nothing to download")
+            return output_dir if len(chunk_files) > 1 else (chunk_files[0] if chunk_files else output_dir)
+
+        self.logger.info(f"ERA5 chunks: {n_cached}/{len(chunks)} cached, downloading {len(chunks_to_process)}")
+
+        n_downloaded = 0
+        n_failed = 0
+        n_skipped = 0
         if n_workers <= 1:
-            for i, (chunk_start, chunk_end) in enumerate(chunks, start=1):
-                file_year, file_month = chunk_start.year, chunk_start.month
-                chunk_file = output_dir / f"domain_{domain_name}_ERA5_merged_{file_year}{file_month:02d}.nc"
-
-                # Check if file exists and is valid (skip if already downloaded)
-                if skip_existing and chunk_file.exists():
-                    try:
-                        with xr.open_dataset(chunk_file) as existing:
-                            if "time" in existing.dims and existing.sizes["time"] > 0:
-                                self.logger.info(f"✓ Skipping ERA5 chunk {i}/{len(chunks)} ({chunk_file.name}) - already exists")
-                                chunk_files.append(chunk_file)
-                                continue
-                    except (OSError, ValueError, KeyError):
-                        self.logger.info(f"  Existing file {chunk_file.name} is invalid, re-downloading")
-
-                self.logger.info(f"Processing ERA5 chunk {i}/{len(chunks)}: {chunk_start.strftime('%Y-%m')} to {chunk_end.strftime('%Y-%m')}")
-                time_start = chunk_start if i == 1 else chunk_start - pd.Timedelta(hours=step)
-                ds_t = ds.sel(time=slice(time_start, chunk_end))
-                if "time" not in ds_t.dims or ds_t.sizes["time"] < 2: continue
-                ds_ts = _subset_era5_bbox(
-                    ds_t,
-                    lat_min_raw,
-                    lat_max_raw,
-                    lon_min,
-                    lon_max,
-                    wrap_longitude,
-                    lat_descending,
-                    (lon_min_value, lon_max_value),
+            for i, chunk_start, chunk_end in chunks_to_process:
+                self.logger.debug(f"Processing ERA5 chunk {i}/{len(chunks)}: {chunk_start.strftime('%Y-%m')} to {chunk_end.strftime('%Y-%m')}")
+                _, cf, status = _process_era5_chunk_threadsafe(
+                    i,
+                    (chunk_start, chunk_end),
+                    ds_sp,
+                    step,
+                    output_dir,
+                    domain_name,
+                    len(chunks),
+                    self.logger,
                 )
-
-                # Check for empty spatial dimensions (bounding box too small for grid resolution)
-                if "latitude" not in ds_ts.dims or "longitude" not in ds_ts.dims:
-                    self.logger.warning(f"Chunk {i}: Missing spatial dimensions after bounding box selection")
-                    continue
-                if ds_ts.sizes.get("latitude", 0) == 0 or ds_ts.sizes.get("longitude", 0) == 0:
-                    self.logger.warning(
-                        f"Chunk {i}: Empty spatial dimensions after bounding box selection. "
-                        f"Verify BOUNDING_BOX_COORDS covers at least one ERA5 cell "
-                        f"(~{lat_res:.2f}° lat x {lon_res:.2f}° lon)."
-                    )
-                    continue
-
-                if step > 1 and "time" in ds_ts.dims: ds_ts = ds_ts.isel(time=slice(0, None, step))
-                if "time" not in ds_ts.dims or ds_ts.sizes["time"] < 2: continue
-                ds_chunk = era5_to_summa_schema(ds_ts[[v for v in available_vars if v in ds_ts.data_vars]], source='arco', logger=self.logger)
-                if "time" not in ds_chunk.dims or ds_chunk.sizes["time"] < 1: continue
-                # chunk_file already defined at start of loop
-                encoding = {var: {"zlib": True, "complevel": 1, "chunksizes": (min(168, ds_chunk.sizes["time"]), ds_chunk.sizes["latitude"], ds_chunk.sizes["longitude"])} for var in ds_chunk.data_vars}
-                _safe_to_netcdf(ds_chunk, chunk_file, encoding=encoding, logger=self.logger)
-                self.logger.info(f"✓ Successfully saved ERA5 chunk {i}/{len(chunks)} to {chunk_file.name}")
-                chunk_files.append(chunk_file)
+                if cf:
+                    chunk_files.append(cf)
+                    n_downloaded += 1
+                elif status.startswith("skipped"):
+                    n_skipped += 1
+                    self.logger.debug(f"ERA5 chunk {i}/{len(chunks)} skipped: {status}")
+                else:
+                    n_failed += 1
+                    self.logger.debug(f"ERA5 chunk {i}/{len(chunks)} failed: {status}")
         else:
             from concurrent.futures import ThreadPoolExecutor
 
-            # Pre-check which chunks need downloading (skip existing valid files)
-            chunks_to_process = []
-            for i, (chunk_start, chunk_end) in enumerate(chunks, start=1):
-                file_year, file_month = chunk_start.year, chunk_start.month
-                chunk_file = output_dir / f"domain_{domain_name}_ERA5_merged_{file_year}{file_month:02d}.nc"
+            def process_chunk(i, chunk_start, chunk_end):
+                return _process_era5_chunk_threadsafe(
+                    i,
+                    (chunk_start, chunk_end),
+                    ds_sp,
+                    step,
+                    output_dir,
+                    domain_name,
+                    len(chunks),
+                    self.logger,
+                )
+            with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                futures = [ex.submit(process_chunk, i, cs, ce) for i, cs, ce in chunks_to_process]
+                for future in futures:
+                    idx, cf, status = future.result()
+                    if cf:
+                        chunk_files.append(cf)
+                        n_downloaded += 1
+                    elif status.startswith("skipped"):
+                        n_skipped += 1
+                        self.logger.debug(f"ERA5 chunk {idx}/{len(chunks)} skipped: {status}")
+                    else:
+                        n_failed += 1
+                        self.logger.debug(f"ERA5 chunk {idx}/{len(chunks)} failed: {status}")
 
-                if skip_existing and chunk_file.exists():
-                    try:
-                        with xr.open_dataset(chunk_file) as existing:
-                            if "time" in existing.dims and existing.sizes["time"] > 0:
-                                self.logger.info(f"✓ Skipping ERA5 chunk {i}/{len(chunks)} ({chunk_file.name}) - already exists")
-                                chunk_files.append(chunk_file)
-                                continue
-                    except (OSError, ValueError, KeyError):
-                        self.logger.info(f"  Existing file {chunk_file.name} is invalid, re-downloading")
-
-                chunks_to_process.append((i, chunk_start, chunk_end))
-
-            if not chunks_to_process:
-                self.logger.info("All ERA5 chunks already downloaded, skipping acquisition")
-            else:
-                self.logger.info(f"Downloading {len(chunks_to_process)}/{len(chunks)} ERA5 chunks (skipped {len(chunks) - len(chunks_to_process)} existing)")
-
-                def process_chunk(i, chunk_start, chunk_end):
-                    return _process_era5_chunk_threadsafe(
-                        i,
-                        (chunk_start, chunk_end),
-                        ds,
-                        available_vars,
-                        step,
-                        lat_min_raw,
-                        lat_max_raw,
-                        lon_min,
-                        lon_max,
-                        wrap_longitude,
-                        lat_descending,
-                        lon_min_value,
-                        lon_max_value,
-                        output_dir,
-                        domain_name,
-                        len(chunks),
-                        self.logger,
-                    )
-                with ThreadPoolExecutor(max_workers=n_workers) as ex:
-                    futures = [ex.submit(process_chunk, i, cs, ce) for i, cs, ce in chunks_to_process]
-                    for future in futures:
-                        _, cf, _ = future.result()
-                        if cf: chunk_files.append(cf)
+        summary = f"{n_downloaded} chunks downloaded, {n_failed} failed"
+        if n_skipped:
+            # A skipped chunk materialized empty (e.g. short time dim): the
+            # output has a gap in its time series, so it warrants a warning.
+            summary += f", {n_skipped} skipped (empty slice - gap in time series)"
+        if n_failed or n_skipped:
+            self.logger.warning(f"ERA5 download finished with gaps: {summary}")
+        else:
+            self.logger.info(summary)
 
         return output_dir if len(chunk_files) > 1 else (chunk_files[0] if chunk_files else output_dir)
+
+
+def _materialize_era5_chunk(
+    ds_sp: xr.Dataset,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    step: int,
+) -> Optional[xr.Dataset]:
+    """Materialise one time-chunk of an already variable- and space-subset ARCO view.
+
+    ``ds_sp`` must already carry only the requested variables and the requested
+    grid cells: on the ARCO store the Zarr chunk is (1 hour, 721 lat, 1440 lon),
+    so every fetched chunk is a full global field and the only thing that bounds
+    the transfer is how few (variable, hour) pairs the graph touches.
+
+    The subset is materialised exactly once here.  De-accumulation, the longwave
+    sanity check and the NetCDF write then all operate on numpy, so no Zarr chunk
+    is ever fetched twice.
+
+    Returns ``None`` when the slice holds fewer than two timesteps (ARCO
+    de-accumulation needs a preceding step).
+    """
+    ds_t = ds_sp.sel(time=slice(start, end))
+    if "time" not in ds_t.dims or ds_t.sizes["time"] < 2:
+        return None
+    if step > 1:
+        # Accumulated fields are per-hour totals: sum the ``step`` hours ending
+        # at each kept timestamp instead of keeping one hour in ``step``.
+        for name in ARCO_ACCUMULATED_VARIABLES:
+            if name in ds_t.data_vars:
+                ds_t[name] = ds_t[name].rolling(time=step, min_periods=step).sum()
+        ds_t = ds_t.isel(time=slice(0, None, step))
+    ds_t.attrs[ACCUMULATION_HOURS_ATTR] = step
+    if ds_t.sizes["time"] < 2:
+        return None
+
+    try:
+        import dask
+    except ImportError:
+        return ds_t.load()
+
+    # Reads are network-latency bound (thousands of independent object GETs),
+    # so thread count is deliberately decoupled from core count.
+    with dask.config.set(scheduler="threads", num_workers=_arco_read_threads()):
+        return ds_t.load()
+
+
+def _warn_arco_transfer_volume(
+    ds: xr.Dataset,
+    ds_sp: xr.Dataset,
+    available_vars: List[str],
+    era5_start: pd.Timestamp,
+    era5_end: pd.Timestamp,
+    logger: logging.Logger,
+) -> None:
+    """Warn when the ARCO chunking makes this request pathologically wasteful.
+
+    ARCO-ERA5 stores one global field per Zarr chunk, so the transfer scales with
+    (hours x variables), not with domain size.  A single-cell domain still pulls
+    the whole globe for every hour of every variable.  Surface the ratio so the
+    user can choose the CDS pathway (server-side subsetting) instead of silently
+    waiting on hundreds of GB.
+    """
+    try:
+        globe_cells = ds.sizes["latitude"] * ds.sizes["longitude"]
+        kept_cells = ds_sp.sizes["latitude"] * ds_sp.sizes["longitude"]
+        n_hours = int((era5_end - era5_start) / pd.Timedelta(hours=1)) + 1
+        chunk_mb = globe_cells * 4 / 1e6  # float32, uncompressed
+        est_gb = n_hours * len(available_vars) * chunk_mb / 1000.0
+    except (KeyError, ZeroDivisionError, TypeError):
+        return
+
+    if est_gb < 20:
+        return
+    logger.warning(
+        "ARCO-ERA5 stores one global field per Zarr chunk, so this request must "
+        f"stream roughly {est_gb:.0f} GB to keep {kept_cells} grid cell(s) "
+        f"({globe_cells // max(kept_cells, 1)}x waste). For small domains the CDS "
+        "pathway subsets server-side and is far cheaper: set ERA5_USE_CDS: true "
+        "with ~/.cdsapirc credentials."
+    )
 
 
 def _process_era5_chunk_threadsafe(
     idx,
     times,
-    ds,
-    vars,
+    ds_sp,
     step,
-    lat_min,
-    lat_max,
-    lon_min,
-    lon_max,
-    wrap_lon,
-    lat_descending,
-    lon_min_value,
-    lon_max_value,
     out_dir,
     dom,
     total,
@@ -691,24 +815,12 @@ def _process_era5_chunk_threadsafe(
     """
     Process a single ERA5 time chunk in a thread-safe manner for parallel execution.
 
-    This function handles one monthly chunk of ERA5 data within a parallel processing
-    workflow. It performs temporal and spatial subsetting, optional temporal resampling,
-    and conversion to SUMMA-compatible format.
-
     Args:
         idx: Chunk index number (1-based) for tracking progress
         times: Tuple of (start_time, end_time) for this chunk
-        ds: Xarray dataset containing full ERA5 data
-        vars: List of ERA5 variables to extract
+        ds_sp: Lazy ARCO view already narrowed to the requested variables and the
+            requested grid cells (see ``_materialize_era5_chunk``)
         step: Temporal step for resampling (e.g., 3 for every 3 hours)
-        lat_min: Minimum latitude for spatial subsetting
-        lat_max: Maximum latitude for spatial subsetting
-        lon_min: Minimum longitude for spatial subsetting (normalized to 0-360)
-        lon_max: Maximum longitude for spatial subsetting (normalized to 0-360)
-        wrap_lon: Whether longitude wraps across antimeridian
-        lat_descending: Whether latitude coordinates are descending
-        lon_min_value: Minimum longitude value in dataset
-        lon_max_value: Maximum longitude value in dataset
         out_dir: Output directory for processed chunk
         dom: Domain name for output filename
         total: Total number of chunks (for logging)
@@ -723,38 +835,21 @@ def _process_era5_chunk_threadsafe(
     Note:
         - Adds one extra timestep before chunk_start (except for first chunk) to ensure continuity
         - Skips chunks with insufficient time dimension (<2 timesteps)
-        - Checks for empty spatial dimensions after bbox selection
         - Applies zlib compression with complevel=1 for faster writing
         - Thread-safe: Each invocation operates on independent data slices
     """
     start, end = times
     try:
         ts = start if idx == 1 else start - pd.Timedelta(hours=step)
-        ds_t = ds.sel(time=slice(ts, end))
-        if "time" not in ds_t.dims or ds_t.sizes["time"] < 2: return idx, None, "skipped"
-        ds_ts = _subset_era5_bbox(
-            ds_t,
-            lat_min,
-            lat_max,
-            lon_min,
-            lon_max,
-            wrap_lon,
-            lat_descending,
-            (lon_min_value, lon_max_value),
-        )
-
-        # Check for empty spatial dimensions
-        if "latitude" not in ds_ts.dims or "longitude" not in ds_ts.dims:
-            return idx, None, "skipped: missing spatial dimensions"
-        if ds_ts.sizes.get("latitude", 0) == 0 or ds_ts.sizes.get("longitude", 0) == 0:
-            return idx, None, "skipped: empty spatial dimensions after bbox selection"
-
-        if step > 1 and "time" in ds_ts.dims: ds_ts = ds_ts.isel(time=slice(0, None, step))
-        if "time" not in ds_ts.dims or ds_ts.sizes["time"] < 2: return idx, None, "skipped"
-        ds_chunk = era5_to_summa_schema(ds_ts[[v for v in vars if v in ds_ts.data_vars]], source='arco', logger=logger)
+        ds_ts = _materialize_era5_chunk(ds_sp, ts, end, step)
+        if ds_ts is None:
+            return idx, None, "skipped"
+        ds_chunk = era5_to_summa_schema(ds_ts, source='arco', logger=logger)
         cf = out_dir / f"domain_{dom}_ERA5_merged_{start.year}{start.month:02d}.nc"
         encoding = {v: {"zlib": True, "complevel": 1, "chunksizes": (min(168, ds_chunk.sizes["time"]), ds_chunk.sizes["latitude"], ds_chunk.sizes["longitude"])} for v in ds_chunk.data_vars}
         _safe_to_netcdf(ds_chunk, cf, encoding=encoding, logger=logger)
+        if logger:
+            logger.debug(f"Saved ERA5 chunk {idx}/{total} to {cf.name}")
         return idx, cf, "success"
     except KeyError as e:
         return idx, None, f"missing variable or dimension: {e}"

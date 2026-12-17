@@ -13,9 +13,10 @@ mizuRoute is a river network routing model developed at NCAR.
 """
 from __future__ import annotations
 
-from symfluence.cli.services import (
+from symfluence.core.build import (
     get_common_build_environment,
     get_netcdf_detection,
+    get_safe_build_path,
 )
 from symfluence.core.registries import R
 
@@ -33,6 +34,7 @@ def get_mizuroute_build_instructions():
     """
     common_env = get_common_build_environment()
     netcdf_detect = get_netcdf_detection()
+    safe_build_path = get_safe_build_path()
 
     return {
         'description': 'Mizukami routing model for river network routing',
@@ -46,6 +48,9 @@ def get_mizuroute_build_instructions():
         'build_commands': [
             common_env,
             netcdf_detect,
+            # Relocate onto a Make/shell-safe path (spaces / '@' in the install
+            # path, e.g. Google Drive) BEFORE entering the build directory.
+            safe_build_path,
             r'''
 # Build mizuRoute - edit Makefile directly (it doesn't use env vars)
 cd route/build
@@ -92,7 +97,13 @@ echo "=== Configuring Makefile ==="
 perl -i -pe "s|^FC\s*=.*$|FC = gnu|" Makefile
 perl -i -pe "s|^FC_EXE\s*=.*$|FC_EXE = ${FC:-gfortran}|" Makefile
 perl -i -pe "s|^EXE\s*=.*$|EXE = mizuRoute.exe|" Makefile
-perl -i -pe "s|^F_MASTER\s*=.*$|F_MASTER = $F_MASTER_PATH/|" Makefile
+# Pass the path as an argument (shifted off @ARGV in BEGIN) to a
+# single-quoted perl program.  Interpolating it into a double-quoted perl
+# replacement treats an '@' (e.g. a Google Drive path like
+# GoogleDrive-user@gmail.com) as an array and silently deletes it.  Not via
+# the environment either: on Windows, Git for Windows' perl started from
+# MSYS2's bash drops per-command env vars, which left F_MASTER empty.
+perl -i -pe 'BEGIN { $v = shift } s|^F_MASTER\s*=.*$|F_MASTER = $v|' -- "$F_MASTER_PATH/" Makefile
 perl -i -pe "s|^\s*NCDF_PATH\s*=.*$|NCDF_PATH = ${NETCDF_FORTRAN}|" Makefile
 perl -i -pe "s|^isOpenMP\s*=.*$|isOpenMP = ${MIZUROUTE_OPENMP:-no}|" Makefile
 
@@ -156,9 +167,16 @@ fi
 esac
 
 # Build
+# SYMF_MAKE_TMP (from the common build environment) passes a native
+# Windows temp dir to make's children on the command line — env vars do
+# not survive the Git-bash -> MSYS2-make runtime hop, and without a
+# usable TMPDIR gfortran fails with "Cannot create temporary file in
+# C:\Windows\".  Empty (expands to nothing) on non-Windows.
+# F_MASTER also goes on the command line (as FUSE does), so a Makefile edit
+# that silently fails cannot send make to a relative build/src/.
 make clean || true
 echo "Building mizuRoute..."
-make 2>&1 | tee build.log || true
+make "${SYMF_MAKE_TMP[@]}" F_MASTER="$F_MASTER_PATH/" 2>&1 | tee build.log || true
 
 if [ -f "../bin/mizuRoute.exe" ]; then
     echo "Build successful - executable at ../bin/mizuRoute.exe"

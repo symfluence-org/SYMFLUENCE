@@ -19,8 +19,8 @@ from pathlib import Path
 import numpy as np
 import xarray as xr
 
+from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
 from symfluence.core.registries import R
-from symfluence.models.base.base_preprocessor import BaseModelPreProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -83,10 +83,7 @@ class CLMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
     def _get_install_path(self) -> Path:
         """Resolve CLM install path."""
-        install_path = self._get_config_value(
-            lambda: self.config.model.clm.install_path,
-            default='default', dict_key='CLM_INSTALL_PATH'
-        )
+        install_path = self._get_config_value(lambda: self.config.model.clm.install_path, dict_key='CLM_INSTALL_PATH')
         if install_path == 'default':
             code_dir = self._get_config_value(
                 lambda: self.config.system.code_dir,
@@ -153,6 +150,7 @@ class CLMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             output_dir=self.forcing_dir,
             lat=lat, lon=lon,
             start_date=str(start_date), end_date=str(end_date),
+            forcing_selector=self._select_run_forcing,
         )
 
     def _generate_topo_forcing(self) -> None:

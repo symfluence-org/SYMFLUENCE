@@ -11,6 +11,7 @@ Handles MESH parameter bounds, normalization, and .ini file updates.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -19,10 +20,18 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from symfluence.core.calibration.parameters.base_parameter_manager import BaseParameterManager
+from symfluence.core.calibration.parameters.parameter_bounds_registry import get_mesh_bounds
+from symfluence.core.logging_utils import log_once
 from symfluence.core.mixins.project import resolve_data_subdir
 from symfluence.core.registries import R
-from symfluence.optimization.core.base_parameter_manager import BaseParameterManager
-from symfluence.optimization.core.parameter_bounds_registry import get_mesh_bounds
+
+from ..errors import MESHConfigurationError, MESHInputError
+from .forcing_scaling import FORCING_PARAMS, apply_forcing_corrections, read_applied
+from .glacier_parameters import ICE_CLASS, ICE_HYDRO, LAND_HYDRO, ice_mask, update_gru_arrays
+
+#: Soil texture rows (CLASS records 14/15) set in every layer of land GRUs.
+TEXTURE_MARKERS = {'SAND': 'xSAND', 'CLAY': 'xCLAY'}
 
 logger = logging.getLogger(__name__)
 
@@ -32,31 +41,89 @@ class MESHParameterManager(BaseParameterManager):
 
     # Marker comments used by meshflow to identify parameter lines in CLASS.ini
     # Maps: marker substring -> (expected param names at each position, total_value_count)
-    # Vegetation lines use 9 values: 5xFCAN/LNZ0/ALVC/ALIC + 4xLAMX/LAMN/CMAS/ROOT
     # Only params listed in param_file_map are detected (others are skipped).
+    # NOTE: vegetation params are NOT positioned here — see VEG_PARAM_LAYOUT.
     CLASS_LINE_MARKERS = {
-        'DRN/SDEP': (['DRN', 'SDEP', 'FARE', 'DD'], 4),
+        'DRN/SDEP': (['DRN', 'SDEP', None, 'DD'], 4),
         'XSLP/XDRAINH/MANN/KSAT': (['XSLP', 'XDRAINH', 'MANN_CLASS', 'KSAT'], 5),
-        'FCAN': ([None, None, None, None, None, 'LAMX', None, None, None], 9),
-        '5xLNZ0/4xLAMN': ([None, None, None, None, None, 'LAMN', None, None, None], 9),
-        '5xALVC/4xCMAS': ([None, None, None, None, None, 'CMAS', None, None, None], 9),
-        'ALIC': ([None, None, None, None, None, 'ROOT', None, None, None], 9),
-        'RSMN': (['RSMIN', None, None, None, 'QA50', None, None, None], 8),
-        '4xVPDA/4xVPDB': (['VPDA', None, None, None, None, None, None, None], 8),
-        '4xPSGA/4xPSGB': (['PSGA', None, None, None, None, None, None, None], 8),
+        'FCAN': ([None] * 9, 9),
+        '5xLNZ0/4xLAMN': ([None] * 9, 9),
+        '5xALVC/4xCMAS': ([None] * 9, 9),
+        'ALIC': ([None] * 9, 9),
+        'RSMN': ([None] * 8, 8),
+        '4xVPDA/4xVPDB': ([None] * 8, 8),
+        '4xPSGA/4xPSGB': ([None] * 8, 8),
     }
 
-    # Default multipliers for landcover-specific parameter scaling
-    # These allow differentiated soil/surface parameters by landcover type
-    # Keys are NALCMS/IGBP class IDs, values are multiplier dictionaries
-    DEFAULT_LANDCOVER_MULTIPLIERS = {
-        1: {'KSAT': 0.8, 'SDEP': 1.2, 'MANN_CLASS': 1.5},   # Needleleaf forest: slower infiltration, deeper soil, rougher
-        8: {'KSAT': 1.0, 'SDEP': 1.0, 'MANN_CLASS': 1.2},   # Shrubland: moderate
-        9: {'KSAT': 0.9, 'SDEP': 1.1, 'MANN_CLASS': 1.3},   # Broadleaf deciduous: similar to needleleaf
-        10: {'KSAT': 1.2, 'SDEP': 0.9, 'MANN_CLASS': 0.8},  # Grassland: faster infiltration, shallower, smoother
-        15: {'KSAT': 0.5, 'SDEP': 0.3, 'MANN_CLASS': 0.5},  # Snow/Ice: very low infiltration, minimal soil
-        16: {'KSAT': 1.5, 'SDEP': 0.5, 'MANN_CLASS': 0.6},  # Barren: fast infiltration (fractured rock), shallow soil
+    # CLASS carries one value per canopy category (needleleaf, broadleaf, crops,
+    # grass) in each vegetation parameter group. Only the category whose FCAN is
+    # non-zero is active for a GRU; a value written to any other column is inert
+    # (it silently does nothing) and, when it activates an otherwise-absent
+    # category, can drive CLASS into a snow-energy-balance crash.
+    #
+    # The column is therefore NOT fixed: it is ``group_start + active_canopy_index``,
+    # where the active index comes from the block's FCAN line. This mirrors how
+    # CLASSFileManager.apply_field_overrides targets the active column.
+    #
+    # Map: param -> (line marker, group start position, values on line)
+    VEG_PARAM_LAYOUT = {
+        'LAMX':  ('5xFCAN/4xLAMX', 5, 9),
+        'LAMN':  ('5xLNZ0/4xLAMN', 5, 9),
+        'CMAS':  ('5xALVC/4xCMAS', 5, 9),
+        'ROOT':  ('5xALIC/4xROOT', 5, 9),
+        'RSMIN': ('4xRSMN/4xQA50', 0, 8),
+        'QA50':  ('4xRSMN/4xQA50', 4, 8),
+        'VPDA':  ('4xVPDA/4xVPDB', 0, 8),
+        'VPDB':  ('4xVPDA/4xVPDB', 4, 8),
+        'PSGA':  ('4xPSGA/4xPSGB', 0, 8),
     }
+
+    # Line offsets of each vegetation parameter relative to the block's
+    # DRN/SDEP line (CLASS line 12), used to locate the line in every GRU block.
+    VEG_LINE_OFFSET_FROM_DRN = {
+        'LAMX': -7, 'LAMN': -6, 'CMAS': -5, 'ROOT': -4,
+        'RSMIN': -3, 'QA50': -3, 'VPDA': -2, 'VPDB': -2, 'PSGA': -1,
+    }
+
+    # Number of canopy categories in a CLASS 4x vegetation group.
+    N_CANOPY_CATEGORIES = 4
+
+    # Default multipliers for landcover-specific parameter scaling (opt-in via
+    # MESH_USE_LANDCOVER_MULTIPLIERS), one table per land-cover classification
+    # the MESH preprocessor can label GRUs with (MESHConfigDefaults). The keys
+    # are class ids of that classification and are matched against the class
+    # id each CLASS block carries on its own MID record. A block whose class
+    # is not listed (or that carries no land-cover label) gets 1.0. Which
+    # table applies follows the land-cover statistics the setup was built
+    # from (MESHConfigDefaults.detect_landcover_classification). For any other
+    # classification supply MESH_LANDCOVER_MULTIPLIERS.
+    DEFAULT_LANDCOVER_MULTIPLIERS = {  # NALCMS 2020
+        1: {'KSAT': 0.8, 'SDEP': 1.2, 'MANN_CLASS': 1.5},   # Temperate/sub-polar needleleaf forest: slower infiltration, deeper soil, rougher
+        5: {'KSAT': 0.9, 'SDEP': 1.1, 'MANN_CLASS': 1.3},   # Temperate/sub-polar broadleaf deciduous forest: similar to needleleaf
+        8: {'KSAT': 1.0, 'SDEP': 1.0, 'MANN_CLASS': 1.2},   # Temperate/sub-polar shrubland: moderate
+        10: {'KSAT': 1.2, 'SDEP': 0.9, 'MANN_CLASS': 0.8},  # Temperate/sub-polar grassland: faster infiltration, shallower, smoother
+        16: {'KSAT': 1.5, 'SDEP': 0.5, 'MANN_CLASS': 0.6},  # Barren lands: fast infiltration (fractured rock), shallow soil
+        19: {'KSAT': 0.5, 'SDEP': 0.3, 'MANN_CLASS': 0.5},  # Snow and ice: very low infiltration, minimal soil
+    }
+    # The same six land covers under their IGBP (MODIS MCD12Q1) ids.
+    IGBP_LANDCOVER_MULTIPLIERS = {
+        1: DEFAULT_LANDCOVER_MULTIPLIERS[1],    # Evergreen needleleaf forest
+        3: DEFAULT_LANDCOVER_MULTIPLIERS[1],    # Deciduous needleleaf forest
+        4: DEFAULT_LANDCOVER_MULTIPLIERS[5],    # Deciduous broadleaf forest
+        6: DEFAULT_LANDCOVER_MULTIPLIERS[8],    # Closed shrubland
+        7: DEFAULT_LANDCOVER_MULTIPLIERS[8],    # Open shrubland
+        10: DEFAULT_LANDCOVER_MULTIPLIERS[10],  # Grassland
+        16: DEFAULT_LANDCOVER_MULTIPLIERS[16],  # Barren or sparsely vegetated
+        15: DEFAULT_LANDCOVER_MULTIPLIERS[19],  # Permanent snow and ice
+    }
+    LANDCOVER_MULTIPLIER_TABLES = {
+        'nalcms': DEFAULT_LANDCOVER_MULTIPLIERS,
+        'igbp': IGBP_LANDCOVER_MULTIPLIERS,
+    }
+
+    # Parameters written as one value per river class in
+    # MESH_parameters_hydrology.ini; a calibrated value replaces every column.
+    RIVER_CLASS_PARAMS = frozenset({'WF_R2', 'R2N', 'R1N', 'PWR', 'FLZ'})
 
     def __init__(self, config: Dict, logger: logging.Logger, mesh_settings_dir: Path):
         super().__init__(config, logger, mesh_settings_dir)
@@ -78,7 +145,8 @@ class MESHParameterManager(BaseParameterManager):
             # Hydrology: FLZ/PWR (baseflow recession)
             #
             # Excluded from default:
-            #   ZSNL/ZPLS — ponding depth params, minimal streamflow impact
+            #   ZSNL — snow depth for full cover; opt in for snow observations
+            #   ZPLS — ponding depth over snow
             #   RCHARG — groundwater recharge; can cause water balance issues
             #             without paired DRAINFRAC
             #   WF_R2/R2N — routing params, inert in noroute mode (auto-removed
@@ -114,10 +182,13 @@ class MESHParameterManager(BaseParameterManager):
         # NOTE: meshflow creates MESH_parameters_hydrology.ini with ZSNL, ZPLS, ZPLG, WF_R2
         # CLASS.ini has fixed-format parameters that control runoff generation
         self.param_file_map = {
+            **{key: 'CLASS' for key in ICE_CLASS},
+            **{key: 'hydrology' for key in ICE_HYDRO},
             # CLASS.ini parameters (fixed-format, control runoff)
             'KSAT': 'CLASS',      # Saturated hydraulic conductivity (mm/hr) - Line 13, pos 4
             'DRN': 'CLASS',       # Drainage parameter - Line 12, pos 1
             'SDEP': 'CLASS',      # Soil depth (m) - Line 12, pos 2
+            'DD': 'CLASS',        # Drainage density - Line 12, pos 4
             'XSLP': 'CLASS',      # Slope - Line 13, pos 1
             'XDRAINH': 'CLASS',   # Horizontal drainage - Line 13, pos 2
             'MANN_CLASS': 'CLASS', # Manning for overland flow - Line 13, pos 3
@@ -139,12 +210,17 @@ class MESHParameterManager(BaseParameterManager):
             'PWR': 'hydrology',    # Power coefficient for LZS drainage
             # Legacy parameters (may not exist in meshflow-generated files)
             # FRZTH is a soil parameter written to hydrology.ini via key-value format.
-            # Note: FREZTH in run_options is a separate flag (frozen soil infiltration on/off);
+            # FREZTH is a distinct glacier pond-refreezing temperature (degrees C);
             # FRZTH here is the frozen soil infiltration *threshold* depth (m).
             'FRZTH': 'hydrology',
             'MANN': 'hydrology',
             'RCHARG': 'hydrology', 'DRAINFRAC': 'hydrology', 'BASEFLW': 'hydrology',
             'DTMINUSR': 'routing',  # In main MESH_parameters.txt
+            # Soil texture of land GRUs (all layers); CLASS derives vertical
+            # hydraulic properties from these, not from the KSAT record.
+            'SAND': 'CLASS', 'CLAY': 'CLASS',
+            # Forcing corrections written into a private forcing copy.
+            **{key: 'forcing' for key in FORCING_PARAMS},
         }
 
         # CLASS.ini line mappings (0-indexed line number, 0-indexed position in line)
@@ -155,22 +231,65 @@ class MESHParameterManager(BaseParameterManager):
 
         # Multi-GRU parameter distribution settings
         # MESH_APPLY_PARAMS_ALL_GRUS: Apply calibrated params to all landcover classes (default: True)
-        # MESH_USE_LANDCOVER_MULTIPLIERS: Apply landcover-specific multipliers (default: True)
+        # MESH_USE_LANDCOVER_MULTIPLIERS: Apply landcover-specific multipliers (default: False)
         self.apply_to_all_grus = self._get_config_value(lambda: None, default=True, dict_key='MESH_APPLY_PARAMS_ALL_GRUS')
-        self.use_landcover_multipliers = self._get_config_value(lambda: None, default=True, dict_key='MESH_USE_LANDCOVER_MULTIPLIERS')
+        self.use_landcover_multipliers = self._get_config_value(lambda: None, default=False, dict_key='MESH_USE_LANDCOVER_MULTIPLIERS')
 
-        # Load custom multipliers from config or use defaults
-        self.landcover_multipliers = self._get_config_value(
-            lambda: None, default=self.DEFAULT_LANDCOVER_MULTIPLIERS, dict_key='MESH_LANDCOVER_MULTIPLIERS'
+        # Load custom multipliers from config or use defaults. Keys are the
+        # land-cover class ids found on the CLASS blocks' MID records (YAML/JSON
+        # may deliver them as strings).
+        custom_multipliers = self._get_config_value(
+            lambda: None, default=None, dict_key='MESH_LANDCOVER_MULTIPLIERS'
         )
+        if custom_multipliers is not None:
+            self.landcover_multipliers = self._normalise_multipliers(custom_multipliers)
+        elif self.use_landcover_multipliers:
+            self.landcover_multipliers = self._normalise_multipliers(self._default_multiplier_table())
+        else:
+            self.landcover_multipliers = {}
 
         # Detect all GRU blocks in CLASS.ini for multi-GRU parameter distribution
         self.all_gru_blocks = self._detect_all_gru_blocks()
 
-        # Build mapping from block index to NALCMS class ID for multipliers
-        # This reads the landcover stats CSV to determine which NALCMS classes
-        # correspond to which CLASS.ini blocks (blocks are ordered by frac_* column order)
-        self.block_to_nalcms = self._build_block_to_nalcms_mapping()
+    def _default_multiplier_table(self) -> Dict[int, Dict[str, float]]:
+        """Built-in multiplier table for the classification of this setup's class ids.
+
+        The ids on the MID records are those of the land-cover statistics the
+        setup was built from, so the classification is detected from that file
+        exactly as the preprocessor does. It is an error when it cannot be
+        determined: NALCMS and IGBP share the ids 1..17 with different meanings.
+        """
+        from symfluence.core.mixins.project import resolve_data_subdir
+        from symfluence.models.mesh.preprocessing.config_defaults import MESHConfigDefaults
+
+        def _get(key: str, default: Any) -> Any:
+            value = self._get_config_value(lambda: None, default=None, dict_key=key)
+            return default if value is None or value == 'default' else value
+
+        attributes_dir = resolve_data_subdir(self.project_dir, 'attributes') if self.project_dir else None
+        classification = MESHConfigDefaults.detect_landcover_classification(
+            MESHConfigDefaults.find_landcover_stats(_get, attributes_dir),
+            self._get_config_value(
+                lambda: self.config.model.mesh.landcover_classification,
+                dict_key='MESH_LANDCOVER_CLASSIFICATION',
+            ),
+            self._get_config_value(lambda: self.config.domain.land_class_source, dict_key='LAND_CLASS_SOURCE'),
+        )
+        self.logger.info(
+            f"Land-cover multipliers: built-in {classification.upper()} table "
+            f"(class ids on the CLASS blocks are read as {classification.upper()})")
+        return self.LANDCOVER_MULTIPLIER_TABLES[classification]
+
+    @staticmethod
+    def _normalise_multipliers(table: Dict[Any, Dict[str, float]]) -> Dict[int, Dict[str, float]]:
+        """Return the multiplier table keyed by integer land-cover class id."""
+        try:
+            return {int(class_id): dict(values) for class_id, values in table.items()}
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise MESHConfigurationError(
+                'MESH_LANDCOVER_MULTIPLIERS must map integer land-cover class ids '
+                f'to {{parameter: multiplier}} dictionaries: {exc}'
+            ) from exc
 
     def _get_parameter_names(self) -> List[str]:
         """Return MESH parameter names from config."""
@@ -186,18 +305,23 @@ class MESHParameterManager(BaseParameterManager):
         Returns:
             Dict mapping parameter name to (line_index, col_position, n_values).
         """
-        # Standard meshflow defaults (0-indexed lines)
+        # Standard meshflow defaults (0-indexed lines). Vegetation columns default
+        # to the grass slot (canopy index 3), which is what meshflow emits for a
+        # single-GRU lumped domain; the real index is detected from FCAN below.
+        grass = self.N_CANOPY_CATEGORIES - 1
         defaults = {
-            'LAMX': (5, 5, 9),    # Line 05: 5xFCAN + 4xLAMX, LAMX at pos 5
-            'LAMN': (6, 5, 9),    # Line 06: 5xLNZ0 + 4xLAMN, LAMN at pos 5
-            'CMAS': (7, 5, 9),    # Line 07: 5xALVC + 4xCMAS, CMAS at pos 5
-            'ROOT': (8, 5, 9),    # Line 08: 5xALIC + 4xROOT, ROOT at pos 5
-            'RSMIN': (9, 0, 8),   # Line 09: 4xRSMN + 4xQA50, RSMIN at pos 0
-            'QA50': (9, 4, 8),    # Line 09: 4xRSMN + 4xQA50, QA50 at pos 4
-            'VPDA': (10, 0, 8),   # Line 10: 4xVPDA + 4xVPDB, VPDA at pos 0
-            'PSGA': (11, 0, 8),   # Line 11: 4xPSGA + 4xPSGB, PSGA at pos 0
+            'LAMX': (5, 5 + grass, 9),
+            'LAMN': (6, 5 + grass, 9),
+            'CMAS': (7, 5 + grass, 9),
+            'ROOT': (8, 5 + grass, 9),
+            'RSMIN': (9, 0 + grass, 8),
+            'QA50': (9, 4 + grass, 8),
+            'VPDA': (10, 0 + grass, 8),
+            'VPDB': (10, 4 + grass, 8),
+            'PSGA': (11, 0 + grass, 8),
             'DRN': (12, 0, 4),
             'SDEP': (12, 1, 4),
+            'DD': (12, 3, 4),
             'XSLP': (13, 0, 5),
             'XDRAINH': (13, 1, 5),
             'MANN_CLASS': (13, 2, 5),
@@ -216,38 +340,43 @@ class MESHParameterManager(BaseParameterManager):
 
         detected: Dict[str, tuple] = {}
 
+        # --- Non-vegetation (fixed-column) params -------------------------
         for line_idx, raw_line in enumerate(lines):
             for marker, (param_names, n_values) in self.CLASS_LINE_MARKERS.items():
-                if marker in raw_line:
-                    # The marker is in the *comment* portion of the DATA line that
-                    # precedes or is on the same line.  meshflow puts the comment
-                    # on the same line as the values (e.g.
-                    #   "   1.000   2.500   1.000  50.000  12 DRN/SDEP/FARE/DD")
-                    # The parameter DATA is on this same line.
-                    data_line_idx = line_idx
+                if marker not in raw_line:
+                    continue
+                # meshflow puts the comment on the same line as the values, e.g.
+                #   "   1.000   2.500   1.000  50.000  12 DRN/SDEP/FARE/DD"
+                # but some formats place the comment on a header line above.
+                data_line_idx = line_idx
+                numeric_count = 0
+                for tok in raw_line.split():
+                    try:
+                        float(tok)
+                        numeric_count += 1
+                    except ValueError:
+                        break
+                if numeric_count < n_values and line_idx + 1 < len(lines):
+                    data_line_idx = line_idx + 1
 
-                    # Also check the preceding line — some formats place the
-                    # comment on a separate header line above the data.
-                    parts = raw_line.split()
-                    # If all initial tokens are numeric, the data is on this line
-                    numeric_count = 0
-                    for tok in parts:
-                        try:
-                            float(tok)
-                            numeric_count += 1
-                        except ValueError:
-                            break
-                    if numeric_count < n_values and line_idx + 1 < len(lines):
-                        # Marker line is a header/comment; data is on the NEXT line
-                        data_line_idx = line_idx + 1
+                for pos, pname in enumerate(param_names):  # type: ignore[var-annotated]
+                    if pname in self.param_file_map:
+                        detected[pname] = (data_line_idx, pos, n_values)
 
-                    for pos, pname in enumerate(param_names):  # type: ignore[var-annotated]
-                        if pname in self.param_file_map:
-                            detected[pname] = (data_line_idx, pos, n_values)
+        # --- Vegetation params: column depends on the active canopy -------
+        fcan_line = self._find_marker_line(lines, self.VEG_PARAM_LAYOUT['LAMX'][0])
+        active = self._active_veg_index(lines, fcan_line)
+        for pname, (marker, group_start, n_values) in self.VEG_PARAM_LAYOUT.items():
+            if pname not in self.param_file_map:
+                continue
+            line_idx = self._find_marker_line(lines, marker)
+            if line_idx is None:
+                continue
+            detected[pname] = (line_idx, group_start + active, n_values)
 
         if detected:
             self.logger.debug(
-                f"Detected CLASS param positions from markers: "
+                f"Detected CLASS param positions (active canopy index {active}): "
                 f"{', '.join(f'{k}=line{v[0]+1}:pos{v[1]}' for k, v in detected.items())}"
             )
             # Merge with defaults so that any params NOT matched still have
@@ -258,6 +387,42 @@ class MESHParameterManager(BaseParameterManager):
 
         self.logger.debug("No CLASS markers found; using default line positions")
         return defaults
+
+    @staticmethod
+    def _find_marker_line(lines: List[str], marker: str) -> Optional[int]:
+        """Index of the first line carrying ``marker``, or None."""
+        for i, line in enumerate(lines):
+            if marker in line:
+                return i
+        return None
+
+    @classmethod
+    def _active_veg_index(
+        cls, lines: List[str], fcan_line_idx: Optional[int]
+    ) -> int:
+        """Return the active canopy-category index (0-3) for a GRU block.
+
+        CLASS vegetation groups carry one value per canopy category
+        (needleleaf, broadleaf, crops, grass). The active category is the one
+        with a non-zero FCAN on CLASS line 05; writing a calibrated value to
+        any other column is inert. Defaults to grass when FCAN is unreadable
+        or all-zero, matching meshflow's single-GRU lumped output.
+        """
+        grass = cls.N_CANOPY_CATEGORIES - 1
+        if fcan_line_idx is None or not (0 <= fcan_line_idx < len(lines)):
+            return grass
+
+        parts = lines[fcan_line_idx].split()
+        fcan = []
+        for i in range(cls.N_CANOPY_CATEGORIES):
+            try:
+                fcan.append(float(parts[i]))
+            except (IndexError, ValueError):
+                fcan.append(0.0)
+
+        if max(fcan) > 0.0:
+            return max(range(cls.N_CANOPY_CATEGORIES), key=lambda i: fcan[i])
+        return grass
 
     def _detect_all_gru_blocks(self) -> List[Dict[str, Any]]:
         """Detect all GRU/landcover parameter blocks in CLASS.ini.
@@ -278,36 +443,7 @@ class MESHParameterManager(BaseParameterManager):
         except OSError:
             return []
 
-        blocks: List[Dict[str, Any]] = []
-        i = 0
-        while i < len(lines):
-            line = lines[i]
-            # Look for DRN/SDEP marker (line 12 of each block)
-            if 'DRN/SDEP' in line:
-                drn_line = i
-                # XSLP/XDRAINH line should be next (line 13)
-                xslp_line = i + 1 if i + 1 < len(lines) else None
-
-                # Try to extract class ID from the XSLP line comment (e.g., "100 Temp_sub-_need_fore")
-                class_id = None
-                if xslp_line and xslp_line < len(lines):
-                    xslp_content = lines[xslp_line]
-                    # Look for 3-digit class ID (e.g., 100, 101, 102 for NALCMS mapping)
-                    import re
-                    match = re.search(r'\s(\d{3})\s+\w', xslp_content)
-                    if match:
-                        mesh_class_id = int(match.group(1))
-                        # MESH class IDs are typically 100 + NALCMS class
-                        class_id = mesh_class_id - 100 if mesh_class_id >= 100 else mesh_class_id
-
-                blocks.append({
-                    'class_id': class_id,
-                    'drn_line': drn_line,
-                    'xslp_line': xslp_line,
-                    'block_index': len(blocks)
-                })
-            i += 1
-
+        blocks = self._detect_all_gru_blocks_from_lines(lines)
         if blocks:
             self.logger.debug(
                 f"Detected {len(blocks)} GRU blocks in CLASS.ini: "
@@ -315,34 +451,45 @@ class MESHParameterManager(BaseParameterManager):
             )
         return blocks
 
-    def _detect_all_gru_blocks_from_lines(self, lines: List[str]) -> List[Dict[str, Any]]:
-        """Detect all GRU blocks from a list of lines (for use during file update).
+    @staticmethod
+    def _block_class_id(xslp_line: str) -> Optional[int]:
+        """Land-cover class id a CLASS block declares on its MID record.
 
-        Similar to _detect_all_gru_blocks but operates on already-loaded lines.
+        meshflow writes CLASS line 13 as ``XSLP XDRAINH MANN KSAT <id> <label>``
+        where ``<id>`` is the land-cover class number of the ``frac_<id>``
+        column the block was built from (1-2 digits for NALCMS) and ``<label>``
+        its abbreviated class name. Synthetic blocks (spatial units, glacier
+        ice surfaces) carry a bare running MID with no label; that number is
+        not a land-cover class, so they return None.
+        """
+        tokens = xslp_line.split()
+        marker = next((i for i, tok in enumerate(tokens) if 'XSLP/' in tok), len(tokens))
+        if marker < 5:
+            return None
+        label = tokens[5:marker]
+        if label and label[-1] == '13':  # CLASS record number preceding the marker
+            label = label[:-1]
+        if not label or not re.fullmatch(r'\d+', tokens[4]):
+            return None
+        return int(tokens[4])
+
+    def _detect_all_gru_blocks_from_lines(self, lines: List[str]) -> List[Dict[str, Any]]:
+        """Detect all GRU blocks from a list of CLASS.ini lines.
+
+        Each block is located by its DRN/SDEP record (CLASS line 12); the
+        XSLP/.../MID record follows it and supplies the block's class id.
         """
         blocks: List[Dict[str, Any]] = []
-        i = 0
-        while i < len(lines):
-            line = lines[i]
-            if 'DRN/SDEP' in line:
-                drn_line = i
-                xslp_line = i + 1 if i + 1 < len(lines) else None
-
-                class_id = None
-                if xslp_line and xslp_line < len(lines):
-                    xslp_content = lines[xslp_line]
-                    match = re.search(r'\s(\d{3})\s+\w', xslp_content)
-                    if match:
-                        mesh_class_id = int(match.group(1))
-                        class_id = mesh_class_id - 100 if mesh_class_id >= 100 else mesh_class_id
-
-                blocks.append({
-                    'class_id': class_id,
-                    'drn_line': drn_line,
-                    'xslp_line': xslp_line,
-                    'block_index': len(blocks)
-                })
-            i += 1
+        for i, line in enumerate(lines):
+            if 'DRN/SDEP' not in line:
+                continue
+            xslp_line = i + 1 if i + 1 < len(lines) else None
+            blocks.append({
+                'class_id': self._block_class_id(lines[xslp_line]) if xslp_line is not None else None,
+                'drn_line': i,
+                'xslp_line': xslp_line,
+                'block_index': len(blocks),
+            })
         return blocks
 
     def _resolve_project_dir(self) -> Optional[Path]:
@@ -365,48 +512,6 @@ class MESHParameterManager(BaseParameterManager):
 
         return None
 
-    def _build_block_to_nalcms_mapping(self) -> Dict[int, int]:
-        """Build mapping from CLASS.ini block index to NALCMS class ID.
-
-        Reads the landcover stats CSV to determine which NALCMS classes are present
-        and their order (which corresponds to CLASS.ini block order).
-
-        Returns:
-            Dict mapping block index (0, 1, 2, ...) to NALCMS class ID (1, 8, 9, ...)
-        """
-        import pandas as pd
-
-        # Look for landcover stats in various locations
-        project_dir = self.project_dir or self.mesh_settings_dir.parent.parent
-        possible_paths = [
-            resolve_data_subdir(project_dir, 'forcing') / 'MESH_input' / 'temp_modified_domain_stats_NA_NALCMS_landcover_2020_30m.csv',
-            resolve_data_subdir(project_dir, 'attributes') / 'gistool-outputs' / 'modified_domain_stats_NA_NALCMS_landcover_2020_30m.csv',
-            resolve_data_subdir(project_dir, 'attributes') / 'gistool-outputs' / 'landcover_stats_multi_gru.csv',
-        ]
-
-        for lc_path in possible_paths:
-            if lc_path.exists():
-                try:
-                    df = pd.read_csv(lc_path)
-                    # Extract class IDs from frac_* columns (preserving order)
-                    frac_cols = [col for col in df.columns if col.startswith('frac_')]
-                    class_ids = []
-                    for col in frac_cols:
-                        match = re.match(r'frac_(\d+)', col)
-                        if match:
-                            class_ids.append(int(match.group(1)))
-
-                    if class_ids:
-                        mapping = {i: class_id for i, class_id in enumerate(class_ids)}
-                        self.logger.debug(f"Block to NALCMS mapping: {mapping}")
-                        return mapping
-                except Exception as e:  # noqa: BLE001 — calibration resilience
-                    self.logger.warning(f"Failed to read landcover mapping from {lc_path}: {e}", exc_info=True)
-
-        # Fallback: assume sequential mapping
-        self.logger.warning("Could not determine NALCMS class mapping; multipliers may not work correctly")
-        return {}
-
     def _load_parameter_bounds(self) -> Dict[str, Dict[str, float]]:
         """Return MESH parameter bounds, preferring config-specified bounds.
 
@@ -419,10 +524,14 @@ class MESHParameterManager(BaseParameterManager):
         bounds = get_mesh_bounds()
 
         # Override with config-specified bounds if available
-        config_bounds = self._get_config_value(lambda: None, default={}, dict_key='MESH_PARAM_BOUNDS')
+        config_bounds = self._get_config_value(lambda: self.config.model.mesh.param_bounds, default={}, dict_key='MESH_PARAM_BOUNDS')
         if config_bounds:
             self.logger.debug(f"Using config-specified MESH bounds for: {list(config_bounds.keys())}")
             self._apply_config_bounds_override(bounds, config_bounds)
+
+        for name in getattr(self, 'mesh_params', []):
+            if (name in ICE_CLASS or name in ICE_HYDRO) and name not in bounds:
+                raise MESHConfigurationError(f'{name} requires explicit MESH_PARAM_BOUNDS; no glacier bounds are assumed')
 
         return bounds
 
@@ -507,6 +616,28 @@ class MESHParameterManager(BaseParameterManager):
                     f"Feasibility: scaled DRN {float(drn):.3f} -> {validated['DRN']:.3f} "
                     f"(KSAT*DRN/SDEP={drain_intensity:.1f} > 250)"
                 )
+                drn = validated['DRN']
+
+        # Constraint 2b: DRN * XDRAINH / SDEP <= 1.5 (lateral-drainage intensity).
+        # The KSAT*DRN constraints above only bound the *vertical* drainage path,
+        # so they miss the interflow instability: a large DRN with high horizontal
+        # drainage (XDRAINH) draining a shallow soil (small SDEP) lets the column
+        # saturate and dump an entire high-elevation snowmelt pulse as lateral flow
+        # in a single day (observed: DRN~10, XDRAINH~0.7, SDEP~0.8 -> LATFLW
+        # 60 mm/day -> ~10x the observed peak, blowing up on melt-heavy years while
+        # scoring fine on milder calibration years). Scale DRN down to keep the
+        # interflow path in the physically stable regime.
+        if drn is not None and xdrainh is not None and sdep is not None:
+            lateral_intensity = float(drn) * float(xdrainh) / float(validated['SDEP'])
+            if lateral_intensity > 1.5:
+                scale = 1.5 / lateral_intensity
+                validated['DRN'] = float(drn) * scale
+                self.logger.debug(
+                    f"Feasibility: scaled DRN {float(drn):.3f} -> {validated['DRN']:.3f} "
+                    f"(DRN*XDRAINH/SDEP={lateral_intensity:.2f} > 1.5; "
+                    f"prevents snowmelt interflow blow-up)"
+                )
+                drn = validated['DRN']
 
         # Constraint 3: XSLP >= 0.005
         if xslp is not None and float(xslp) < 0.005:
@@ -575,6 +706,13 @@ class MESHParameterManager(BaseParameterManager):
                 f"(minimum for CLASS stability)"
             )
             lamx = 0.1
+
+        # Constraint 12: SAND + CLAY <= 100 % (independent bounds overlap in the
+        # coarse corner; cap clay rather than spending a penalty evaluation)
+        sand, clay = validated.get('SAND'), validated.get('CLAY')
+        if sand is not None and clay is not None and float(sand) + float(clay) > 100.0:
+            validated['CLAY'] = 100.0 - float(sand)
+            self.logger.debug(f"Feasibility: capped CLAY {float(clay):.2f} -> {validated['CLAY']:.2f} (SAND+CLAY <= 100)")
 
         # Constraint 11: LAMN <= LAMX (minimum LAI can't exceed maximum)
         lamn = validated.get('LAMN')
@@ -709,6 +847,7 @@ class MESHParameterManager(BaseParameterManager):
             class_params = {}
             hydro_params = {}
             routing_params = {}
+            forcing_params = {}
 
             for param_name, value in params.items():
                 file_type = self.param_file_map.get(param_name, 'unknown')
@@ -718,8 +857,19 @@ class MESHParameterManager(BaseParameterManager):
                     hydro_params[param_name] = value
                 elif file_type == 'routing':
                     routing_params[param_name] = value
+                elif file_type == 'forcing':
+                    forcing_params[param_name] = value
+                else:
+                    # An unmapped name would otherwise be calibrated with zero effect.
+                    self.logger.error(f"MESH parameter {param_name} has no target file")
+                    return False
 
             success = True
+
+            # Always rewrite run forcing when any correction is calibrated so a
+            # trial never inherits the previous trial's corrected forcing.
+            if forcing_params:
+                apply_forcing_corrections(self.mesh_settings_dir, forcing_params)
 
             # Update CLASS parameters (fixed-format file)
             if class_params:
@@ -745,7 +895,7 @@ class MESHParameterManager(BaseParameterManager):
             self.logger.error(f"Error updating MESH parameters: {e}", exc_info=True)
             return False
 
-    # Parameters that have multiple values per line (one per GRU/river class)
+    # Array parameters that cannot be injected when absent from the file
     ARRAY_PARAMS = {'WF_R2'}
 
     def _update_class_file(self, file_path: Path, params: Dict[str, float]) -> bool:
@@ -758,8 +908,9 @@ class MESHParameterManager(BaseParameterManager):
         When MESH_APPLY_PARAMS_ALL_GRUS=True (default), calibrated parameters
         are applied to all landcover class blocks.
 
-        When MESH_USE_LANDCOVER_MULTIPLIERS=True (default), landcover-specific
-        multipliers are applied (e.g., forest gets deeper soil, barren gets shallower).
+        When MESH_USE_LANDCOVER_MULTIPLIERS=True (default False), landcover-specific
+        multipliers are applied (e.g., forest gets deeper soil, barren gets shallower),
+        selected by the land-cover class id on each block's own MID record.
         """
         try:
             self.logger.debug(f"Updating CLASS file: {file_path}")
@@ -772,6 +923,19 @@ class MESHParameterManager(BaseParameterManager):
 
             # Re-detect GRU blocks in case file changed
             blocks = self._detect_all_gru_blocks_from_lines(lines)
+            surfaces = ice_mask(lines)
+            texture = {k: v for k, v in params.items() if k in TEXTURE_MARKERS}
+            if texture:
+                lines = self._update_texture(lines, blocks, surfaces, texture, file_path.parent)
+                params = {k: v for k, v in params.items() if k not in TEXTURE_MARKERS}
+                if not params:
+                    with open(file_path, 'w', encoding='utf-8') as f:
+                        f.writelines(lines)
+                    return True
+            if any(name in ICE_CLASS for name in params):
+                targets = surfaces if self.apply_to_all_grus else surfaces[:1]
+                if not any(targets):
+                    raise MESHConfigurationError('Requested glacier CLASS parameters have no targeted ice GRU')
             if not blocks:
                 # Fall back to single-block behavior
                 blocks = [{'class_id': None, 'drn_line': 12, 'xslp_line': 13, 'block_index': 0}]
@@ -783,14 +947,15 @@ class MESHParameterManager(BaseParameterManager):
                 drn_line = block['drn_line']
                 xslp_line = block['xslp_line']
 
-                # Get NALCMS class ID for this block using the mapping
-                # block_to_nalcms maps block index (0, 1, 2, ...) to NALCMS class ID (1, 8, 9, ...)
-                nalcms_class_id = self.block_to_nalcms.get(block_idx)
+                # Land-cover class of this block, read from its own MID record.
+                # (Block position says nothing about the class: blocks of
+                # removed GRUs are gone and meshflow does not sort them.)
+                landcover_class_id = block.get('class_id')
 
                 # Get multipliers for this landcover class
                 multipliers = {}
-                if self.use_landcover_multipliers and nalcms_class_id is not None:
-                    multipliers = self.landcover_multipliers.get(nalcms_class_id, {})
+                if self.use_landcover_multipliers and landcover_class_id is not None:
+                    multipliers = self.landcover_multipliers.get(landcover_class_id, {})
 
                 # First pass: compute multiplied values and validate as a set
                 multiplied_params = {}
@@ -823,28 +988,47 @@ class MESHParameterManager(BaseParameterManager):
                     multiplier = multipliers.get(param_name, 1.0)
                     value = multiplied_params[param_name]
 
+                    is_ice = surfaces[block_idx] if block_idx < len(surfaces) else False
+                    if is_ice != (param_name in ICE_CLASS):
+                        continue
+
                     # Determine which line this parameter is on
-                    if param_name in ['DRN', 'SDEP']:
+                    if param_name in ICE_CLASS:
+                        marker, pos_idx = ICE_CLASS[param_name]
+                        start = drn_line - 7
+                        line_idx = next(i for i in range(max(0, start), drn_line) if marker in lines[i])
+                        num_values = 9
+                    elif param_name in ['DRN', 'SDEP']:
                         line_idx = drn_line
                         pos_idx = 0 if param_name == 'DRN' else 1
+                        num_values = 4
+                    elif param_name == 'DD':
+                        line_idx = drn_line
+                        pos_idx = 3
                         num_values = 4
                     elif param_name in ['XSLP', 'XDRAINH', 'MANN_CLASS', 'KSAT']:
                         line_idx = xslp_line
                         pos_map = {'XSLP': 0, 'XDRAINH': 1, 'MANN_CLASS': 2, 'KSAT': 3}
                         pos_idx = pos_map[param_name]
                         num_values = 5
+                    elif param_name in self.VEG_PARAM_LAYOUT:
+                        # Vegetation params: the column is the block's ACTIVE canopy
+                        # category, not a fixed slot. Writing to an inactive
+                        # (FCAN=0) column is a silent no-op and can destabilise
+                        # CLASS, so resolve it per block from that block's FCAN line.
+                        _marker, group_start, num_values = self.VEG_PARAM_LAYOUT[param_name]
+                        line_idx = drn_line + self.VEG_LINE_OFFSET_FROM_DRN[param_name]
+                        fcan_line = drn_line + self.VEG_LINE_OFFSET_FROM_DRN['LAMX']
+                        pos_idx = group_start + self._active_veg_index(lines, fcan_line)
                     elif param_name in self.class_param_positions:
-                        # Fallback: use detected positions for vegetation params (LAMX, ROOT, etc.)
                         line_idx_base, pos_idx, num_values = self.class_param_positions[param_name]
-                        if block_idx == 0:
-                            line_idx = line_idx_base
-                        else:
-                            # For multi-GRU, compute offset relative to DRN line
-                            default_drn = self.class_param_positions.get('DRN', (12, 0, 4))[0]
-                            offset = line_idx_base - default_drn
-                            line_idx = drn_line + offset
+                        default_drn = self.class_param_positions.get('DRN', (12, 0, 4))[0]
+                        line_idx = drn_line + (line_idx_base - default_drn)
                     else:
                         continue  # Not a CLASS.ini parameter
+
+                    if line_idx is not None and line_idx < 0:
+                        continue
 
                     if line_idx is None or line_idx >= len(lines):
                         continue
@@ -868,11 +1052,18 @@ class MESHParameterManager(BaseParameterManager):
                     old_val = parts[pos_idx]
                     parts[pos_idx] = new_val_str
 
-                    # Reconstruct line with proper spacing
+                    # Reconstruct line with proper spacing. A token that fills
+                    # its 8-char field (e.g. 1.000E-02) would otherwise glue to
+                    # the previous field, shifting every later column and
+                    # consuming the trailing MID integer — MESH then aborts
+                    # ('Unable to read the file') on every subsequent read.
                     new_line = ""
                     for i, part in enumerate(parts):
                         if i < num_values:
-                            new_line += f"{part:>8}"
+                            field = f"{part:>8}"
+                            if new_line and not field.startswith(" "):
+                                field = " " + field
+                            new_line += field
                         else:
                             new_line += " " + part
                     new_line += "\n"
@@ -883,7 +1074,7 @@ class MESHParameterManager(BaseParameterManager):
                     if block_idx == 0 or multiplier != 1.0:
                         mult_info = f" (x{multiplier:.2f})" if multiplier != 1.0 else ""
                         self.logger.debug(
-                            f"Block {block_idx} (NALCMS {nalcms_class_id}): "
+                            f"Block {block_idx} (land-cover class {landcover_class_id}): "
                             f"{param_name}: {old_val} -> {new_val_str}{mult_info}"
                         )
 
@@ -909,6 +1100,45 @@ class MESHParameterManager(BaseParameterManager):
             self.logger.error(f"Error updating CLASS file {file_path.name}: {e}", exc_info=True)
             return False
 
+    @staticmethod
+    def _update_texture(lines, blocks, surfaces, params, directory):
+        """Set SAND/CLAY in every soil layer of land GRUs.
+
+        Ice GRUs (SAND=-4) and the mapped-water surrogate (MODIS 17) keep their
+        template texture. Raises rather than writing a partial update.
+        """
+        if len(blocks) != len(surfaces):
+            raise MESHInputError('CLASS GRU blocks and surface flags differ')
+        land = [not ice for ice in surfaces]
+        manifest = Path(directory) / 'spatial_units.json'
+        if manifest.exists():
+            units = json.loads(manifest.read_text())['units']
+            if len(units) != len(blocks):
+                raise MESHInputError('Spatial units and CLASS GRU blocks differ')
+            land = [ok and u['surface'] == 'land' and u.get('modis') != 17 for ok, u in zip(land, units)]
+        if not any(land):
+            raise MESHConfigurationError('Soil texture parameters have no targeted land GRU')
+        if 'SAND' in params and 'CLAY' in params and params['SAND'] + params['CLAY'] > 100:
+            raise MESHInputError('SAND + CLAY exceeds 100 %')
+        lines = list(lines)
+        for block, target in zip(blocks, land):
+            if not target:
+                continue
+            for name, value in params.items():
+                marker = TEXTURE_MARKERS[name]
+                idx = next((i for i in range(block['drn_line'] + 1, block['drn_line'] + 5)
+                            if marker in lines[i]), None)
+                if idx is None:
+                    raise MESHInputError(f'{name} record not found after CLASS line {block["drn_line"] + 1}')
+                parts = lines[idx].split()
+                end = next(i for i, p in enumerate(parts) if marker in p)
+                n_layers = end - 1  # last numeric token before the marker is the record number
+                if n_layers < 1 or any(float(p) < 0 for p in parts[:n_layers]):
+                    raise MESHInputError(f'{name}: not a mineral soil texture record: {lines[idx].strip()}')
+                values = ''.join(f'{value:8.3f}' for _ in range(n_layers))
+                lines[idx] = f'{values}  {" ".join(parts[n_layers:])}\n'
+        return lines
+
     def _update_ini_file(self, file_path: Path, params: Dict[str, float]) -> bool:
         """Update a .ini format parameter file.
 
@@ -929,38 +1159,58 @@ class MESHParameterManager(BaseParameterManager):
             with open(file_path, 'r', encoding='utf-8') as f:
                 content = f.read()
 
-            updated = 0
+            gru_params = {key: value for key, value in params.items() if key in LAND_HYDRO or key in ICE_HYDRO}
+            if 'GRU class dependent hydrologic parameters' not in content and not any(key in ICE_HYDRO for key in params):
+                gru_params = {}  # Legacy flat key/value format has no counted arrays.
+            if gru_params:
+                class_file = self._resolve_ini_file('CLASS')
+                land_mask = None
+                spatial_manifest = class_file.parent / 'spatial_units.json'
+                if spatial_manifest.exists():
+                    units = json.loads(spatial_manifest.read_text())['units']
+                    land_mask = [u['surface'] == 'land' and u.get('modis') != 17 for u in units]
+                content = update_gru_arrays(content, gru_params, ice_mask(class_file.read_text().splitlines()), land_mask)
+
+            updated = len(gru_params)
             injected = 0
             for param_name, value in params.items():
-                if param_name in self.ARRAY_PARAMS:
-                    # Handle array parameters (e.g., WF_R2 has one value per river class)
-                    # Format: WF_R2  0.30    0.30    0.30  # comment
-                    # Replace all numeric values on the line with the calibrated value
-                    pattern = rf'^(?P<prefix>\s*{param_name}\s*(?:=|\s)\s*)(?P<vals>[\d\.\s\-\+eE]+)(?P<comment>\s*[!#].*)?$'
+                if param_name in gru_params:
+                    continue
+                n = 0
+                if param_name in self.RIVER_CLASS_PARAMS:
+                    # One value per river class, e.g.
+                    #   WF_R2  0.30    0.30    0.30  # comment
+                    # The calibrated value replaces every column; replacing
+                    # only the first would leave the higher river classes on
+                    # their template values.
+                    # Horizontal whitespace only, so the match cannot run on
+                    # into following all-numeric lines.
+                    pattern = rf'^(?P<prefix>[ \t]*{param_name}[ \t]*(?:=|[ \t])[ \t]*)(?P<vals>[\d\.\-\+eE \t]+)(?P<comment>[ \t]*[!#].*)?$'
 
-                    def replace_array_values(m, _value=value):
-                        prefix = m.group('prefix')
+                    m = re.search(pattern, content, flags=re.MULTILINE | re.IGNORECASE)
+                    if m:
                         values_str = m.group('vals')
-                        comment = m.group('comment') or ''
-                        # Count how many values there were
-                        num_values = len(re.findall(r'[\d\.\-\+eE]+', values_str))
-                        # Create new values string with same count
-                        new_values = '    '.join([f"{_value:.2f}"] * num_values)
-                        return prefix + new_values + comment
-
-                    content, n = re.subn(
-                        pattern,
-                        replace_array_values,
-                        content,
-                        count=1,
-                        flags=re.MULTILINE | re.IGNORECASE
-                    )
-                else:
+                        num_values = len(values_str.split())
+                        # A single value goes through the scalar replacement
+                        # below (identical output to before); WF_R2 has always
+                        # been written here.
+                        if num_values > 1 or param_name in self.ARRAY_PARAMS:
+                            # Significant digits, not fixed point: a seasonal
+                            # FLZ (~1e-7) would otherwise round to 0.
+                            new_values = '    '.join([f"{value:.9g}"] * num_values)
+                            trailing = values_str[len(values_str.rstrip()):]
+                            content = (
+                                content[:m.start('vals')] + new_values + trailing
+                                + content[m.end('vals'):]
+                            )
+                            n = 1
+                if n == 0 and param_name not in self.ARRAY_PARAMS:
                     # Match: KEY value (ignore comments starting with !)
                     # Use word boundary \b to avoid matching partial names
-                    # and handle KEY=value or KEY value
+                    # and handle KEY=value or KEY value. Significant digits, not
+                    # fixed point: a seasonal FLZ (~1e-7) would otherwise round to 0.
                     pattern = rf'\b({param_name})\b\s*[\s=]+\s*([\d\.\-\+eE]+)'
-                    content, n = re.subn(pattern, lambda m, _value=value: m.group(1) + " " + f"{_value:.6f}", content, count=1, flags=re.IGNORECASE)  # type: ignore[misc]
+                    content, n = re.subn(pattern, lambda m, _value=value: m.group(1) + " " + f"{_value:.9g}", content, count=1, flags=re.IGNORECASE)  # type: ignore[misc]
 
                 if n > 0:
                     updated += 1
@@ -968,19 +1218,27 @@ class MESHParameterManager(BaseParameterManager):
                     # Parameter not found — inject it at the end of the file
                     # so MESH can read it and future regex updates will match.
                     if param_name not in self.ARRAY_PARAMS:
-                        inject_line = f"{param_name}  {value:.6f}  # injected by SYMFLUENCE calibration\n"
+                        inject_line = f"{param_name}  {value:.9g}  # injected by SYMFLUENCE calibration\n"
                         if not content.endswith('\n'):
                             content += '\n'
                         content += inject_line
                         injected += 1
-                        self.logger.info(
-                            f"Injected missing parameter {param_name}={value:.6f} "
-                            f"into {file_path.name}"
+                        log_once(
+                            self.logger, logging.INFO,
+                            key=f'mesh-injected-{file_path.name}-{param_name}',
+                            message=(
+                                f"Injected missing parameter {param_name}={value:.9g} "
+                                f"into {file_path.name}"
+                            ),
                         )
                     else:
-                        self.logger.warning(
-                            f"Array parameter {param_name} not found in "
-                            f"{file_path.name}; cannot inject automatically"
+                        log_once(
+                            self.logger, logging.WARNING,
+                            key=f'mesh-array-param-missing-{file_path.name}-{param_name}',
+                            message=(
+                                f"Array parameter {param_name} not found in "
+                                f"{file_path.name}; cannot inject automatically"
+                            ),
                         )
 
             with open(file_path, 'w', encoding='utf-8') as f:
@@ -1020,16 +1278,46 @@ class MESHParameterManager(BaseParameterManager):
             file_type = self.param_file_map.get(param_name)
             if file_type is None:
                 return None
+            if file_type == 'forcing':
+                return read_applied(self.mesh_settings_dir)[param_name]
 
             file_path = self._resolve_ini_file(file_type)
             if file_path is None:
                 return None
 
+            if param_name in TEXTURE_MARKERS:
+                lines = file_path.read_text().splitlines()
+                for line in lines:
+                    parts = line.split()
+                    if TEXTURE_MARKERS[param_name] in line and parts and float(parts[0]) >= 0:
+                        return float(parts[0])
+                return None
+
+            if param_name in ICE_CLASS:
+                lines = file_path.read_text().splitlines()
+                blocks = self._detect_all_gru_blocks_from_lines(lines)
+                for block, is_ice in zip(blocks, ice_mask(lines)):
+                    if is_ice:
+                        marker, position = ICE_CLASS[param_name]
+                        row = next(line for line in lines[max(0, block['drn_line']-7):block['drn_line']]
+                                   if marker in line)
+                        return float(row.split()[position])
+                return None
+            if param_name in ICE_HYDRO:
+                flags = ice_mask(self._resolve_ini_file('CLASS').read_text().splitlines())
+                if not any(flags):
+                    return None
+                row = next((line.split('#')[0].split()[1:] for line in file_path.read_text().splitlines()
+                            if line.strip().startswith(param_name+' ')), None)
+                return float(row[flags.index(True)] if len(row) > 1 else row[0]) if row else ICE_HYDRO[param_name]
+
             # CLASS parameters are positional (fixed-format lines)
             if file_type == 'CLASS':
                 if param_name not in self.class_param_positions:
-                    self.logger.warning(
-                        f"No positional mapping for CLASS param {param_name}"
+                    log_once(
+                        self.logger, logging.WARNING,
+                        key=f'mesh-class-param-unmapped-{param_name}',
+                        message=f"No positional mapping for CLASS param {param_name}",
                     )
                     return None
 

@@ -36,6 +36,7 @@ References:
 """
 from __future__ import annotations
 
+import os
 import zipfile
 from pathlib import Path
 
@@ -44,10 +45,11 @@ import requests
 from rasterio.windows import from_bounds
 
 from symfluence.core.registries import R
+from symfluence.data.acquisition.utils import atomic_write
 
 from ..base import BaseAcquisitionHandler
 from ..mixins import RetryMixin
-from ..utils import create_robust_session
+from ..utils import create_robust_session, download_file_resumable
 
 
 @R.acquisition_handlers.add('SOILGRIDS')
@@ -155,10 +157,12 @@ class SoilGridsAcquirer(BaseAcquisitionHandler, RetryMixin):
         self.logger.info("Acquiring soil class data from SoilGrids WCS (fallback)")
 
         layer = self._get_config_value(
-            lambda: self.config.data.geospatial.soilgrids.layer, default="wrb_0-5cm_mode"
+            lambda: self.config.data.geospatial.soilgrids.layer,
+            dict_key='SOILGRIDS_LAYER',
         )
         wcs_map = self._get_config_value(
-            lambda: self.config.data.geospatial.soilgrids.wcs_map, default="/map/wcs/soilgrids.map"
+            lambda: self.config.data.geospatial.soilgrids.wcs_map,
+            dict_key='SOILGRIDS_WCS_MAP',
         )
         coverage = self._get_config_value(
             lambda: self.config.data.geospatial.soilgrids.coverage_id, default=layer
@@ -189,7 +193,7 @@ class SoilGridsAcquirer(BaseAcquisitionHandler, RetryMixin):
             snippet = first_chunk[:200].decode("utf-8", errors="ignore")
             raise ValueError(f"SoilGrids WCS returned unexpected content: {snippet}")
 
-        with open(out_p, "wb") as f:
+        with atomic_write(out_p) as _part, open(_part, 'wb') as f:
             f.write(first_chunk)
             for chunk in chunks:
                 f.write(chunk)
@@ -222,17 +226,20 @@ class SoilGridsAcquirer(BaseAcquisitionHandler, RetryMixin):
             - Subsets extracted raster to domain bounding box via rasterio
         """
         cache_dir_cfg = self._get_config_value(
-            lambda: self.config.data.geospatial.soilgrids.hs_cache_dir, default='default'
+            lambda: self.config.data.geospatial.soilgrids.hs_cache_dir,
+            dict_key='SOILGRIDS_HS_CACHE_DIR',
         )
         if cache_dir_cfg == 'default':
-            cache_dir = out_p.parent / "cache"
+            # Data-dir-level cache: the HydroShare archive is global (~1 GB,
+            # up to an hour to fetch), so every domain shares one download.
+            cache_dir = self.data_dir / "cache" / "soilgrids"
         else:
             cache_dir = Path(cache_dir_cfg)
         cache_dir.mkdir(parents=True, exist_ok=True)
 
         resource_id = self._get_config_value(
             lambda: self.config.data.geospatial.soilgrids.hs_resource_id,
-            default="1361509511e44adfba814f6950c6e742"
+            dict_key='SOILGRIDS_HS_RESOURCE_ID',
         )
         hs_url = self._get_config_value(
             lambda: self.config.data.geospatial.soilgrids.hs_api_url,
@@ -242,42 +249,26 @@ class SoilGridsAcquirer(BaseAcquisitionHandler, RetryMixin):
         zip_path = cache_dir / f"soilgrids_{resource_id}.zip"
 
         # Download with retry logic using mixin
-        if not zip_path.exists() or zip_path.stat().st_size == 0 or self._get_config_value(lambda: self.config.data.force_download, default=False):
-            tmp_path = zip_path.with_suffix(".zip.part")
-
-            def do_download():
-                self.logger.info("Downloading soil data from HydroShare...")
-                try:
-                    session = create_robust_session(max_retries=3, backoff_factor=2.0)
-
-                    with session.get(hs_url, stream=True, timeout=600) as resp:
-                        resp.raise_for_status()
-                        total_size = int(resp.headers.get('content-length', 0))
-                        downloaded = 0
-
-                        with open(tmp_path, "wb") as handle:
-                            for chunk in resp.iter_content(chunk_size=65536):
-                                if chunk:
-                                    handle.write(chunk)
-                                    downloaded += len(chunk)
-
-                        # Verify download completed
-                        if total_size > 0 and downloaded < total_size:
-                            raise IOError(f"Incomplete download: {downloaded}/{total_size} bytes")
-
-                    tmp_path.replace(zip_path)
-                    self.logger.info(f"✓ Downloaded {downloaded / 1024 / 1024:.1f} MB from HydroShare")
-                except (requests.RequestException, OSError, IOError) as download_err:
-                    # Clean up partial download before retry
-                    if tmp_path.exists():
-                        tmp_path.unlink()
-                    raise download_err
-
-            self.execute_with_retry(
-                do_download,
-                max_retries=3,
-                base_delay=2,
-                backoff_factor=2.0
+        if not zip_path.exists() or zip_path.stat().st_size == 0 or self._get_config_value(
+            lambda: self.config.data.force_download,
+            dict_key='FORCE_DOWNLOAD',
+        ):
+            # PID-unique temp: concurrent workflows share this cache dir, so two
+            # writers on one .part file would corrupt both downloads. Pass it as
+            # part_path so download_file_resumable resumes from it across
+            # mid-stream interruptions (HydroShare's S3 backend honours Range
+            # requests) instead of re-fetching the ~415 MB archive from byte zero
+            # on every network blip — a hard repro blocker on slow/flaky links.
+            tmp_path = zip_path.with_suffix(f".zip.part.{os.getpid()}")
+            self.logger.info("Downloading soil data from HydroShare...")
+            session = create_robust_session(max_retries=0)
+            download_file_resumable(
+                hs_url,
+                zip_path,
+                session=session,
+                timeout=600,
+                part_path=tmp_path,
+                logger_=self.logger,
             )
 
         # Extract and crop to domain
@@ -287,7 +278,7 @@ class SoilGridsAcquirer(BaseAcquisitionHandler, RetryMixin):
         if not cached_tif.exists():
             self.logger.info("Extracting soil data from archive...")
             with zipfile.ZipFile(zip_path, "r") as zf:
-                with zf.open(f"{resource_id}/{tif_name}") as src, open(cached_tif, "wb") as dst:
+                with zf.open(f"{resource_id}/{tif_name}") as src, atomic_write(cached_tif) as _part, open(_part, "wb") as dst:
                     dst.write(src.read())
 
         with rasterio.open(cached_tif) as src:

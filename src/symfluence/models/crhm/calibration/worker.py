@@ -11,21 +11,23 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import pandas as pd
 
-from symfluence.core.constants import ModelDefaults
+from symfluence.core.calibration.workers.base_worker import run_worker_task
+from symfluence.core.calibration.workers.streamflow_worker import StreamflowWorker
+from symfluence.core.exceptions import ModelExecutionError
+from symfluence.core.mixins.config import resolve_config_value
 from symfluence.core.mixins.project import resolve_data_subdir
+from symfluence.core.path_resolver import resolve_install_executable
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.evaluation.utilities import StreamflowMetrics
-from symfluence.optimization.workers.base_worker import BaseWorker, WorkerTask
 
 
 @R.workers.add('CRHM')
-class CRHMWorker(BaseWorker):
+class CRHMWorker(StreamflowWorker):
     """
     Worker for CRHM model calibration.
 
@@ -48,7 +50,6 @@ class CRHMWorker(BaseWorker):
         super().__init__(config, logger)
 
     # Shared utilities
-    _streamflow_metrics = StreamflowMetrics()
 
     def apply_parameters(
         self,
@@ -74,8 +75,8 @@ class CRHMWorker(BaseWorker):
 
             # Always copy fresh from the original CRHM_input location
             config = kwargs.get('config', self.config) or {}
-            domain_name = config.get('DOMAIN_NAME', '')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
             original_settings_dir = data_dir / f'domain_{domain_name}' / 'settings' / 'CRHM'
 
             if original_settings_dir.exists() and original_settings_dir.resolve() != settings_dir.resolve():
@@ -90,7 +91,11 @@ class CRHMWorker(BaseWorker):
                 return False
 
             # Find project file
-            prj_file_name = config.get('CRHM_PROJECT_FILE', 'model.prj')
+            prj_file_name = resolve_config_value(
+                config,
+                lambda: config.model.crhm.project_file,
+                dict_key='CRHM_PROJECT_FILE',
+            )
             prj_file = settings_dir / prj_file_name
             if not prj_file.exists():
                 # Try to find any .prj file
@@ -101,7 +106,17 @@ class CRHMWorker(BaseWorker):
                     self.logger.error(f"CRHM project file not found in {settings_dir}")
                     return False
 
-            # Update project file with new parameters
+            # Keep nested recharge storage within total soil storage, and
+            # initialize within each trial's capacities during model spinup.
+            params = dict(params)
+            if 'soil_moist_max' in params and 'soil_rechr_max' in params:
+                params['soil_rechr_max'] = min(params['soil_rechr_max'], params['soil_moist_max'])
+                params['soil_moist_init'] = 0.5 * params['soil_moist_max']
+                params['soil_rechr_init'] = 0.5 * params['soil_rechr_max']
+            if 'Sdmax' in params:
+                params['Sdinit'] = 0.0
+            if 'tmax_allrain' in params and 'tmax_allsnow' in params:
+                params['tmax_allsnow'] = min(params['tmax_allsnow'], params['tmax_allrain'] - 0.1)
             return self._update_prj_file(prj_file, params)
 
         except Exception as e:  # noqa: BLE001 — calibration resilience
@@ -150,7 +165,7 @@ class CRHMWorker(BaseWorker):
                         formatted = f"{value:.2f}"
                     else:
                         formatted = f"{value:.6f}"
-                    new_lines.append(formatted)
+                    new_lines.append(' '.join([formatted] * max(1, len(line.split()))))
                     self.logger.debug(f"Updated {pending_param} = {formatted}")
                     skip_next = False
                     pending_param = None
@@ -197,7 +212,7 @@ class CRHMWorker(BaseWorker):
             True if model ran successfully
         """
         try:
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
 
             # Use sim_dir for output if provided
             crhm_output_dir = Path(kwargs.get('sim_dir', output_dir))
@@ -213,7 +228,11 @@ class CRHMWorker(BaseWorker):
                 return False
 
             # Get project file
-            prj_file_name = config.get('CRHM_PROJECT_FILE', 'model.prj')
+            prj_file_name = resolve_config_value(
+                config,
+                lambda: config.model.crhm.project_file,
+                dict_key='CRHM_PROJECT_FILE',
+            )
             prj_file = settings_dir / prj_file_name
             if not prj_file.exists():
                 prj_files = list(settings_dir.glob('*.prj'))
@@ -228,7 +247,7 @@ class CRHMWorker(BaseWorker):
             # not the project file flag.  Use --obs_file_directory so CRHM
             # can locate forcing (.obs) files, which live in
             # data/forcing/CRHM_input (separate from settings/CRHM).
-            domain_name = config.get('DOMAIN_NAME', '')
+            domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
             project_dir = data_dir / f'domain_{domain_name}'
             forcing_dir = resolve_data_subdir(project_dir, 'forcing') / 'CRHM_input'
             obs_dir = str(forcing_dir) + os.sep
@@ -238,7 +257,7 @@ class CRHMWorker(BaseWorker):
             env = os.environ.copy()
 
             # Run with timeout
-            timeout = config.get('CRHM_TIMEOUT', 300)
+            timeout = resolve_config_value(config, lambda: config.model.crhm.timeout, dict_key='CRHM_TIMEOUT')
 
             stdout_file = crhm_output_dir / 'crhm_stdout.log'
             stderr_file = crhm_output_dir / 'crhm_stderr.log'
@@ -246,7 +265,7 @@ class CRHMWorker(BaseWorker):
             try:
                 with open(stdout_file, 'w', encoding='utf-8') as stdout_f, \
                      open(stderr_file, 'w', encoding='utf-8') as stderr_f:
-                    result = subprocess.run(
+                    result = run_subprocess(
                         cmd,
                         cwd=str(crhm_output_dir),
                         env=env,
@@ -284,16 +303,23 @@ class CRHMWorker(BaseWorker):
 
     def _get_crhm_executable(self, config: Dict[str, Any], data_dir: Path) -> Path:
         """Get CRHM executable path."""
-        install_path = config.get('CRHM_INSTALL_PATH', 'default')
-        exe_name = config.get('CRHM_EXE', 'crhm')
+        install_path = resolve_config_value(
+            config,
+            lambda: config.model.crhm.install_path,
+            dict_key='CRHM_INSTALL_PATH',
+        )
+        exe_name = resolve_config_value(config, lambda: config.model.crhm.exe, dict_key='CRHM_EXE')
 
-        if install_path == 'default':
-            return data_dir / "installs" / "crhm" / "bin" / exe_name
-
-        install_path = Path(install_path)
-        if install_path.is_dir():
-            return install_path / exe_name
-        return install_path
+        exe = resolve_install_executable(install_path, data_dir, 'installs/crhm/bin', exe_name)
+        # Windows builds produce <name>.exe even when the config declares a bare
+        # name; the calibration worker (unlike the runner) looked only for the
+        # bare path, so every eval reported "executable not found" and returned a
+        # penalty -> 100% crash rate. Fall back to the .exe variant when present.
+        if exe.suffix != '.exe':
+            exe_win = exe.with_suffix('.exe')
+            if exe_win.exists():
+                return exe_win
+        return exe
 
     def _cleanup_stale_output(self, output_dir: Path) -> None:
         """Remove stale CRHM output files."""
@@ -304,127 +330,81 @@ class CRHMWorker(BaseWorker):
                 except (OSError, IOError):
                     pass
 
-    def calculate_metrics(
+    def read_simulated_streamflow(
         self,
         output_dir: Path,
         config: Dict[str, Any],
         **kwargs
-    ) -> Dict[str, Any]:
-        """
-        Calculate metrics from CRHM output.
+    ) -> Optional[pd.Series]:
+        """Daily outlet discharge (m3/s) from this trial's CRHM output, warm-up removed."""
+        sim_dir = Path(kwargs.get('sim_dir', output_dir))
 
-        Args:
-            output_dir: Directory containing model outputs
-            config: Configuration dictionary
-            **kwargs: Additional arguments
+        # Find output file (CRHM produces .txt or .csv)
+        output_files = list(sim_dir.glob('CRHM_output*.txt'))
+        if not output_files:
+            output_files = list(sim_dir.glob('*output*.csv'))
+        if not output_files:
+            output_files = list(sim_dir.glob('*.csv'))
+        if not output_files:
+            output_files = list(sim_dir.glob('*.txt'))
 
-        Returns:
-            Dictionary of metric names to values
-        """
-        try:
-            sim_dir = Path(kwargs.get('sim_dir', output_dir))
+        # Also search settings_dir if provided
+        settings_dir = kwargs.get('settings_dir')
+        if not output_files and settings_dir:
+            sd = Path(settings_dir)
+            for subdir in [sd / 'output', sd]:
+                output_files = list(subdir.glob('CRHM_output*.txt'))
+                if not output_files:
+                    output_files = list(subdir.glob('*.csv'))
+                if output_files:
+                    break
 
-            # Find output file (CRHM produces .txt or .csv)
-            output_files = list(sim_dir.glob('CRHM_output*.txt'))
-            if not output_files:
-                output_files = list(sim_dir.glob('*output*.csv'))
-            if not output_files:
-                output_files = list(sim_dir.glob('*.csv'))
-            if not output_files:
-                output_files = list(sim_dir.glob('*.txt'))
+        if not output_files:
+            self.logger.error(f"No CRHM output files found in {sim_dir}")
+            raise ModelExecutionError('No output files')
 
-            # Also search settings_dir if provided
-            settings_dir = kwargs.get('settings_dir')
-            if not output_files and settings_dir:
-                sd = Path(settings_dir)
-                for subdir in [sd / 'output', sd]:
-                    output_files = list(subdir.glob('CRHM_output*.txt'))
-                    if not output_files:
-                        output_files = list(subdir.glob('*.csv'))
-                    if output_files:
-                        break
+        sim_file = output_files[0]
 
-            if not output_files:
-                self.logger.error(f"No CRHM output files found in {sim_dir}")
-                return {'kge': self.penalty_score, 'error': 'No output files'}
+        # Extract streamflow - handle both CSV and tab-separated TXT
+        if sim_file.suffix == '.txt':
+            df = pd.read_csv(sim_file, sep='\t', parse_dates=True, index_col=0,
+                             skiprows=[1], encoding='latin-1')  # Skip units row
+        else:
+            df = pd.read_csv(sim_file, parse_dates=True, index_col=0,
+                             encoding='latin-1')
 
-            sim_file = output_files[0]
-
-            # Extract streamflow - handle both CSV and tab-separated TXT
-            if sim_file.suffix == '.txt':
-                df = pd.read_csv(sim_file, sep='\t', parse_dates=True, index_col=0,
-                                 skiprows=[1], encoding='latin-1')  # Skip units row
-            else:
-                df = pd.read_csv(sim_file, parse_dates=True, index_col=0,
-                                 encoding='latin-1')
-
-            # Find flow column (CRHM uses 'basinflow(1)' for basin outlet flow)
-            flow_col = None
-            for col in df.columns:
-                col_lower = col.lower()
-                if 'basinflow' in col_lower or 'basin_flow' in col_lower:
+        # Find flow column (CRHM uses 'basinflow(1)' for basin outlet flow)
+        flow_col = None
+        for col in df.columns:
+            col_lower = col.lower()
+            if 'basinflow' in col_lower or 'basin_flow' in col_lower:
+                flow_col = col
+                break
+        if flow_col is None:
+            for col in ['flow', 'Flow', 'discharge', 'Discharge', 'Q', 'flow_cms']:
+                if col in df.columns:
                     flow_col = col
                     break
-            if flow_col is None:
-                for col in ['flow', 'Flow', 'discharge', 'Discharge', 'Q', 'flow_cms']:
-                    if col in df.columns:
-                        flow_col = col
-                        break
-            if flow_col is None:
-                flow_cols = [c for c in df.columns if 'flow' in c.lower()]
-                if flow_cols:
-                    flow_col = flow_cols[0]
+        if flow_col is None:
+            flow_cols = [c for c in df.columns if 'flow' in c.lower()]
+            if flow_cols:
+                flow_col = flow_cols[0]
 
-            if flow_col is None:
-                return {'kge': self.penalty_score, 'error': 'No flow variable in output'}
+        if flow_col is None:
+            raise ModelExecutionError('No flow variable in output')
 
-            sim_series = df[flow_col].astype(float)
-            sim_series.index = pd.to_datetime(sim_series.index)
+        # CRHM basinflow is m^3/interval, end-labelled -> m^3/s,
+        # start-labelled (shared with the postprocessor), then daily mean.
+        from symfluence.models.crhm.extractor import basinflow_to_cms
+        sim_series = basinflow_to_cms(df[flow_col])
+        sim_series = sim_series.resample('D').mean()
 
-            # CRHM basinflow is in m^3/interval; resample to daily mean (m^3/s)
-            # Interval is typically 1 hour, so m^3/hr -> convert to m^3/s = /3600
-            interval_seconds = 3600  # Default 1-hour interval
-            if len(sim_series) > 1:
-                dt = (sim_series.index[1] - sim_series.index[0]).total_seconds()
-                if dt > 0:
-                    interval_seconds = dt
-            sim_series = sim_series / interval_seconds  # Convert to m^3/s
-            sim_series = sim_series.resample('D').mean()
-
-            # Skip warmup period
-            warmup_days = int(config.get('CRHM_WARMUP_DAYS', 365))
-            if warmup_days > 0 and len(sim_series) > warmup_days:
-                sim_series = sim_series.iloc[warmup_days:]
-                self.logger.debug(f"Skipped {warmup_days} warmup days for metric calculation")
-
-            # Load observations
-            domain_name = config.get('DOMAIN_NAME')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-            project_dir = data_dir / f'domain_{domain_name}'
-
-            obs_values, obs_index = self._streamflow_metrics.load_observations(
-                config, project_dir, domain_name, resample_freq='D'
-            )
-            if obs_values is None:
-                return {'kge': self.penalty_score, 'error': 'No observations'}
-
-            obs_series = pd.Series(obs_values, index=obs_index)
-
-            # Align and calculate metrics
-            obs_aligned, sim_aligned = self._streamflow_metrics.align_timeseries(
-                sim_series, obs_series
-            )
-
-            results = self._streamflow_metrics.calculate_metrics(
-                obs_aligned, sim_aligned, metrics=['kge', 'nse']
-            )
-            return results
-
-        except Exception as e:  # noqa: BLE001 — calibration resilience
-            self.logger.error(f"Error calculating CRHM metrics: {e}", exc_info=True)
-            import traceback
-            self.logger.debug(traceback.format_exc())
-            return {'kge': self.penalty_score, 'error': str(e)}
+        # Skip warmup period
+        warmup_days = int(config.get('CRHM_WARMUP_DAYS', 365))
+        if warmup_days > 0 and len(sim_series) > warmup_days:
+            sim_series = sim_series.iloc[warmup_days:]
+            self.logger.debug(f"Skipped {warmup_days} warmup days for metric calculation")
+        return sim_series
 
     @staticmethod
     def evaluate_worker_function(task_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -433,51 +413,9 @@ class CRHMWorker(BaseWorker):
 
 
 def _evaluate_crhm_parameters_worker(task_data: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Module-level worker function for MPI/ProcessPool execution.
-
-    Args:
-        task_data: Task dictionary
-
-    Returns:
-        Result dictionary
-    """
-    import os
-    import random
-    import signal
-    import time
-    import traceback
-
-    # Set up signal handler
-    def signal_handler(signum, frame):
-        sys.exit(1)
-
-    try:
-        signal.signal(signal.SIGTERM, signal_handler)
-        signal.signal(signal.SIGINT, signal_handler)
-    except ValueError:
-        pass
-
-    # Force single-threaded execution
-    os.environ.update({
-        'OMP_NUM_THREADS': '1',
-        'MKL_NUM_THREADS': '1',
-        'OPENBLAS_NUM_THREADS': '1',
-    })
-
-    # Small random delay
-    time.sleep(random.uniform(0.1, 0.5))
-
-    try:
-        worker = CRHMWorker(config=task_data.get('config'))
-        task = WorkerTask.from_legacy_dict(task_data)
-        result = worker.evaluate(task)
-        return result.to_legacy_dict()
-    except Exception as e:  # noqa: BLE001 — calibration resilience
-        return {
-            'individual_id': task_data.get('individual_id', -1),
-            'params': task_data.get('params', {}),
-            'score': ModelDefaults.PENALTY_SCORE,
-            'error': f'CRHM worker exception: {str(e)}\n{traceback.format_exc()}',
-            'proc_id': task_data.get('proc_id', -1)
-        }
+    """Module-level worker function for MPI/ProcessPool execution (delegates to ``run_worker_task``)."""
+    return run_worker_task(
+        CRHMWorker,
+        task_data,
+        model_name='CRHM',
+    )

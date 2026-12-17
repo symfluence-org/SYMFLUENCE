@@ -26,12 +26,12 @@ from typing import Dict, List, Tuple
 import geopandas as gpd
 import numpy as np
 import xarray as xr
-from shapely.geometry import Polygon
 
 from symfluence.core.constants import UnitConversion
 from symfluence.core.registries import R
 
 from ...utils import VariableStandardizer
+from ..resampling.grid_geometry import curvilinear_cell_polygons
 from .base_dataset import BaseDatasetHandler
 
 
@@ -101,7 +101,12 @@ class NWM3RetrospectiveHandler(BaseDatasetHandler):
 
             units = (precip_attrs.get('units') or p.attrs.get('units', '')).lower()
             units_no_space = units.replace(' ', '')
-            dt_seconds = float(self.forcing_timestep_seconds)
+            # The stored precipitation is an HOURLY accumulation (native
+            # dataset period; the acquisition handler writes rate x 3600 s).
+            # Divide by that accumulation period, not by the model forcing
+            # step: FORCING_TIME_STEP_SIZE=10800 would otherwise cut every
+            # hourly total by 3x.
+            dt_seconds = float(UnitConversion.SECONDS_PER_HOUR)
 
             # Clean inputs
             p = xr.where(np.isfinite(p), p, 0.0)
@@ -112,10 +117,11 @@ class NWM3RetrospectiveHandler(BaseDatasetHandler):
             accum_keywords = [
                 'kgm-2', 'kgm^-2', 'kg/m^2', 'kg/m2', 'kgm**-2', 'mm'
             ]
-            if any(k in units_no_space for k in accum_keywords):
-                p_rate = p / dt_seconds
-            elif any(k in units_no_space for k in ['kgm-2s-1', 'kgm^-2s^-1', 'kg/m^2s', 'mm/s']):
+            # Rates first: 'kgm-2' is a substring of 'kgm-2s-1'.
+            if any(k in units_no_space for k in ['kgm-2s-1', 'kgm^-2s^-1', 'kg/m^2s', 'mm/s']):
                 p_rate = p  # already a rate
+            elif any(k in units_no_space for k in accum_keywords):
+                p_rate = p / dt_seconds
             else:
                 self.logger.warning(
                     f"Unrecognized precip units for NWM3: '{units}', assuming accumulation."
@@ -384,22 +390,8 @@ class NWM3RetrospectiveHandler(BaseDatasetHandler):
             )
             min_idx = np.unravel_index(np.argmin(distances), distances.shape)
             i, j = min_idx
-            ny, nx = lat.shape
-
-            lat_corners = [
-                lat[i, j],
-                lat[i, j+1] if j+1 < nx else lat[i, j],
-                lat[i+1, j+1] if i+1 < ny and j+1 < nx else lat[i, j],
-                lat[i+1, j] if i+1 < ny else lat[i, j],
-            ]
-            lon_corners = [
-                lon[i, j],
-                lon[i, j+1] if j+1 < nx else lon[i, j],
-                lon[i+1, j+1] if i+1 < ny and j+1 < nx else lon[i, j],
-                lon[i+1, j] if i+1 < ny else lon[i, j],
-            ]
-
-            geometries.append(Polygon(zip(lon_corners, lat_corners)))
+            # Footprint centred on the selected cell (neighbours give its edges).
+            geometries.append(curvilinear_cell_polygons(lon, lat, rows=(i, i + 1), cols=(j, j + 1), nominal_step=0.01)[0, 0])
             ids.append(0)
             lats.append(float(lat[i, j]))
             lons.append(float(lon[i, j]))
@@ -415,22 +407,10 @@ class NWM3RetrospectiveHandler(BaseDatasetHandler):
             )
 
             cell_count = 0
+            cells = curvilinear_cell_polygons(lon, lat, nominal_step=0.01)
             for i in range(ny):
                 for j in range(nx):
-                    lat_corners = [
-                        lat[i, j],
-                        lat[i, j+1] if j+1 < nx else lat[i, j],
-                        lat[i+1, j+1] if i+1 < ny and j+1 < nx else lat[i, j],
-                        lat[i+1, j] if i+1 < ny else lat[i, j],
-                    ]
-                    lon_corners = [
-                        lon[i, j],
-                        lon[i, j+1] if j+1 < nx else lon[i, j],
-                        lon[i+1, j+1] if i+1 < ny and j+1 < nx else lon[i, j],
-                        lon[i+1, j] if i+1 < ny else lon[i, j],
-                    ]
-
-                    geometries.append(Polygon(zip(lon_corners, lat_corners)))
+                    geometries.append(cells[i, j])
                     ids.append(i * nx + j)
                     lats.append(float(lat[i, j]))
                     lons.append(float(lon[i, j]))
@@ -442,10 +422,12 @@ class NWM3RetrospectiveHandler(BaseDatasetHandler):
                         )
 
         lat_name = self._get_config_value(
-            lambda: self.config.forcing.shape_lat_name, default='lat'
+            lambda: self.config.forcing.shape_lat_name,
+            dict_key='FORCING_SHAPE_LAT_NAME',
         )
         lon_name = self._get_config_value(
-            lambda: self.config.forcing.shape_lon_name, default='lon'
+            lambda: self.config.forcing.shape_lon_name,
+            dict_key='FORCING_SHAPE_LON_NAME',
         )
 
         gdf = gpd.GeoDataFrame(

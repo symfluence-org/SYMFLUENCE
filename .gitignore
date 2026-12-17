@@ -4,16 +4,24 @@ __pycache__/
 *$py.class
 *.so
 .Python
-build/
+# Root-anchored: an unanchored build/ silently swallowed the
+# src/symfluence/core/build/ source package (its __init__.py never reached
+# git and every fresh clone got a bare namespace package).
+/build/
+
+# Local run artefacts at the repo root (model output, scratch). output/ can
+# hold tens of GB; an un-ignored one is a single `git add -A` from disaster.
+/output/
+/tmp/
 
 # Requirements - auto-generated from pyproject.toml
-requirements.txt
+/requirements.txt
 develop-eggs/
 dist/
 downloads/
 eggs/
 .eggs/
-lib/
+/lib/
 lib64/
 parts/
 sdist/
@@ -24,6 +32,17 @@ wheels/
 *.egg
 .ipynb_checkpoints/
 examples/*/data/
+# Local example configs (kept out of the repo)
+examples/01_point_vertical_flux_estimation/**/*.yaml
+examples/02_watershed_modelling/**/*.yaml
+examples/03_large_domain_simulation/**/*.yaml
+examples/04_workshop_notebooks/**/*.yaml
+!examples/04_workshop_notebooks/config_rohtang_snow.yaml
+!examples/04_workshop_notebooks/config_ayilam_streamflow.yaml
+# Small, attributed CAMELS-IND input subset for workshop 04e.
+!examples/04_workshop_notebooks/data/
+examples/04_workshop_notebooks/data/*
+!examples/04_workshop_notebooks/data/camels_ind_15007/
 .confluence_env
 mpi_*
 # ...but never ignore mpi_*.py source modules (e.g. mpi_persistent.py, mpi_utils.py);
@@ -43,12 +62,8 @@ env/
 .venv-docs/
 .conda-env/
 
-# Ignore everything in 0_config_files (user workspace)
-0_config_files/*
-
-# Keep only the README explaining the new structure
-!0_config_files/README.md
-
+# Ignore the 0_config_files user workspace (created at runtime by the CLI)
+0_config_files/
 
 # Claude Code
 CLAUDE.md
@@ -108,6 +123,8 @@ default/*.nc
 default/*.hdf
 default/*.h5
 *.dat
+# CLM driver templates shipped with ParFlow-CLM basin mode
+!src/symfluence/models/clmparflow/basin/templates/*.dat
 
 # Unit test / coverage reports
 htmlcov/
@@ -134,7 +151,7 @@ cover/*.nc
 docs/_build/
 # Local drafts, co-author response notes, slide decks — not published
 docs/presentations/
-config_template.yaml
+/config_template.yaml
 
 # Benchmark results (auto-generated)
 benchmark_results/
@@ -178,7 +195,7 @@ SYMFLUENCE_data/
 
 # Local build scripts and configs
 build_clm.sh
-Makefile
+/Makefile
 config_semi_distributed_troute.yaml
 
 # Local test/development domain directories

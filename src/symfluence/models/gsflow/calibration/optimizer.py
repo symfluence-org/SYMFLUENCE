@@ -8,13 +8,12 @@ GSFLOW-specific optimizer inheriting from BaseModelOptimizer.
 """
 from __future__ import annotations
 
-import logging
 import shutil
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from symfluence.core.calibration.optimizers.base_model_optimizer import BaseModelOptimizer
 from symfluence.core.registries import R
-from symfluence.optimization.optimizers.base_model_optimizer import BaseModelOptimizer
 
 from .worker import GSFLOWWorker  # noqa: F401
 
@@ -23,42 +22,19 @@ from .worker import GSFLOWWorker  # noqa: F401
 class GSFLOWModelOptimizer(BaseModelOptimizer):
     """GSFLOW-specific optimizer using the unified BaseModelOptimizer framework."""
 
-    def __init__(
-        self,
-        config: Dict[str, Any],
-        logger: logging.Logger,
-        optimization_settings_dir: Optional[Path] = None,
-        reporting_manager: Optional[Any] = None
-    ):
-        self.experiment_id = config.get('EXPERIMENT_ID')
-        self.data_dir = Path(config.get('SYMFLUENCE_DATA_DIR'))
-        self.domain_name = config.get('DOMAIN_NAME')
-        self.project_dir = self.data_dir / f"domain_{self.domain_name}"
-        self.gsflow_setup_dir = self.project_dir / 'settings' / 'GSFLOW'
-
-        super().__init__(config, logger, optimization_settings_dir, reporting_manager=reporting_manager)
-        self.logger.debug("GSFLOWModelOptimizer initialized")
-
-    def _get_model_name(self) -> str:
-        return 'GSFLOW'
+    MODEL_NAME = 'GSFLOW'
+    SETUP_DIR_ATTR = 'gsflow_setup_dir'
 
     def _get_final_file_manager_path(self) -> Path:
         control_file = self._get_config_value(
             lambda: self.config.model.gsflow.control_file,
-            default='gsflow.control',
-            dict_key='GSFLOW_CONTROL_FILE'
+            dict_key='GSFLOW_CONTROL_FILE',
         )
         return self.gsflow_setup_dir / control_file
 
     def _create_parameter_manager(self):
         from .parameter_manager import GSFLOWParameterManager
-        return GSFLOWParameterManager(
-            self.config, self.logger, self.gsflow_setup_dir
-        )
-
-    def _check_routing_needed(self) -> bool:
-        """GSFLOW has internal SFR routing."""
-        return False
+        return GSFLOWParameterManager(self.config, self.logger, self.gsflow_setup_dir)
 
     def _run_model_for_final_evaluation(self, output_dir: Path) -> bool:
         best_result = self.get_best_result()
@@ -118,7 +94,7 @@ class GSFLOWModelOptimizer(BaseModelOptimizer):
 
             # Evaluation period metrics (if EVALUATION_PERIOD is configured)
             eval_metrics: Dict[str, float] = {}
-            eval_period = self.config.get('EVALUATION_PERIOD', '')
+            eval_period = self._get_config_value(lambda: self.config.domain.evaluation_period, default='', dict_key='EVALUATION_PERIOD')
             if eval_period and ',' in str(eval_period):
                 eval_raw = self.worker.calculate_metrics(
                     final_output_dir, self.config,

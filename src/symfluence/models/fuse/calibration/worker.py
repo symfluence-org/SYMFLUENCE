@@ -15,8 +15,15 @@ import warnings
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from symfluence.core.calibration.multi_gauge.metrics import MultiGaugeMetrics
+from symfluence.core.calibration.workers.base_worker import BaseWorker, run_worker_task
+from symfluence.core.metrics import StreamflowMetrics
+from symfluence.core.mixins.config import resolve_config_value
+from symfluence.core.modeling.utilities.periods import split_period
+from symfluence.core.modeling.utilities.routing_decider import RoutingDecider
+from symfluence.core.path_resolver import resolve_install_dir
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.evaluation.utilities import StreamflowMetrics
 from symfluence.models.fuse.calibration.file_manager import (
     resolve_fuse_id,
     update_fuse_file_manager,
@@ -44,9 +51,6 @@ from symfluence.models.fuse.calibration.parameter_application import (
     update_para_def_nc,
 )
 from symfluence.models.fuse.utilities import FuseToMizurouteConverter
-from symfluence.models.utilities.routing_decider import RoutingDecider
-from symfluence.optimization.multi_gauge.metrics import MultiGaugeMetrics
-from symfluence.optimization.workers.base_worker import BaseWorker, WorkerTask
 
 # Suppress xarray FutureWarning about timedelta64 decoding
 warnings.filterwarnings('ignore',
@@ -102,6 +106,9 @@ class FUSEWorker(BaseWorker):
         """
         try:
             config = kwargs.get('config', self.config)
+            # Shared FORCING_CORRECTION pseudo-parameters act on a forcing copy
+            from ..forcing_correction import record_trial, split_params
+            params, forcing_corrections = split_params(params)
 
             self.logger.debug(f"APPLY_PARAMS: Applying {len(params)} parameters to {settings_dir}")
             for p, v in list(params.items())[:5]:
@@ -114,10 +121,15 @@ class FUSEWorker(BaseWorker):
                 fuse_settings_dir = settings_dir / 'FUSE'
             else:
                 fuse_settings_dir = settings_dir
+            record_trial(fuse_settings_dir, forcing_corrections)
 
             # Determine regionalization mode
             regionalization_method = config.get('PARAMETER_REGIONALIZATION', 'lumped') if config else 'lumped'
-            if config and config.get('USE_TRANSFER_FUNCTIONS', False):
+            if config and resolve_config_value(
+                config,
+                lambda: config.model.fuse.use_transfer_functions,
+                dict_key='USE_TRANSFER_FUNCTIONS',
+            ):
                 regionalization_method = 'transfer_function'
 
             # Update constraints file (skip in regionalization mode)
@@ -164,8 +176,8 @@ class FUSEWorker(BaseWorker):
         regionalization_method: str
     ) -> None:
         """Update para_def.nc file using appropriate strategy."""
-        domain_name = config.get('DOMAIN_NAME', '')
-        experiment_id = config.get('EXPERIMENT_ID', 'run_1')
+        domain_name = resolve_config_value(config, lambda: config.domain.name, '', 'DOMAIN_NAME')
+        experiment_id = resolve_config_value(config, lambda: config.domain.experiment_id, 'run_1', 'EXPERIMENT_ID')
         fuse_id = resolve_fuse_id(config, experiment_id)
         para_def_path = fuse_settings_dir / f"{domain_name}_{fuse_id}_para_def.nc"
 
@@ -233,6 +245,10 @@ class FUSEWorker(BaseWorker):
                 execution_cwd, fuse_run_id, config, self.logger
             ):
                 return False
+
+            # Shared FORCING_CORRECTION recorded by apply_parameters
+            from ..forcing_correction import apply_trial
+            apply_trial(execution_cwd, fuse_run_id)
 
             # Update file manager
             if not update_fuse_file_manager(
@@ -349,8 +365,8 @@ class FUSEWorker(BaseWorker):
     ) -> Dict[str, Any]:
         """Calculate metrics from FUSE output."""
         try:
-            domain_name = config.get('DOMAIN_NAME')
-            data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+            domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
+            data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
             project_dir = data_dir / f"domain_{domain_name}"
 
             # Find simulation output
@@ -367,7 +383,7 @@ class FUSEWorker(BaseWorker):
 
             # Multi-gauge sources its own observations from MULTI_GAUGE_OBS_DIR,
             # so skip the single-gauge load_observations gate when enabled.
-            multi_gauge_enabled = config.get('MULTI_GAUGE_CALIBRATION', False)
+            multi_gauge_enabled = resolve_config_value(config, lambda: config.optimization.multi_gauge.calibration, False, 'MULTI_GAUGE_CALIBRATION')
             if multi_gauge_enabled and use_routed:
                 kwargs_clean = {k: v for k, v in kwargs.items() if k != 'project_dir'}
                 return self._calculate_multi_gauge_metrics(
@@ -427,7 +443,7 @@ class FUSEWorker(BaseWorker):
 
     def _get_catchment_area(self, config: Dict[str, Any], project_dir: Path) -> float:
         """Get catchment area for FUSE unit conversion."""
-        domain_name = config.get('DOMAIN_NAME')
+        domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
         return self._streamflow_metrics.get_catchment_area(config, project_dir, domain_name)
 
     # =========================================================================
@@ -443,12 +459,21 @@ class FUSEWorker(BaseWorker):
     ) -> Dict[str, Any]:
         """Calculate performance metrics across multiple stream gauges."""
         try:
-            gauge_mapping_path = config.get('GAUGE_SEGMENT_MAPPING')
-            obs_dir = config.get('MULTI_GAUGE_OBS_DIR')
-            gauge_ids = config.get('MULTI_GAUGE_IDS')
-            exclude_ids = config.get('MULTI_GAUGE_EXCLUDE_IDS', [])
-            aggregation = config.get('MULTI_GAUGE_AGGREGATION', 'mean')
-            min_gauges = config.get('MULTI_GAUGE_MIN_GAUGES', 5)
+            gauge_mapping_path = resolve_config_value(config, lambda: config.optimization.multi_gauge.gauge_segment_mapping, None, 'GAUGE_SEGMENT_MAPPING')
+            obs_dir = resolve_config_value(config, lambda: config.optimization.multi_gauge.obs_dir, None, 'MULTI_GAUGE_OBS_DIR')
+            gauge_ids = resolve_config_value(config, lambda: config.optimization.multi_gauge.gauge_ids, None, 'MULTI_GAUGE_IDS')
+            exclude_ids = resolve_config_value(config, lambda: config.optimization.multi_gauge.exclude_ids, [], 'MULTI_GAUGE_EXCLUDE_IDS')
+            aggregation = resolve_config_value(
+                config,
+                lambda: config.optimization.multi_gauge.aggregation,
+                dict_key='MULTI_GAUGE_AGGREGATION',
+            )
+            min_gauges = resolve_config_value(
+                config,
+                lambda: config.optimization.multi_gauge.min_gauges,
+                default=5,
+                dict_key='MULTI_GAUGE_MIN_GAUGES',
+            )
 
             if not gauge_mapping_path:
                 self.logger.error("GAUGE_SEGMENT_MAPPING not configured for multi-gauge calibration")
@@ -464,15 +489,13 @@ class FUSEWorker(BaseWorker):
             # at a LaMAH-Ice D_gauges directory that isn't there yet.
             if 'D_gauges' in obs_dir.parts and not obs_dir.exists():
                 try:
-                    from symfluence.data.observation.handlers.lamah_ice import (
-                        ensure_lamah_ice_streamflow,
-                    )
+                    from symfluence.core.registries import R
                     # Trim to the dataset root (parent of D_gauges/...)
                     lamah_root = obs_dir
                     while lamah_root.name != 'D_gauges' and lamah_root.parent != lamah_root:
                         lamah_root = lamah_root.parent
                     lamah_root = lamah_root.parent
-                    ensure_lamah_ice_streamflow(lamah_root, self.logger)
+                    R.observation_handlers.get('lamah_ice_streamflow').ensure_streamflow(lamah_root, self.logger)
                 except Exception as exc:  # noqa: BLE001 — let the existence check below surface the real failure
                     self.logger.warning(
                         f"LaMAH-Ice auto-download skipped: {exc}"
@@ -505,8 +528,12 @@ class FUSEWorker(BaseWorker):
                 if val is not None:
                     filter_config[key] = float(val)
 
-            min_overlap = int(config.get('MULTI_GAUGE_MIN_OVERLAP_DAYS', 10))
-            kge_floor = config.get('MULTI_GAUGE_KGE_FLOOR')
+            min_overlap = int(resolve_config_value(
+                config,
+                lambda: config.optimization.multi_gauge.min_overlap_days,
+                dict_key='MULTI_GAUGE_MIN_OVERLAP_DAYS',
+            ))
+            kge_floor = resolve_config_value(config, lambda: config.optimization.multi_gauge.kge_floor, None, 'MULTI_GAUGE_KGE_FLOOR')
             if kge_floor is not None:
                 kge_floor = float(kge_floor)
 
@@ -559,13 +586,8 @@ class FUSEWorker(BaseWorker):
 
     def _parse_calibration_period(self, config: Dict[str, Any]) -> tuple:
         """Parse calibration period from config."""
-        calib_period = config.get('CALIBRATION_PERIOD', '')
-        if calib_period and ',' in str(calib_period):
-            try:
-                return tuple(s.strip() for s in str(calib_period).split(','))
-            except (ValueError, AttributeError):
-                pass
-        return None, None
+        calib_period = resolve_config_value(config, lambda: config.domain.calibration_period, '', 'CALIBRATION_PERIOD')
+        return split_period(calib_period) or (None, None)
 
     # =========================================================================
     # Routing (kept in worker — small, delegates to converters/subprocesses)
@@ -594,12 +616,15 @@ class FUSEWorker(BaseWorker):
             import subprocess
 
             # Get mizuRoute executable
-            mizuroute_install = config.get('MIZUROUTE_INSTALL_PATH', 'default')
-            if mizuroute_install == 'default':
-                data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
-                mizuroute_exe = data_dir / 'installs' / 'mizuRoute' / 'route' / 'bin' / 'mizuRoute.exe'
-            else:
-                mizuroute_exe = Path(mizuroute_install) / 'mizuRoute.exe'
+            mizuroute_install = resolve_config_value(
+                config,
+                lambda: config.model.mizuroute.install_path,
+                dict_key='MIZUROUTE_INSTALL_PATH',
+            )
+            data_dir = resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR')
+            mizuroute_exe = resolve_install_dir(
+                mizuroute_install, data_dir, 'installs/mizuRoute/route/bin'
+            ) / 'mizuRoute.exe'
 
             if not mizuroute_exe.exists():
                 self.logger.error(f"mizuRoute executable not found: {mizuroute_exe}")
@@ -616,13 +641,17 @@ class FUSEWorker(BaseWorker):
             cmd = [str(mizuroute_exe), str(control_file)]
             self.logger.debug(f"Executing mizuRoute: {' '.join(cmd)}")
 
-            result = subprocess.run(
+            result = run_subprocess(
                 cmd,
                 capture_output=True,
                 text=True,
                 encoding='utf-8',
                 errors='replace',
-                timeout=config.get('MIZUROUTE_TIMEOUT', 3600)
+                timeout=resolve_config_value(
+                    config,
+                    lambda: config.model.mizuroute.timeout,
+                    dict_key='MIZUROUTE_TIMEOUT',
+                )
             )
 
             if result.returncode != 0:
@@ -669,8 +698,8 @@ class FUSEWorker(BaseWorker):
             return control_file
 
         # Fallback to main control file
-        domain_name = config.get('DOMAIN_NAME')
-        data_dir = Path(config.get('SYMFLUENCE_DATA_DIR', '.'))
+        domain_name = resolve_config_value(config, lambda: config.domain.name, None, 'DOMAIN_NAME')
+        data_dir = Path(resolve_config_value(config, lambda: config.system.data_dir, '.', 'SYMFLUENCE_DATA_DIR'))
         project_dir = data_dir / f"domain_{domain_name}"
         return project_dir / 'settings' / 'mizuRoute' / 'mizuroute.control'
 
@@ -685,8 +714,10 @@ class FUSEWorker(BaseWorker):
 
 
 def _evaluate_fuse_parameters_worker(task_data: Dict[str, Any]) -> Dict[str, Any]:
-    """Module-level worker function for MPI/ProcessPool execution."""
-    worker = FUSEWorker(config=task_data.get('config'))
-    task = WorkerTask.from_legacy_dict(task_data)
-    result = worker.evaluate(task)
-    return result.to_legacy_dict()
+    """Module-level worker function for MPI/ProcessPool execution (delegates to ``run_worker_task``)."""
+    return run_worker_task(
+        FUSEWorker,
+        task_data,
+        isolate=False,
+        catch_exceptions=False,
+    )

@@ -44,19 +44,20 @@ from typing import List, Tuple, Type
 import pytest
 
 import symfluence  # noqa: F401 — import triggers bootstrap / entry-point registration
+from symfluence.core.calibration.optimizers.base_model_optimizer import BaseModelOptimizer
+from symfluence.core.calibration.parameters.base_parameter_manager import BaseParameterManager
+from symfluence.core.calibration.workers.base_worker import BaseWorker
+from symfluence.core.modeling.base.base_config import ModelConfigAdapter
+from symfluence.core.modeling.base.base_extractor import ModelResultExtractor
+from symfluence.core.modeling.base.base_postprocessor import BaseModelPostProcessor
+from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
+from symfluence.core.modeling.base.base_runner import BaseModelRunner
+from symfluence.core.modeling.output_variables import OutputVariableAdapter
 from symfluence.core.registries import R
 
 # Base classes that registered components are expected to subclass.
 from symfluence.data.acquisition.base import BaseAcquisitionHandler
 from symfluence.data.observation.base import BaseObservationHandler
-from symfluence.models.base.base_config import ModelConfigAdapter
-from symfluence.models.base.base_extractor import ModelResultExtractor
-from symfluence.models.base.base_postprocessor import BaseModelPostProcessor
-from symfluence.models.base.base_preprocessor import BaseModelPreProcessor
-from symfluence.models.base.base_runner import BaseModelRunner
-from symfluence.optimization.core.base_parameter_manager import BaseParameterManager
-from symfluence.optimization.optimizers.base_model_optimizer import BaseModelOptimizer
-from symfluence.optimization.workers.base_worker import BaseWorker
 
 pytestmark = pytest.mark.unit
 
@@ -106,6 +107,9 @@ CONTRACTS: dict[str, Contract] = {
     "optimizers": Contract(BaseModelOptimizer),
     "result_extractors": Contract(
         ModelResultExtractor, methods=("get_output_file_patterns", "extract_variable")
+    ),
+    "output_adapters": Contract(
+        OutputVariableAdapter, methods=("extract", "supported_variables"), attrs=("MODEL_NAME",)
     ),
     "config_adapters": Contract(
         ModelConfigAdapter,
@@ -247,7 +251,10 @@ INCOMPLETE_MODELS: dict[str, str] = {
     "CFUSE_ROUTED": "routed variant; reuses CFUSE runner/preprocessor",
     "HBV_ROUTED": "routed variant; reuses HBV runner/preprocessor",
     "JFUSE_ROUTED": "routed variant; reuses JFUSE runner/preprocessor",
-    "GNN": "ML model; runs via adapter (config_adapter + result_extractor only)",
+    # GNN was here, described as running "via adapter". It did not run at all:
+    # it had never registered a runner, so R.runners.get('GNN') was None while
+    # its runner/preprocessor/postprocessor sat importable and unreachable.
+    # Registered now, matching LSTM, which is equally self-training.
     "SNOW17": "conceptual/BMI model; runs via NGEN/BMI coupling, not standalone",
     "MIZUROUTE": "routing model; output handled by coupled postprocessing",
     "WMFIRE": "wildfire model; postprocessor-only registration",

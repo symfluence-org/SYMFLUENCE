@@ -54,7 +54,6 @@ def _resolve_cesm_inputdata(preprocessor) -> Path:
     """
     configured = preprocessor._get_config_value(
         lambda: preprocessor.config.model.clm.cesm_inputdata_path,
-        default='default',
         dict_key='CLM_CESM_INPUTDATA_PATH',
     )
     if configured and str(configured).strip().lower() != 'default':
@@ -86,7 +85,8 @@ def _ensure_cesm_inputdata(root: Path) -> None:
         url = f'{_CESM_INPUTDATA_URL}/{rel_path}'
         logger.info(f"Downloading CESM inputdata: {rel_path}")
         try:
-            urllib.request.urlretrieve(url, local)  # nosec B310 — trusted CESM inputdata URL
+            # Security rationale: trusted CESM inputdata URL
+            urllib.request.urlretrieve(url, local)  # nosec B310
             logger.info(f"  Saved: {local} ({local.stat().st_size / 1e6:.1f} MB)")
         except Exception as exc:  # noqa: BLE001 — model execution resilience
             logger.warning(f"  Failed to download {rel_path}: {exc}", exc_info=True)
@@ -129,20 +129,17 @@ class CLMNuopcGenerator:
 
         hist_nhtfrq = self.pp._get_config_value(
             lambda: self.pp.config.model.clm.hist_nhtfrq,
-            default=-24, dict_key='CLM_HIST_NHTFRQ'
+            dict_key='CLM_HIST_NHTFRQ',
         )
-        hist_mfilt = self.pp._get_config_value(
-            lambda: self.pp.config.model.clm.hist_mfilt,
-            default=365, dict_key='CLM_HIST_MFILT'
-        )
+        hist_mfilt = self.pp._get_config_value(lambda: self.pp.config.model.clm.hist_mfilt, dict_key='CLM_HIST_MFILT')
 
         params_file = self.pp._get_config_value(
             lambda: self.pp.config.model.clm.params_file,
-            default='clm5_params.nc', dict_key='CLM_PARAMS_FILE'
+            dict_key='CLM_PARAMS_FILE',
         )
         surfdata_file = self.pp._get_config_value(
             lambda: self.pp.config.model.clm.surfdata_file,
-            default='surfdata_clm.nc', dict_key='CLM_SURFDATA_FILE'
+            dict_key='CLM_SURFDATA_FILE',
         )
 
         mesh_path = str(self.pp.params_dir / 'esmf_mesh.nc')
@@ -1049,10 +1046,19 @@ WAV_attributes::
         (self.pp.settings_dir / 'drv_flds_in').write_text(content)
         logger.debug("Generated drv_flds_in")
 
+    def _build_case_path(self) -> Path:
+        """Resolve the case belonging to the installed binary, including symlink installs."""
+        install = self.pp._get_install_path()
+        for exe in (install / 'bin' / 'cesm.exe', install / 'cesm.exe'):
+            if exe.exists():
+                candidate = exe.resolve().parent.parent
+                if (candidate / 'run' / 'fd.yaml').is_file():
+                    return candidate
+        return install / 'cases' / 'symfluence_build'
+
     def _copy_fd_yaml(self) -> None:
         """Copy fd.yaml field dictionary from CLM install."""
-        install_path = self.pp._get_install_path()
-        fd_src = install_path / 'cases' / 'symfluence_build' / 'run' / 'fd.yaml'
+        fd_src = self._build_case_path() / 'run' / 'fd.yaml'
 
         if fd_src.exists():
             shutil.copy2(fd_src, self.pp.settings_dir / 'fd.yaml')
@@ -1062,8 +1068,7 @@ WAV_attributes::
 
     def _write_caseroot(self) -> None:
         """Write CASEROOT pointer file."""
-        install_path = self.pp._get_install_path()
-        case_dir = install_path / 'cases' / 'symfluence_build'
+        case_dir = self._build_case_path()
         (self.pp.settings_dir / 'CASEROOT').write_text(str(case_dir) + '\n')
         logger.debug("Generated CASEROOT")
 

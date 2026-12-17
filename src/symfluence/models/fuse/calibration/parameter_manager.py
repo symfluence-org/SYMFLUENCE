@@ -18,9 +18,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import xarray as xr
 
+from symfluence.core.calibration.parameters.base_parameter_manager import BaseParameterManager
+from symfluence.core.calibration.parameters.parameter_bounds_registry import get_fuse_bounds
+from symfluence.core.logging_utils import log_once
 from symfluence.core.registries import R
-from symfluence.optimization.core.base_parameter_manager import BaseParameterManager
-from symfluence.optimization.core.parameter_bounds_registry import get_fuse_bounds
 
 # Mapping of FUSE decisions to the parameters they require for meaningful calibration.
 # If a decision is active but its required params are not being calibrated, the model
@@ -93,13 +94,11 @@ class FUSEParameterManager(BaseParameterManager):
         # Regionalization setup (lazy-initialized)
         self._regionalization_method = self._get_config_value(
             lambda: self.config.model.fuse.parameter_regionalization,
-            default='lumped',
-            dict_key='PARAMETER_REGIONALIZATION'
+            dict_key='PARAMETER_REGIONALIZATION',
         )
         use_tf = self._get_config_value(
             lambda: self.config.model.fuse.use_transfer_functions,
-            default=False,
-            dict_key='USE_TRANSFER_FUNCTIONS'
+            dict_key='USE_TRANSFER_FUNCTIONS',
         )
         if use_tf and self._regionalization_method == 'lumped':
             self._regionalization_method = 'transfer_function'
@@ -120,8 +119,8 @@ class FUSEParameterManager(BaseParameterManager):
 
         import pandas as pd
 
+        from symfluence.core.calibration.regionalization.strategies import RegionalizationFactory
         from symfluence.models.fuse.calibration.parameter_regionalization import FUSE_DEFAULT_PARAM_CONFIG
-        from symfluence.optimization.regionalization.strategies import RegionalizationFactory
 
         raw_bounds = self._get_raw_fuse_bounds()
         tuple_bounds: Dict[str, Tuple[float, float]] = {}
@@ -130,7 +129,7 @@ class FUSEParameterManager(BaseParameterManager):
                 tuple_bounds[p] = (raw_bounds[p]['min'], raw_bounds[p]['max'])
 
         attrs_path = self._get_config_value(
-            lambda: self.config.model.fuse.transfer_function_attributes,
+            lambda: None,
             default=None, dict_key='TRANSFER_FUNCTION_ATTRIBUTES'
         )
         attributes = None
@@ -145,13 +144,13 @@ class FUSEParameterManager(BaseParameterManager):
                     n_units = ds.sizes.get('par', 1)
 
         param_config = self._get_config_value(
-            lambda: self.config.model.fuse.transfer_function_param_config,
+            lambda: None,
             default=None, dict_key='TRANSFER_FUNCTION_PARAM_CONFIG'
         ) or FUSE_DEFAULT_PARAM_CONFIG
 
         config: Dict[str, Any] = {'TRANSFER_FUNCTION_PARAM_CONFIG': param_config}
         b_bounds = self._get_config_value(
-            lambda: self.config.model.fuse.transfer_function_b_bounds,
+            lambda: self.config.optimization.transfer_function_b_bounds,
             default=None, dict_key='TRANSFER_FUNCTION_B_BOUNDS'
         )
         if b_bounds:
@@ -330,7 +329,8 @@ class FUSEParameterManager(BaseParameterManager):
                 return self._get_default_initial_values()
 
             if not self.param_file_path.exists():
-                self.logger.warning(f"FUSE parameter file not found: {self.param_file_path}")
+                log_once(self.logger, logging.WARNING, key=f'fuse-param-file-missing-{self.param_file_path}',
+                        message=f"FUSE parameter file not found: {self.param_file_path}")
                 return self._get_default_initial_values()
 
             with xr.open_dataset(self.param_file_path) as ds:
@@ -340,7 +340,8 @@ class FUSEParameterManager(BaseParameterManager):
                         # Get the parameter value (assuming parameter set 0)
                         params[param_name] = float(ds[param_name].isel(par=0).values)
                     else:
-                        self.logger.warning(f"Parameter {param_name} not found in file")
+                        log_once(self.logger, logging.WARNING, key=f'fuse-param-missing-{param_name}',
+                                 message=f"Parameter {param_name} not found in file")
                         # Use default value from bounds
                         bounds = self.param_bounds.get(param_name, {'min': 0.1, 'max': 10.0})
                         params[param_name] = (bounds['min'] + bounds['max']) / 2

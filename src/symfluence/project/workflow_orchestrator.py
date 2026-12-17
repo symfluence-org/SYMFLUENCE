@@ -13,7 +13,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 from symfluence.core.config.coercion import ensure_config
 from symfluence.core.exceptions import SYMFLUENCEError
@@ -21,13 +21,13 @@ from symfluence.core.mixins import ConfigMixin
 from symfluence.core.mixins.project import resolve_data_subdir
 from symfluence.core.provenance import record_executable, record_step
 from symfluence.core.stage_marker import (
-    STAGE_CONFIG_SECTIONS,
-    clear_markers,
-    compute_config_hash,
-    is_stage_current,
-    write_marker,
+    clear_stage_markers,
+    mark_stage_complete,
+    stage_is_current,
 )
 from symfluence.data.observation.paths import observation_output_candidates_by_family
+from symfluence.project import step_completion
+from symfluence.workflow_steps import resolve_workflow_step_name
 
 if TYPE_CHECKING:
     from symfluence.core.config.models import SymfluenceConfig
@@ -103,12 +103,54 @@ class WorkflowOrchestrator(ConfigMixin):
         self.provenance = provenance
         self.domain_name = self.config.domain.name
         self.experiment_id = self.config.domain.experiment_id
+        # Per-step results of the most recent run_workflow /
+        # run_individual_steps call, in the run-summary step schema
+        # {name, cli_name, description, status, duration_s[, error]}.
+        # Updated as steps finish so it stays accurate even when a failing
+        # step aborts the run (STOP_ON_ERROR).
+        self.last_step_results: List[Dict[str, Any]] = []
 
         data_dir = self.config.system.data_dir
         if not data_dir:
             raise KeyError("system.data_dir not configured")
 
         self.project_dir = Path(data_dir) / f"domain_{self.domain_name}"
+
+    def failed_step_names(self) -> List[str]:
+        """CLI names of the steps that failed in the most recent run."""
+        return [
+            str(r.get('cli_name') or r.get('name'))
+            for r in self.last_step_results
+            if r.get('status') == 'failed'
+        ]
+
+    def _record_step_result(self, step: WorkflowStep, status: str,
+                            duration_s: float = 0.0,
+                            error: Optional[str] = None) -> None:
+        """Append a step outcome to ``last_step_results`` (run-summary schema)."""
+        entry: Dict[str, Any] = {
+            'name': step.name,
+            'cli_name': step.cli_name,
+            'description': step.description,
+            'status': status,
+            'duration_s': round(duration_s, 3),
+        }
+        if error is not None:
+            entry['error'] = error
+        self.last_step_results.append(entry)
+
+    def _log_completion(self, success: bool, message: str,
+                        duration: Optional[float] = None) -> None:
+        """Log a step end line, via the LoggingManager when available."""
+        if self.logging_manager:
+            self.logging_manager.log_completion(
+                success=success, message=message, duration=duration
+            )
+        elif success:
+            suffix = f" (Duration: {duration:.2f}s)" if duration is not None else ""
+            self.logger.info(f"✓ Completed: {message}{suffix}")
+        else:
+            self.logger.error(f"✗ Failed: {message}")
 
     @staticmethod
     def _normalize_config_list(value: Any) -> List[str]:
@@ -132,6 +174,17 @@ class WorkflowOrchestrator(ConfigMixin):
         """Return True when any needle is present in any token."""
         return any(any(needle in token for needle in needles) for token in tokens)
 
+    def _get_scoped_step_names(self) -> Optional[set]:
+        """Canonical CLI step names from WORKFLOW_STEPS, or None to run all steps."""
+        configured = self._get_config_value(
+            lambda: self.config.system.workflow_steps,
+            default=None,
+            dict_key='WORKFLOW_STEPS',
+        )
+        if not configured:
+            return None
+        return {resolve_workflow_step_name(str(name)) for name in configured}
+
     def _observation_output_paths(self) -> Dict[str, List[Path]]:
         """Canonical + legacy candidate output paths by observation family."""
         return observation_output_candidates_by_family(self.project_dir, self.domain_name)
@@ -139,6 +192,22 @@ class WorkflowOrchestrator(ConfigMixin):
     def _has_observation_output(self, family: str) -> bool:
         """Return True when any candidate output exists for an observation family."""
         return any(path.exists() for path in self._observation_output_paths().get(family, []))
+
+    def _check_model_ready_store_complete(self) -> bool:
+        """Check the model-ready store against its source-driven contract.
+
+        Bare directory existence is not enough: project initialization creates
+        ``data/model_ready`` unconditionally, which used to make this step count
+        as complete forever even when nothing was ever materialized.
+        """
+        from symfluence.data.model_ready.store_builder import ModelReadyStoreBuilder
+
+        builder = ModelReadyStoreBuilder(
+            project_dir=self.project_dir,
+            domain_name=self.config.domain.name or 'domain',
+            config=self.config,
+        )
+        return builder.is_store_complete()
 
     def _check_observed_data_exists(self) -> bool:
         """
@@ -215,10 +284,6 @@ class WorkflowOrchestrator(ConfigMixin):
             List[WorkflowStep]: List of WorkflowStep objects
         """
 
-        # Get configured analyses
-        analyses = self.config.evaluation.analyses or []
-        optimizations = self.config.optimization.methods or []
-
         return [
             # --- Project Initialization ---
             WorkflowStep(
@@ -250,16 +315,14 @@ class WorkflowOrchestrator(ConfigMixin):
                 name="define_domain",
                 cli_name="define_domain",
                 func=self.managers['domain'].define_domain,
-                check_func=lambda: (self.project_dir / "shapefiles" / "river_basins" /
-                        f"{self.domain_name}_riverBasins_{self.config.domain.definition_method}.shp").exists(),
+                check_func=lambda: step_completion.river_basins_exist(self.config, self.project_dir),
                 description="Defining hydrological domain boundaries"
             ),
             WorkflowStep(
                 name="discretize_domain",
                 cli_name="discretize_domain",
                 func=self.managers['domain'].discretize_domain,
-                check_func=lambda: (self.project_dir / "shapefiles" / "catchment" /
-                        f"{self.domain_name}_HRUs_{str(self.config.domain.discretization).replace(',','_')}.shp").exists(),
+                check_func=lambda: step_completion.discretization_exists(self.config, self.project_dir),
                 description="Discretizing domain into hydrological response units"
             ),
 
@@ -289,7 +352,7 @@ class WorkflowOrchestrator(ConfigMixin):
                 name="build_model_ready_store",
                 cli_name="build_model_ready_store",
                 func=self.managers['data'].build_model_ready_store,
-                check_func=lambda: (self.project_dir / "data" / "model_ready").exists(),
+                check_func=self._check_model_ready_store_complete,
                 description="Building model-ready data store"
             ),
 
@@ -298,23 +361,21 @@ class WorkflowOrchestrator(ConfigMixin):
                 name="preprocess_models",
                 cli_name="model_specific_preprocessing",
                 func=self.managers['model'].preprocess_models,
-                check_func=lambda: any((self.project_dir / "settings").glob(f"*_{self.config.model.hydrological_model or 'SUMMA'}*")),
+                check_func=lambda: step_completion.model_settings_exist(self.config, self.project_dir),
                 description="Preprocessing model-specific input files"
             ),
             WorkflowStep(
                 name="run_models",
                 cli_name="run_model",
                 func=self.managers['model'].run_models,
-                check_func=lambda: (self.project_dir / "simulations" /
-                        f"{self.experiment_id}_{self.config.model.hydrological_model or 'SUMMA'}_output.nc").exists(),
+                check_func=lambda: step_completion.model_outputs_exist(self.config, self.project_dir),
                 description="Running hydrological model simulation"
             ),
             WorkflowStep(
                 name="postprocess_results",
                 cli_name="postprocess_results",
                 func=self.managers['model'].postprocess_results,
-                check_func=lambda: (self.project_dir / "simulations" /
-                        f"{self.experiment_id}_postprocessed.nc").exists(),
+                check_func=lambda: step_completion.postprocessed_results_exist(self.config, self.project_dir),
                 description="Post-processing simulation results"
             ),
 
@@ -323,9 +384,7 @@ class WorkflowOrchestrator(ConfigMixin):
                 name="calibrate_model",
                 cli_name="calibrate_model",
                 func=self.managers['optimization'].calibrate_model,
-                check_func=lambda: ('optimization' in optimizations and
-                        (self.project_dir / "optimization" /
-                        f"{self.experiment_id}_parallel_iteration_results.csv").exists()),
+                check_func=lambda: step_completion.calibration_results_exist(self.config, self.project_dir),
                 description="Calibrating model parameters"
             ),
 
@@ -334,8 +393,9 @@ class WorkflowOrchestrator(ConfigMixin):
                 name="run_benchmarking",
                 cli_name="run_benchmarking",
                 func=self.managers['analysis'].run_benchmarking,
-                check_func=lambda: ('benchmarking' in analyses and
-                        (self.project_dir / "evaluation" / "benchmark_scores.csv").exists()),
+                check_func=lambda: step_completion.analysis_output_exists(
+                    self.config, 'benchmarking',
+                    self.project_dir / "evaluation" / "benchmark_scores.csv"),
                 description="Running model benchmarking analysis"
             ),
 
@@ -343,9 +403,10 @@ class WorkflowOrchestrator(ConfigMixin):
                 name="run_decision_analysis",
                 cli_name="run_decision_analysis",
                 func=self.managers['analysis'].run_decision_analysis,
-                check_func=lambda: ('decision' in analyses and
-                        (self.project_dir / "optimization" /
-                        f"{self.experiment_id}_model_decisions_comparison.csv").exists()),
+                check_func=lambda: step_completion.analysis_output_exists(
+                    self.config, 'decision',
+                    self.project_dir / "optimization" /
+                    f"{self.experiment_id}_model_decisions_comparison.csv"),
                 description="Analyzing modeling decisions impact"
             ),
 
@@ -353,15 +414,16 @@ class WorkflowOrchestrator(ConfigMixin):
                 name="run_sensitivity_analysis",
                 cli_name="run_sensitivity_analysis",
                 func=self.managers['analysis'].run_sensitivity_analysis,
-                check_func=lambda: ('sensitivity' in analyses and
-                        (self.project_dir / "reporting" / "sensitivity_analysis" /
-                        "all_sensitivity_results.csv").exists()),
+                check_func=lambda: step_completion.analysis_output_exists(
+                    self.config, 'sensitivity',
+                    self.project_dir / "reporting" / "sensitivity_analysis" /
+                    self.experiment_id / "all_sensitivity_results.csv"),
                 description="Running parameter sensitivity analysis"
             ),
 
         ]
 
-    def run_workflow(self, force_run: bool = False):
+    def run_workflow(self, force_run: bool = False, stop_on_error: Optional[bool] = None):
         """
         Run the complete workflow according to the defined steps.
 
@@ -379,6 +441,8 @@ class WorkflowOrchestrator(ConfigMixin):
         Args:
             force_run (bool): If True, forces execution of all steps even if outputs exist.
                             If False (default), skips steps with existing outputs.
+            stop_on_error (bool, optional): Stop at the first failing step.
+                            None (default) uses the config's STOP_ON_ERROR.
 
         Raises:
             Exception: If a step fails and STOP_ON_ERROR is True in configuration
@@ -390,6 +454,9 @@ class WorkflowOrchestrator(ConfigMixin):
             - Clear success/skip/failure indicators
             - Final summary statistics
         """
+        if stop_on_error is None:
+            stop_on_error = bool(self.config.system.stop_on_error)
+
         # Check prerequisites
         if not self.validate_workflow_prerequisites():
             raise ValueError("Workflow prerequisites not met")
@@ -404,16 +471,29 @@ class WorkflowOrchestrator(ConfigMixin):
         self.logger.info(f"Experiment: {self.experiment_id}")
         self.logger.info("=" * 60)
 
-        # Get workflow steps
+        # Get workflow steps, scoped to config WORKFLOW_STEPS when present
         workflow_steps = self.define_workflow_steps()
+        scoped_names = self._get_scoped_step_names()
+        if scoped_names is not None:
+            workflow_steps = [s for s in workflow_steps if s.cli_name in scoped_names]
+            self.logger.info(
+                "WORKFLOW_STEPS scopes this run to %d step(s): %s",
+                len(workflow_steps),
+                ", ".join(s.cli_name for s in workflow_steps),
+            )
         total_steps = len(workflow_steps)
         completed_steps = 0
         skipped_steps = 0
         failed_steps = 0
+        self.last_step_results = []
 
-        # Clear all markers when force-running the entire workflow
+        # Force-run clears only the markers of the steps about to run (for
+        # this experiment): a WORKFLOW_STEPS-scoped re-run must not reset the
+        # other steps, nor a re-run of one experiment the other experiments.
         if force_run:
-            clear_markers(self.project_dir)
+            clear_stage_markers(
+                self._config, self.project_dir, [s.name for s in workflow_steps]
+            )
 
         # Execute each step
         for idx, step in enumerate(workflow_steps, 1):
@@ -430,15 +510,7 @@ class WorkflowOrchestrator(ConfigMixin):
             try:
                 # Determine whether the step needs to run
                 output_exists = step.check_func()
-                sections = STAGE_CONFIG_SECTIONS.get(step_name, [])
-                if sections:
-                    current_hash = compute_config_hash(self._config, sections)
-                    marker_current = is_stage_current(
-                        self.project_dir, step_name, current_hash
-                    )
-                else:
-                    current_hash = ""
-                    marker_current = True  # unknown stages fall back to output-only
+                marker_current = stage_is_current(self._config, self.project_dir, step_name)
 
                 needs_run = force_run or not output_exists or not marker_current
 
@@ -463,20 +535,12 @@ class WorkflowOrchestrator(ConfigMixin):
                     duration = (step_end_time - step_start_time).total_seconds()
 
                     # Write marker after successful execution
-                    if sections:
-                        write_marker(self.project_dir, step_name, current_hash)
+                    mark_stage_complete(self._config, self.project_dir, step_name)
 
-                    # FIXED: Use log_completion() instead of non-existent format_step_completion()
-                    if self.logging_manager:
-                        self.logging_manager.log_completion(
-                            success=True,
-                            message=step.description,
-                            duration=duration
-                        )
-                    else:
-                        self.logger.info(f"✓ Completed: {step_name} (Duration: {duration:.2f}s)")
+                    self._log_completion(True, step.description, duration)
 
                     completed_steps += 1
+                    self._record_step_result(step, 'completed', duration)
                     record_step(self.provenance, step_name, duration)
                 else:
                     # Log skip
@@ -486,64 +550,94 @@ class WorkflowOrchestrator(ConfigMixin):
                         self.logger.info(f"→ Skipping: {step_name} (Output already exists)")
 
                     skipped_steps += 1
+                    self._record_step_result(step, 'skipped')
                     record_step(self.provenance, step_name, 0.0, status="skipped")
 
             except (SYMFLUENCEError, FileNotFoundError, PermissionError, ValueError, RuntimeError) as e:
                 # Log failure
-                if self.logging_manager:
-                    self.logging_manager.log_completion(
-                        success=False,
-                        message=f"{step.description}: {str(e)}"
-                    )
-                else:
-                    self.logger.error(f"✗ Failed: {step_name}")
-                    self.logger.error(f"Error: {str(e)}")
+                self._log_completion(False, f"{step.description}: {str(e)}")
 
                 failed_steps += 1
+                self._record_step_result(step, 'failed', error=str(e))
                 record_step(self.provenance, step_name, 0.0, status="failed", error=str(e))
 
                 # Decide whether to continue or stop
-                if self.config.system.stop_on_error:
+                if stop_on_error:
                     self.logger.error("Workflow stopped due to error (STOP_ON_ERROR=True)")
+                    self._log_workflow_summary(
+                        start_time, total_steps, completed_steps,
+                        skipped_steps, failed_steps,
+                    )
                     raise
                 else:
                     self.logger.warning("Continuing despite error (STOP_ON_ERROR=False)")
             except Exception as e:  # noqa: BLE001 — must-not-raise contract
-                if self.logging_manager:
-                    self.logging_manager.log_completion(
-                        success=False,
-                        message=f"{step.description}: Unexpected error: {str(e)}"
-                    )
+                self._log_completion(False, f"{step.description}: Unexpected error: {str(e)}")
                 self.logger.exception(f"Unexpected failure in workflow step '{step_name}'")
 
                 failed_steps += 1
+                self._record_step_result(step, 'failed', error=str(e))
                 record_step(self.provenance, step_name, 0.0, status="failed", error=str(e))
 
-                if self.config.system.stop_on_error:
+                if stop_on_error:
                     self.logger.error("Workflow stopped due to unexpected error (STOP_ON_ERROR=True)")
+                    self._log_workflow_summary(
+                        start_time, total_steps, completed_steps,
+                        skipped_steps, failed_steps,
+                    )
                     raise
                 self.logger.warning("Continuing despite unexpected error (STOP_ON_ERROR=False)")
 
-        # Summary report
-        end_time = datetime.now()
-        total_duration = end_time - start_time
+        # Summary report (single multi-line record, honest about failures)
+        self._log_workflow_summary(
+            start_time, total_steps, completed_steps, skipped_steps, failed_steps
+        )
 
-        # FIXED: Use direct logging instead of non-existent format_section_header()
-        self.logger.info("\n" + "=" * 60)
-        self.logger.info("WORKFLOW SUMMARY")
-        self.logger.info("=" * 60)
+    def _log_workflow_summary(self, start_time: datetime, total_steps: int,
+                              completed_steps: int, skipped_steps: int,
+                              failed_steps: int) -> None:
+        """Emit the end-of-workflow summary as one failure-aware log record.
 
-        self.logger.info(f"Total execution time: {total_duration}")
-        self.logger.info(f"Steps completed: {completed_steps}/{total_steps}")
-        self.logger.info(f"Steps skipped: {skipped_steps}")
+        Reports the true outcome: '✓ Workflow completed successfully' only
+        when no step failed, otherwise '✗ Workflow finished with failures'
+        with the failed-step and logged-error counts. Warning/error totals
+        come from the LoggingManager's CountingHandler (actual log records).
+        """
+        total_duration = datetime.now() - start_time
+        counts = (self.logging_manager.log_counts if self.logging_manager
+                  else {'warnings': 0, 'errors': 0})
 
         if failed_steps > 0:
-            self.logger.warning(f"Steps failed: {failed_steps}")
-            self.logger.warning("Workflow completed with errors")
+            status_line = (
+                f"✗ Workflow finished with failures "
+                f"({failed_steps} steps failed, {counts['errors']} errors logged)"
+            )
         else:
-            self.logger.info("✓ Workflow completed successfully")
+            status_line = "✓ Workflow completed successfully"
 
-        self.logger.info("═" * 60)
+        lines = [
+            "",
+            "=" * 60,
+            "WORKFLOW SUMMARY",
+            "=" * 60,
+            f"Total execution time: {total_duration}",
+            f"Steps: {completed_steps} completed, {skipped_steps} skipped, "
+            f"{failed_steps} failed (of {total_steps})",
+            f"Warnings logged: {counts['warnings']} | Errors logged: {counts['errors']}",
+        ]
+        log_file = getattr(self.logging_manager, 'log_file', None)
+        if log_file:
+            lines.append(f"Log file: {log_file}")
+        log_dir = getattr(self.logging_manager, 'log_dir', None)
+        if log_dir:
+            lines.append(f"Run summary / manifest dir: {log_dir}")
+        lines.extend([status_line, "=" * 60])
+
+        message = "\n".join(lines)
+        if failed_steps > 0:
+            self.logger.error(message)
+        else:
+            self.logger.info(message)
 
     def validate_workflow_prerequisites(self) -> bool:
         """
@@ -591,6 +685,7 @@ class WorkflowOrchestrator(ConfigMixin):
         cli_to_step = {step.cli_name: step for step in workflow_steps}
 
         results: List[Dict[str, Any]] = []
+        self.last_step_results = []
 
         self.logger.info(f"Starting individual step execution: {', '.join(step_names)}")
 
@@ -606,6 +701,10 @@ class WorkflowOrchestrator(ConfigMixin):
                 if self.logging_manager:
                     self.logging_manager.log_completion(False, message)
                 results.append({"cli": cli_name, "fn": None, "success": False, "error": message})
+                self.last_step_results.append({
+                    'name': cli_name, 'cli_name': cli_name, 'description': '',
+                    'status': 'failed', 'duration_s': 0.0, 'error': message,
+                })
                 if not continue_on_error:
                     raise ValueError(message)
                 continue
@@ -625,26 +724,21 @@ class WorkflowOrchestrator(ConfigMixin):
                 duration = (datetime.now() - step_start_time).total_seconds()
 
                 # Write marker after successful execution
-                sections = STAGE_CONFIG_SECTIONS.get(step.name, [])
-                if sections:
-                    current_hash = compute_config_hash(self._config, sections)
-                    write_marker(self.project_dir, step.name, current_hash)
+                mark_stage_complete(self._config, self.project_dir, step.name)
 
-                if self.logging_manager:
-                    self.logging_manager.log_completion(True, step.description, duration)
-                else:
-                    self.logger.info(f"✓ Completed step: {cli_name}")
+                self._log_completion(True, step.description, duration)
 
                 results.append({"cli": cli_name, "fn": step.name, "success": True, "duration": duration})
+                self._record_step_result(step, 'completed', duration)
                 record_step(self.provenance, step.name, duration)
 
             except (SYMFLUENCEError, FileNotFoundError, PermissionError, ValueError, RuntimeError) as e:
                 self.logger.error(f"Step '{cli_name}' failed: {e}")
 
-                if self.logging_manager:
-                    self.logging_manager.log_completion(False, f"{step.description}: {str(e)}")
+                self._log_completion(False, f"{step.description}: {str(e)}")
 
                 results.append({"cli": cli_name, "fn": step.name, "success": False, "error": str(e)})
+                self._record_step_result(step, 'failed', error=str(e))
                 record_step(self.provenance, step.name, 0.0, status="failed", error=str(e))
 
                 if not continue_on_error:
@@ -652,10 +746,10 @@ class WorkflowOrchestrator(ConfigMixin):
             except Exception as e:  # noqa: BLE001 — must-not-raise contract
                 self.logger.exception(f"Unexpected failure in step '{cli_name}'")
 
-                if self.logging_manager:
-                    self.logging_manager.log_completion(False, f"{step.description}: Unexpected error: {str(e)}")
+                self._log_completion(False, f"{step.description}: Unexpected error: {str(e)}")
 
                 results.append({"cli": cli_name, "fn": step.name, "success": False, "error": str(e)})
+                self._record_step_result(step, 'failed', error=str(e))
                 record_step(self.provenance, step.name, 0.0, status="failed", error=str(e))
 
                 if not continue_on_error:
@@ -698,16 +792,7 @@ class WorkflowOrchestrator(ConfigMixin):
         for step in workflow_steps:
             step_name = step.name
             output_exists = step.check_func()
-
-            sections = STAGE_CONFIG_SECTIONS.get(step_name, [])
-            if sections:
-                current_hash = compute_config_hash(self._config, sections)
-                marker_valid = is_stage_current(
-                    self.project_dir, step_name, current_hash
-                )
-            else:
-                marker_valid = True
-                current_hash = ""
+            marker_valid = stage_is_current(self._config, self.project_dir, step_name)
 
             config_stale = output_exists and not marker_valid
             is_complete = output_exists and marker_valid

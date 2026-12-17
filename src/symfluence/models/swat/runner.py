@@ -19,8 +19,36 @@ import shutil
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from symfluence.core.modeling.base import BaseModelRunner
 from symfluence.core.registries import R
-from symfluence.models.base import BaseModelRunner
+
+
+def _fsync_directory(target_dir: Path) -> None:
+    """Best-effort flush of a directory's entries to disk.
+
+    Opening a directory with ``os.open(..., O_RDONLY)`` and calling
+    ``os.fsync`` is a POSIX-only technique used to guarantee that files
+    freshly copied into ``target_dir`` are durable before the Fortran
+    executable reads them (this prevents a SIGBUS on arm64).
+
+    On Windows a directory cannot be opened this way — ``os.open`` raises
+    ``PermissionError`` ([Errno 13]) on a directory path — and the durability
+    concern does not apply, so this is a no-op there.  Any other platform
+    that cannot fsync a directory (e.g. some network filesystems) is also
+    tolerated silently.
+    """
+    if os.name == 'nt':
+        return
+    try:
+        fd = os.open(str(target_dir), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 @R.runners.add('SWAT')
@@ -82,11 +110,7 @@ class SWATRunner(BaseModelRunner):
 
         # Fsync the directory so all copied files are flushed to disk
         # before the Fortran executable reads them (prevents SIGBUS on arm64)
-        fd = os.open(str(target_dir), os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        _fsync_directory(target_dir)
 
         # Verify the critical control file exists
         cio = target_dir / 'file.cio'
@@ -120,7 +144,4 @@ class SWATRunner(BaseModelRunner):
 
     def _get_run_timeout(self) -> int:
         """SWAT timeout from config."""
-        return self._get_config_value(
-            lambda: self.config.model.swat.timeout,
-            default=3600,
-        )
+        return self._get_config_value(lambda: self.config.model.swat.timeout, dict_key='SWAT_TIMEOUT')

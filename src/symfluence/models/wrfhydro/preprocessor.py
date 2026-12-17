@@ -15,14 +15,13 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from pathlib import Path
-from typing import Tuple
 
 import numpy as np
 import pandas as pd
 
+from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
+from symfluence.core.path_resolver import resolve_install_dir
 from symfluence.core.registries import R
-from symfluence.models.base.base_preprocessor import BaseModelPreProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -122,21 +121,8 @@ class WRFHydroPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             d.mkdir(parents=True, exist_ok=True)
         logger.info(f"Created WRF-Hydro directory structure (settings={self.settings_dir}, forcing={self.forcing_dir})")
 
-    def _get_simulation_dates(self) -> Tuple[datetime, datetime]:
-        """Get simulation start and end dates from config."""
-        start = self._get_config_value(
-            lambda: self.config.domain.time_start,
-            default='2000-01-01'
-        )
-        end = self._get_config_value(
-            lambda: self.config.domain.time_end,
-            default='2001-12-31'
-        )
-        if isinstance(start, str):
-            start = pd.Timestamp(start).to_pydatetime()
-        if isinstance(end, str):
-            end = pd.Timestamp(end).to_pydatetime()
-        return start, end
+    # Historical fallback when EXPERIMENT_TIME_START/END are unset.
+    SIMULATION_DATE_DEFAULTS = ('2000-01-01', '2001-12-31')
 
     def _generate_forcing_files(self, start_date: datetime, end_date: datetime) -> None:
         """
@@ -177,7 +163,8 @@ class WRFHydroPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             logger.warning(f"Forcing path does not exist: {forcing_path}")
             return None
 
-        forcing_files = sorted(forcing_path.glob("*.nc"))
+        # Only the forcing remapped onto this run's HRUs (issue #339).
+        forcing_files = self._select_run_forcing(sorted(forcing_path.glob("*.nc")))
         if not forcing_files:
             logger.warning(f"No NetCDF files found in {forcing_path}")
             return None
@@ -221,7 +208,8 @@ class WRFHydroPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         grid_shape = (3, 3)
         total_months = 0
 
-        forcing_files = sorted(self.forcing_basin_path.glob("*.nc"))
+        # Only the forcing remapped onto this run's HRUs (issue #339).
+        forcing_files = self._select_run_forcing(sorted(self.forcing_basin_path.glob("*.nc")))
         start_ts = pd.Timestamp(start_date)
         end_ts = pd.Timestamp(end_date)
 
@@ -375,6 +363,18 @@ class WRFHydroPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             "with forcing data before running preprocessing."
         )
 
+    def _domain_location(self) -> tuple:
+        """(lat, lon, elev) of the catchment for the 3x3 lumped WRF-Hydro grid.
+
+        Previously hard-coded to Bow at Banff for every domain.
+        """
+        props = self.get_catchment_location()
+        elev = props['elev']
+        if elev is None:
+            logger.warning("Catchment shapefile has no elev_mean column; using 1500 m for WRF-Hydro HGT/TOPOGRAPHY")
+            elev = 1500.0
+        return props['lat'], props['lon'], elev
+
     def _generate_domain_files(self) -> None:
         """
         Generate wrfinput_d01.nc domain file for WRF-Hydro/Noah-MP.
@@ -393,10 +393,7 @@ class WRFHydroPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         from netCDF4 import Dataset as NC4Dataset
 
-        # Bow at Banff basin parameters
-        lat = 51.17
-        lon = -115.57
-        elev = 1500.0
+        lat, lon, elev = self._domain_location()
         dx = 1000.0  # Grid spacing in meters (3x3 lumped grid)
 
         wrfinput_path = self.settings_dir / 'wrfinput_d01.nc'
@@ -514,7 +511,8 @@ class WRFHydroPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         ds.createDimension('x', 3)
 
         topo = ds.createVariable('TOPOGRAPHY', 'f4', ('y', 'x'))
-        topo[:] = np.full((3, 3), 1500.0)
+        cen_lat, cen_lon, cen_elev = self._domain_location()
+        topo[:] = np.full((3, 3), cen_elev)
 
         flowdir = ds.createVariable('FLOWDIRECTION', 'i4', ('y', 'x'))
         # Flow direction: center cell flows out (value=0 for outlet)
@@ -532,10 +530,10 @@ class WRFHydroPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         lakegrid[:] = np.full((3, 3), -1, dtype=np.int32)
 
         lat = ds.createVariable('LATITUDE', 'f4', ('y', 'x'))
-        lat[:] = np.full((3, 3), 51.17)
+        lat[:] = np.full((3, 3), cen_lat)
 
         lon = ds.createVariable('LONGITUDE', 'f4', ('y', 'x'))
-        lon[:] = np.full((3, 3), -115.57)
+        lon[:] = np.full((3, 3), cen_lon)
 
         ds.close()
 
@@ -577,12 +575,12 @@ class WRFHydroPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         """
         namelist_file = self._get_config_value(
             lambda: self.config.model.wrfhydro.namelist_file,
-            default='namelist.hrldas'
+            dict_key='WRFHYDRO_NAMELIST_FILE',
         )
 
         restart_freq = self._get_config_value(
             lambda: self.config.model.wrfhydro.restart_frequency,
-            default='monthly'
+            dict_key='WRFHYDRO_RESTART_FREQUENCY',
         )
 
         # Map restart frequency to output steps
@@ -661,7 +659,7 @@ class WRFHydroPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         """
         hydro_namelist_file = self._get_config_value(
             lambda: self.config.model.wrfhydro.hydro_namelist,
-            default='hydro.namelist'
+            dict_key='WRFHYDRO_HYDRO_NAMELIST',
         )
 
         content = f"""&HYDRO_nlist
@@ -754,10 +752,7 @@ class WRFHydroPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             default=None,
             dict_key='WRFHYDRO_INSTALL_PATH'
         )
-        if not install_path or install_path == 'default':
-            install_path = self.data_dir / 'installs' / 'wrfhydro'
-        else:
-            install_path = Path(install_path)
+        install_path = resolve_install_dir(install_path, self.data_dir, 'installs/wrfhydro')
 
         tbl_source_dir = None
 

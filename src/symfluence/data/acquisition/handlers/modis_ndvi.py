@@ -36,8 +36,8 @@ import requests
 import xarray as xr
 
 from symfluence.core.registries import R
-
-from .earthaccess_base import BaseEarthaccessAcquirer
+from symfluence.data.acquisition.earthaccess_base import BaseEarthaccessAcquirer
+from symfluence.data.acquisition.utils import atomic_write
 
 
 @R.acquisition_handlers.add('MODIS_NDVI')
@@ -88,7 +88,10 @@ class MODISNDVIAcquirer(BaseEarthaccessAcquirer):
 
         processed_file = ndvi_dir / f"{self.domain_name}_MODIS_NDVI.nc"
 
-        if processed_file.exists() and not self._get_config_value(lambda: self.config.data.force_download, default=False):
+        if processed_file.exists() and not self._get_config_value(
+            lambda: self.config.data.force_download,
+            dict_key='FORCE_DOWNLOAD',
+        ):
             self.logger.info(f"Using existing MODIS NDVI file: {processed_file}")
             return processed_file
 
@@ -304,12 +307,9 @@ class MODISNDVIAcquirer(BaseEarthaccessAcquirer):
 
     def _download_via_appeears(self, output_dir: Path, processed_file: Path) -> Path:
         """Download via AppEEARS API (legacy fallback)."""
-        username, password = self._get_earthdata_credentials()
-        if not username or not password:
-            raise RuntimeError(
-                "Earthdata credentials required. Set EARTHDATA_USERNAME and "
-                "EARTHDATA_PASSWORD environment variables or add to ~/.netrc"
-            )
+        username, password = self._earthdata_auth().require_credentials(
+            "MODIS NDVI via AppEEARS"
+        )
 
         product = self._get_config_value(lambda: None, default='MOD13A2', dict_key='MODIS_NDVI_PRODUCT')
         product_id = self.PRODUCTS.get(product, f"{product}.061")
@@ -456,7 +456,7 @@ class MODISNDVIAcquirer(BaseEarthaccessAcquirer):
                     headers=headers, stream=True, timeout=300
                 )
                 resp.raise_for_status()
-                with open(output_dir / file_name, 'wb') as f:
+                with atomic_write(output_dir / file_name) as _part, open(_part, 'wb') as f:
                     for chunk in resp.iter_content(chunk_size=8192):
                         f.write(chunk)
             except (OSError, ValueError, TypeError, RuntimeError, KeyError, AttributeError, ImportError, LookupError) as e:

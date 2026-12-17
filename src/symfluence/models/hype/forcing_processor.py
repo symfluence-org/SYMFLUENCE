@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 # Third-party imports
 import cdo
@@ -22,7 +22,67 @@ import pandas as pd
 import xarray as xr
 from tqdm import tqdm
 
-from ..utilities import BaseForcingProcessor
+from symfluence.core.exceptions import ValidationError
+from symfluence.core.mixins.config import resolve_config_value
+from symfluence.core.modeling.utilities import BaseForcingProcessor
+
+_FLUX_UNITS = ('wm-2', 'w/m2', 'wm^-2', 'w/m^2', 'wm**-2')
+
+
+def required_extra_obs(config: Dict[str, Any]) -> List[str]:
+    """Optional HYPE observation files the configured model options read."""
+    pet_model = resolve_config_value(config, lambda: config.model.hype.pet_model, None, 'HYPE_PET_MODEL')
+    names = []
+    if resolve_config_value(config, lambda: config.model.hype.snowfall_fraction, None, 'HYPE_SNOWFALL_FRACTION'):
+        names.append('SFobs')
+    if resolve_config_value(config, lambda: config.model.hype.snow_melt_model, dict_key='HYPE_SNOW_MELT_MODEL') == 2 or pet_model == 5:
+        names.append('SWobs')
+    if pet_model == 5:
+        names += ['RHobs', 'Uobs']
+    return names
+
+
+def wet_bulb_temperature(t: Any, rh: Any) -> Any:
+    """Stull (2011) wet-bulb temperature (C) from air temperature (C) and relative humidity (%)."""
+    return (t * np.arctan(0.151977 * np.sqrt(rh + 8.313659)) + np.arctan(t + rh) - np.arctan(rh - 1.676331)
+            + 0.00391838 * rh ** 1.5 * np.arctan(0.023101 * rh) - 4.686035)
+
+
+def complete_day_window(
+    times: Any, step_seconds: Optional[float] = None
+) -> tuple[Optional[pd.Timestamp], Optional[pd.Timestamp], List[pd.Timestamp], List[pd.Timestamp]]:
+    """First and last complete calendar day of a regular sub-daily time axis.
+
+    A day is complete when it holds ``86400 / step`` timesteps. Forcing that does
+    not start at the first step of a day or end at the last one (e.g. ERA5's
+    period-ending 01:00 ... 00:00 stamps) leaves partial leading/trailing days
+    whose daily sums are too low and whose min/max/mean are biased.
+
+    Returns ``(first_day, last_day, dropped_edge_days, incomplete_interior_days)``.
+    Only leading/trailing incomplete days are meant to be dropped: HYPE needs a
+    gap-free daily series, so interior incomplete days are reported, not removed.
+    ``first_day``/``last_day`` are ``None`` when no day is complete; for daily or
+    coarser input (or an undeterminable step) the whole span is returned unchanged.
+    """
+    idx = pd.DatetimeIndex(pd.to_datetime(np.asarray(times))).sort_values()
+    if len(idx) == 0:
+        return None, None, [], []
+    if step_seconds is None:
+        if len(idx) < 2:
+            return idx[0].normalize(), idx[-1].normalize(), [], []
+        step_seconds = float(np.median(np.diff(idx.asi8)) / 1e9)
+    if not step_seconds or step_seconds <= 0 or step_seconds >= 86400:
+        return idx[0].normalize(), idx[-1].normalize(), [], []
+    expected = int(round(86400 / step_seconds))
+    counts = pd.Series(1, index=idx).resample('D').size()
+    complete = counts.index[counts.to_numpy() >= expected]
+    if len(complete) == 0:
+        return None, None, list(counts.index), []
+    first, last = complete[0], complete[-1]
+    dropped = [d for d in counts.index if d < first or d > last]
+    interior = [d for d in counts.index
+                if first <= d <= last and counts[d] < expected]
+    return first, last, dropped, interior
 
 
 class HYPEForcingProcessor(BaseForcingProcessor):
@@ -44,7 +104,8 @@ class HYPEForcingProcessor(BaseForcingProcessor):
         output_path: Path,
         cache_path: Path,
         timeshift: int = 0,
-        forcing_units: Optional[Dict[str, Any]] = None
+        forcing_units: Optional[Dict[str, Any]] = None,
+        forcing_selector: Optional[Callable[[List[Path]], List[Path]]] = None,
     ):
         """
         Initialize the HYPE forcing processor.
@@ -57,13 +118,16 @@ class HYPEForcingProcessor(BaseForcingProcessor):
             cache_path: Path for temporary processing files
             timeshift: Hour offset for time zone correction
             forcing_units: Mapping of variables to units and names
+            forcing_selector: Narrows basin forcing files to this run's HRU
+                set (the preprocessor's ``_select_run_forcing``, issue #339)
         """
         super().__init__(
             config=config,
             logger=logger,
             input_path=forcing_input_dir,
             output_path=output_path,
-            cache_path=cache_path
+            cache_path=cache_path,
+            forcing_selector=forcing_selector,
         )
         # Keep forcing_input_dir as alias for backward compatibility
         self.forcing_input_dir = self.input_path
@@ -108,12 +172,75 @@ class HYPEForcingProcessor(BaseForcingProcessor):
         if merged_forcing_path.exists():
             merged_forcing_path.unlink()
 
+    def _select_forcing_for_banding(self, files: List[Path]) -> List[Path]:
+        """Scope the glob to the series HYPE's band expansion actually needs.
+
+        With elevation banding, HYPE consumes the SINGLE-column basin-averaged
+        series and lapse-expands it into one column per band itself --
+        ``_convert_to_daily_obs`` only expands when ``df.shape[1] == 1``. The
+        pre-remapped banded file is therefore the wrong input: it is already
+        multi-column, so the expansion silently does not run and the model gets
+        bands with no lapse correction.
+
+        Before #339 this could not arise: the lumped and banded remaps shared a
+        filename, so the store only ever held one. 5279dd49 namespaced them and
+        noted the store "must hold one discretization at a time until the reader
+        wiring passes discretization on every model's forcing-read path
+        (follow-up)"; d70c4c53 wired MESH, this path was missed. The glob then
+        takes both and CDO aborts with "Grid size of the input field 'latitude'
+        do not match!" (identical on CDO 2.4.4 and 2.6.3).
+
+        Measured on experiment 02 (Bow, ERA5): selecting the single-column
+        series scores KGE 0.9189 against the 0.9001 reference -- inside the
+        0.02 cross-platform bound. Feeding the banded file instead scores
+        0.8338, outside it.
+
+        A no-op without banding, or when the store holds one file, so
+        single-discretization and pre-namespacing layouts do not regress.
+        """
+        if not self._elevation_bands or len(files) < 2:
+            return files
+
+        single = []
+        for path in files:
+            try:
+                with xr.open_dataset(path) as ds:
+                    if ds.sizes.get('hru', 1) == 1:
+                        single.append(path)
+            except (OSError, ValueError):
+                continue
+
+        if not single:
+            # Nothing single-column to expand from: leave the glob alone and let
+            # the merge report whatever is actually wrong, rather than silently
+            # narrowing to an arbitrary subset.
+            self.logger.warning(
+                "Elevation banding is configured but no single-column forcing was "
+                "found in %s; the lapse expansion cannot run and bands will be "
+                "used as-is.", self.forcing_input_dir
+            )
+            return files
+
+        if len(single) != len(files):
+            self.logger.info(
+                "Elevation banding active: using the single-column basin-averaged "
+                "forcing %s (of %d file(s)) so the lapse expansion applies.",
+                [p.name for p in single], len(files)
+            )
+        return single
+
     def _merge_forcing_files(self) -> Optional[Path]:
         """Merge individual NetCDF files using CDO with xarray fallback."""
         easymore_nc_files = sorted(list(self.forcing_input_dir.glob('*.nc')))
         if not easymore_nc_files:
             self.logger.warning(f"No forcing files found in {self.forcing_input_dir}")
             return None
+        if self._elevation_bands:
+            # Banding lapse-expands the single-column series itself, so it reads
+            # that series rather than the run's banded HRU set.
+            easymore_nc_files = self._select_forcing_for_banding(easymore_nc_files)
+        else:
+            easymore_nc_files = self._select_run_files(easymore_nc_files)
 
         merged_forcing_path = self.cache_path / 'merged_forcing.nc'
 
@@ -150,9 +277,11 @@ class HYPEForcingProcessor(BaseForcingProcessor):
         except (AttributeError, OSError, ValueError) as e:
             self.logger.warning(f"CDO merge failed or CDO not available: {e}. Falling back to xarray...")
             try:
-                # Fallback to xarray (more portable but slower for huge files)
-                with xr.open_mfdataset(easymore_nc_files, combine='nested', concat_dim='time', data_vars='minimal', coords='minimal', compat='override', engine='h5netcdf') as ds:
-                    ds.sortby('time').to_netcdf(merged_forcing_path, engine='h5netcdf')
+                # Portable, CDO-free fallback (required on native Windows, where CDO
+                # has no conda-forge win-64 build). See _merge_forcing_files_xarray
+                # for why this must be eager rather than a lazy open_mfdataset.
+                if self._merge_forcing_files_xarray(easymore_nc_files, merged_forcing_path) is None:
+                    return None
                 self.logger.info("Xarray merge successful")
             except Exception as xe:  # noqa: BLE001 — model execution resilience
                 self.logger.error(f"Xarray merge also failed: {xe}", exc_info=True)
@@ -172,6 +301,74 @@ class HYPEForcingProcessor(BaseForcingProcessor):
 
         os.replace(tmp_path, merged_forcing_path)
         return merged_forcing_path
+
+    def _merge_forcing_files_xarray(
+        self, files: List[Path], out_path: Path
+    ) -> Optional[Path]:
+        """Merge forcing NetCDFs with pure xarray/numpy (no CDO), eagerly.
+
+        This is the fallback used when the CDO binary is unavailable (notably on
+        native Windows, where CDO has no conda-forge win-64 build). It must
+        reproduce what ``cdo mergetime`` produces: all timesteps of all input
+        files, sorted by date, with duplicate/overlapping timesteps collapsed to
+        their first occurrence.
+
+        Why not ``xr.open_mfdataset(combine='nested', concat_dim='time').sortby('time')``:
+        that path is lazy (dask-backed). When two input files share the same
+        timestamps — which happens for the basin-averaged (hru=1) remapped store,
+        where sibling files (e.g. an ``_grus_`` variant) cover the identical
+        2002-2009 range — ``sortby`` computes a *fully interleaved* permutation
+        (0, N, 1, N+1, 2, N+2, ...). Applying that shuffled index to chunked dask
+        arrays produces a near-quadratic task graph (every output chunk depends on
+        every input chunk), which effectively never completes: on WSL this hung for
+        2+ hours. Installing CDO merely routed around the fallback; it did not fix
+        it.
+
+        The fix is to stay eager: load each (small, basin-averaged) file into
+        memory as plain NumPy, concatenate, then deduplicate/sort with a single
+        ``np.unique`` on the time values. ``np.unique(..., return_index=True)``
+        returns the unique times already in ascending order together with the
+        index of each value's first occurrence, so a single ``isel`` yields a
+        time-sorted, first-occurrence-wins dataset — identical to CDO mergetime —
+        with a trivial, dask-free computation that finishes in well under a second.
+        """
+        datasets: List[xr.Dataset] = []
+        try:
+            for f in files:
+                # .load() forces eager reads so concat/sort operate on NumPy
+                # arrays — no lazy dask graph, no interleaved-index blowup.
+                datasets.append(xr.open_dataset(f, engine='h5netcdf').load())
+
+            if len(datasets) == 1:
+                combined = datasets[0]
+            else:
+                combined = xr.concat(
+                    datasets,
+                    dim='time',
+                    data_vars='minimal',
+                    coords='minimal',
+                    compat='override',
+                    join='override',
+                )
+
+            # Sort by time and drop duplicate/overlapping timesteps, keeping the
+            # first occurrence (matches `cdo mergetime`). np.unique yields ascending
+            # unique times plus first-occurrence indices in one pass.
+            time_values = combined['time'].values
+            _, first_occurrence = np.unique(time_values, return_index=True)
+            if len(first_occurrence) != len(time_values):
+                self.logger.info(
+                    "Dropped %d duplicate/overlapping timesteps during xarray merge",
+                    len(time_values) - len(first_occurrence),
+                )
+            combined = combined.isel(time=first_occurrence)
+
+            combined.to_netcdf(out_path, engine='h5netcdf')
+        finally:
+            for ds in datasets:
+                ds.close()
+
+        return out_path if out_path.exists() else None
 
     def _convert_to_daily_obs(self, merged_forcing_path: Path) -> None:
         """Convert hourly merged data to HYPE daily observation files."""
@@ -222,6 +419,139 @@ class HYPEForcingProcessor(BaseForcingProcessor):
             output_file_name_txt=self.output_path / 'Pobs.txt',
             unit_conversion=precip_units  # Pass units for conversion
         )
+
+        extra = required_extra_obs(self.config)
+        writers = {'SWobs': self.write_shortwave_obs, 'RHobs': self.write_humidity_obs,
+                   'Uobs': self.write_wind_obs, 'SFobs': self.write_snowfall_fraction_obs}
+        for name in extra:
+            writers[name]([merged_forcing_path])
+
+    def _read_steps(self, files: List[Path], variable: str, units: tuple[str, ...]) -> pd.DataFrame:
+        """Read one forcing variable as a complete, regular time x subid frame.
+
+        Reads only that variable, avoiding a second full forcing merge. Nothing is
+        synthesized when coverage, units or subbasin IDs are ambiguous.
+        """
+        chunks = []
+        for path in files:
+            with xr.open_dataset(path) as ds:
+                if variable not in ds:
+                    raise ValidationError(f'Missing {variable} in {path}')
+                da = ds[variable].load()
+                unit = str(da.attrs.get('units', '')).lower().replace(' ', '')
+                if unit not in units:
+                    raise ValidationError(f'Expected {variable} in one of {units}, got {unit!r}')
+                frame = da.to_pandas()
+                if isinstance(frame, pd.Series):
+                    frame = frame.to_frame(name=1)
+                if not isinstance(frame.index, pd.DatetimeIndex):
+                    frame = frame.T
+                if 'hruId' in ds:
+                    ids = ds['hruId']
+                    if 'time' in ids.dims:
+                        ids = ids.isel(time=0)
+                    frame.columns = ids.values.astype(int).ravel()
+                frame.columns = frame.columns.astype(int)
+                if 0 in frame.columns:
+                    frame.columns = frame.columns + 1
+                chunks.append(frame)
+        if not chunks:
+            raise ValidationError(f'No {variable} forcing files')
+        frame = pd.concat(chunks).sort_index()
+        if frame.index.has_duplicates or frame.columns.has_duplicates:
+            raise ValidationError(f'Duplicate {variable} timestamps or IDs')
+        dt = np.diff(frame.index.asi8) / 1e9
+        if not len(dt) or dt[0] <= 0 or not np.all(dt == dt[0]) or 86400 % dt[0] != 0:
+            raise ValidationError(f'{variable} forcing must have a regular timestep dividing one day')
+        if not np.isfinite(frame.to_numpy()).all():
+            raise ValidationError(f'Missing {variable} forcing')
+        # Drop partial leading/trailing days exactly as Pobs/Tobs do, so every
+        # daily obs file covers the same dates; interior gaps remain an error.
+        first, last, _dropped, interior = complete_day_window(frame.index, float(dt[0]))
+        if first is None or interior:
+            raise ValidationError(f'Incomplete {variable} forcing day')
+        frame = frame.loc[first:last + pd.Timedelta(days=1) - pd.Timedelta(seconds=dt[0])]
+        frame.attrs['step_seconds'] = float(dt[0])
+        return frame
+
+    def _write_daily(self, daily: pd.DataFrame, name: str, float_format: str = '%.6f') -> Path:
+        if self._elevation_bands and len(daily.columns) == 1:
+            daily = self._expand_columns_to_bands(daily, name)
+        daily.index.name = 'time'
+        daily.columns.name = None
+        target = self.output_path / f'{name}.txt'
+        daily.to_csv(target, sep='\t', float_format=float_format)
+        return target
+
+    def write_shortwave_obs(self, files: List[Path]) -> Path:
+        """Integrate downward shortwave flux to HYPE SWobs (MJ/m2/day)."""
+        frame = self._read_steps(files, 'surface_downwelling_shortwave_flux', _FLUX_UNITS)
+        if (frame.to_numpy() < 0).any():
+            raise ValidationError('Negative shortwave forcing')
+        return self._write_daily((frame * frame.attrs['step_seconds'] / 1e6).resample('D').sum(), 'SWobs')
+
+    def _relative_humidity(self, files: List[Path]) -> pd.DataFrame:
+        """Relative humidity in percent: read directly, else from specific humidity, pressure and temperature."""
+        try:
+            return self._read_steps(files, 'relative_humidity', ('%', 'percent'))
+        except ValidationError as direct:
+            try:
+                q = self._read_steps(files, 'specific_humidity', ('kgkg-1', 'kg/kg', '1', '-'))
+                p = self._read_steps(files, 'surface_air_pressure', ('pa',))
+                t = self._read_steps(files, 'air_temperature', ('k',)) - 273.15
+            except ValidationError:
+                raise direct from None
+            vapour = q * p / (0.622 + 0.378 * q)
+            saturation = 610.94 * pd.DataFrame(np.exp(17.625 * t / (t + 243.04)), index=t.index,
+                                               columns=t.columns)  # Alduchov & Eskridge (1996), Pa
+            return 100 * vapour / saturation
+
+    def write_humidity_obs(self, files: List[Path]) -> Path:
+        """Daily mean relative humidity as HYPE RHobs (fraction, clipped to 0.01-1)."""
+        rh = self._relative_humidity(files)
+        return self._write_daily((rh.resample('D').mean() / 100).clip(0.01, 1.0), 'RHobs')
+
+    def write_wind_obs(self, files: List[Path]) -> Path:
+        """Daily mean wind speed at 2 m (FAO-56 eq. 47 log profile) as HYPE Uobs (m/s)."""
+        height = float(self._get_config_value(
+            lambda: self.config.model.hype.wind_measurement_height,
+            dict_key='HYPE_WIND_MEASUREMENT_HEIGHT',
+        ))
+        wind = self._read_steps(files, 'wind_speed', ('ms-1', 'm/s'))
+        if (wind.to_numpy() < 0).any():
+            raise ValidationError('Negative wind forcing')
+        factor = 4.87 / np.log(67.8 * height - 5.42)
+        return self._write_daily(wind.resample('D').mean() * factor, 'Uobs')
+
+    def write_snowfall_fraction_obs(self, files: List[Path]) -> Path:
+        """Daily snowfall fraction (HYPE SFobs) from phase decided on every forcing step.
+
+        Snow fraction is 1 at or below the all-snow wet-bulb temperature, 0 at or
+        above the all-rain one, linear between (HYPE_WET_BULB_SNOW_RANGE). Wet-bulb
+        temperature is Stull (2011). The daily value is precipitation-weighted;
+        dry days get the unweighted mean so a later precipitation correction never
+        meets an undefined fraction.
+        """
+        snow_tw, rain_tw = (float(v) for v in self._get_config_value(
+            lambda: self.config.model.hype.wet_bulb_snow_range,
+            dict_key='HYPE_WET_BULB_SNOW_RANGE',
+        ))
+        if not rain_tw > snow_tw:
+            raise ValidationError('HYPE_WET_BULB_SNOW_RANGE must be increasing')
+        t = self._read_steps(files, 'air_temperature', ('k',)) - 273.15
+        rh = self._relative_humidity(files).clip(1, 100)
+        p = self._read_steps(files, 'precipitation_flux', ('kgm-2s-1', 'mm/s', 'mms-1', 'kg/m2/s'))
+        if not (t.columns.equals(rh.columns) and t.columns.equals(p.columns) and t.index.equals(p.index)):
+            raise ValidationError('Temperature, humidity and precipitation forcing do not align')
+        if self._elevation_bands and len(t.columns) == 1:
+            # Phase depends on band temperature: lapse the step temperature before deciding it.
+            t, rh, p = (self._expand_columns_to_bands(f, name) for f, name in ((t, 'Tobs'), (rh, 'RHobs'), (p, 'Pobs')))
+        tw = wet_bulb_temperature(t, rh)
+        snow = ((rain_tw - tw) / (rain_tw - snow_tw)).clip(0, 1)
+        amount = p.clip(lower=0)
+        total = amount.resample('D').sum()
+        fraction = ((amount * snow).resample('D').sum() / total.where(total > 0)).fillna(snow.resample('D').mean())
+        return self._write_daily(fraction.clip(0, 1), 'SFobs', '%.4f')
 
     def _convert_hourly_to_daily(
         self,
@@ -305,6 +635,29 @@ class HYPEForcingProcessor(BaseForcingProcessor):
             # Ensure time index is sorted
             ds = ds.sortby('time')
 
+            # Drop partial first/last days (forcing not starting at the first
+            # step of a day or ending at the last one): their sums are too low
+            # and their min/max/mean are biased. Interior gaps are left alone
+            # because HYPE needs a gap-free daily series.
+            first_day, last_day, dropped_days, interior_days = complete_day_window(ds[var_time].values)
+            if first_day is None:
+                raise ValidationError(
+                    f"No complete forcing day for {variable_out} in {input_file_name}"
+                )
+            if dropped_days:
+                self.logger.warning(
+                    "%s: dropping %d incomplete forcing day(s) at the period edges: %s",
+                    variable_out, len(dropped_days),
+                    ', '.join(d.strftime('%Y-%m-%d') for d in dropped_days),
+                )
+            if interior_days:
+                self.logger.warning(
+                    "%s: %d interior forcing day(s) have missing timesteps and are "
+                    "aggregated over the available steps: %s",
+                    variable_out, len(interior_days),
+                    ', '.join(d.strftime('%Y-%m-%d') for d in interior_days[:10]),
+                )
+
             # Resample to daily
             if stat == 'max':
                 ds_daily = ds.resample(time='D').max()
@@ -316,6 +669,8 @@ class HYPEForcingProcessor(BaseForcingProcessor):
                 ds_daily = ds.resample(time='D').sum()
             else:
                 raise ValueError(f"Unsupported stat: {stat}")
+
+            ds_daily = ds_daily.sel({var_time: slice(first_day, last_day)})
 
             # Extract variable and convert to dataframe
             # Use to_series().unstack() to get time as index and IDs as columns
@@ -365,8 +720,10 @@ class HYPEForcingProcessor(BaseForcingProcessor):
                 df.columns = df.columns.astype(int)
 
             # Shift 0-based IDs by +1 to match GeoData (HYPE requires subid > 0)
-            if 0 in df.columns or min(df.columns) == 0:
-                df.columns = [c + 1 for c in df.columns]
+            column_ids = [int(c) for c in df.columns]
+            if 0 in column_ids or min(column_ids) == 0:
+                column_ids = [c + 1 for c in column_ids]
+            df.columns = column_ids
 
             df.columns.name = None
             df.index.name = 'time'
@@ -376,6 +733,19 @@ class HYPEForcingProcessor(BaseForcingProcessor):
             # the obs files match the banded GeoData sub-basins.
             if self._elevation_bands and df.shape[1] == 1:
                 df = self._expand_columns_to_bands(df, variable_out)
+            elif self._elevation_bands:
+                # Banding was requested but the input is already multi-column, so
+                # the lapse correction cannot be applied. Say so: silently running
+                # unlapsed bands produces a plausible-looking but wrong result
+                # (measured KGE 0.8338 vs 0.9189 correctly expanded), which is
+                # far harder to notice than a failure.
+                self.logger.warning(
+                    "Elevation banding is configured (%d bands, lapse=%.4f K/m) but "
+                    "%s forcing has %d columns, not 1 — the lapse expansion will NOT "
+                    "be applied and the model will use these columns unchanged.",
+                    len(self._elevation_bands), self._lapse_rate,
+                    variable_out, df.shape[1]
+                )
 
             # Ensure time index is formatted as YYYY-MM-DD for HYPE
             df.index = pd.to_datetime(df.index).strftime('%Y-%m-%d')

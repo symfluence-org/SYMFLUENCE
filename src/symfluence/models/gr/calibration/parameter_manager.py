@@ -17,9 +17,9 @@ import logging
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from symfluence.core.calibration.parameters.base_parameter_manager import BaseParameterManager
+from symfluence.core.calibration.parameters.parameter_bounds_registry import get_gr_bounds
 from symfluence.core.registries import R
-from symfluence.optimization.core.base_parameter_manager import BaseParameterManager
-from symfluence.optimization.core.parameter_bounds_registry import get_gr_bounds
 
 
 @R.parameter_managers.add('GR')
@@ -40,11 +40,33 @@ class GRParameterManager(BaseParameterManager):
         # Parse GR parameters to calibrate from config
         gr_params_str = self._get_config_value(
             lambda: self.config.model.gr.params_to_calibrate,
-            default='X1,X2,X3,X4,CTG,Kf,Gratio,Albedo_diff',
-            dict_key='GR_PARAMS_TO_CALIBRATE'
+            dict_key='GR_PARAMS_TO_CALIBRATE',
         )
 
         self.gr_params = [p.strip() for p in str(gr_params_str).split(',') if p.strip()]
+
+        # Glacier mode is lumped-only: refuse at setup to calibrate a glacier
+        # parameter the distributed runner never reads.
+        from ..glacier import require_lumped_for_glacier
+        require_lumped_for_glacier(
+            not self._runs_distributed(),
+            bool(self._get_config_value(lambda: self.config.model.gr.glacier_enabled, dict_key='GR_GLACIER_ENABLED')),
+            self.gr_params,
+        )
+
+    def _runs_distributed(self) -> bool:
+        """Whether the GR runner will take its distributed path (anything but lumped)."""
+        from symfluence.core.modeling.spatial_modes import SpatialMode
+        mode = self._get_config_value(lambda: self.config.model.gr.spatial_mode, dict_key='GR_SPATIAL_MODE')
+        if mode in (None, 'auto', 'default'):
+            method = self._get_config_value(
+                lambda: self.config.domain.definition_method, default='lumped',
+                dict_key='DOMAIN_DEFINITION_METHOD'
+            )
+            return str(method).lower() in (
+                'delineate', 'distributed', 'subset', 'semi_distributed', 'semidistributed'
+            )
+        return SpatialMode.from_string(str(mode)) != SpatialMode.LUMPED
 
     # ========================================================================
     # IMPLEMENT ABSTRACT METHODS
@@ -82,7 +104,7 @@ class GRParameterManager(BaseParameterManager):
         # Check for explicit initial params in config
         initial_params = self._get_config_value(
             lambda: self.config.model.gr.initial_params,
-            default='default'
+            dict_key='GR_INITIAL_PARAMS',
         )
 
         if initial_params == 'midpoint':
@@ -124,6 +146,9 @@ class GRParameterManager(BaseParameterManager):
 
             if not rdata_path.exists():
                 return None
+
+            from ..r_environment import configure_r_dll_search
+            configure_r_dll_search()
 
             import rpy2.robjects as robjects
             robjects.r['load'](str(rdata_path))

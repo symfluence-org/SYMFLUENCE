@@ -12,9 +12,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
+from symfluence.core.modeling.base import StandardModelPostProcessor
 from symfluence.core.registries import R
-
-from ..base import StandardModelPostProcessor
 
 
 @R.postprocessors.add('CRHM')
@@ -42,14 +41,14 @@ class CRHMPostProcessor(StandardModelPostProcessor):
 
     def _setup_model_specific_paths(self) -> None:
         """Set up CRHM-specific paths."""
-        self.crhm_output_dir = self.project_dir / 'simulations' / self.experiment_id / 'CRHM'
+        self.crhm_output_dir = self.get_simulation_dir('CRHM')
         catchment_file = self._get_catchment_file_path()
         self.catchment_path = catchment_file.parent
         self.catchment_name = catchment_file.name
 
     def _get_output_dir(self) -> Path:
         """CRHM outputs to standard simulation directory."""
-        return self.project_dir / 'simulations' / self.experiment_id / 'CRHM'
+        return self.get_simulation_dir('CRHM')
 
     def _find_output_file(self) -> Optional[Path]:
         """Locate the CRHM output file."""
@@ -125,20 +124,10 @@ class CRHMPostProcessor(StandardModelPostProcessor):
                 return None
 
             self.logger.info(f"Using flow column: {flow_col}")
-            streamflow = df[flow_col].astype(float)
-
-            # Convert m^3/interval to m^3/s
-            # Infer interval from first two timestamps
-            if len(df.index) >= 2:
-                dt_seconds = (df.index[1] - df.index[0]).total_seconds()
-            else:
-                dt_seconds = 3600.0  # default hourly
-
-            if dt_seconds > 0:
-                streamflow = streamflow / dt_seconds
-                self.logger.info(
-                    f"Converted basinflow from m^3/{int(dt_seconds)}s to m^3/s"
-                )
+            # m^3/interval (end-labelled) -> m^3/s (start-labelled); the
+            # same conversion the calibration worker applies.
+            from .extractor import basinflow_to_cms
+            streamflow = basinflow_to_cms(df[flow_col])
 
             # Apply resampling if configured
             if self.resample_frequency:

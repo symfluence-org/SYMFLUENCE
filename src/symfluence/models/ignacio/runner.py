@@ -13,8 +13,9 @@ from pathlib import Path
 from typing import Optional
 
 from symfluence.core.exceptions import ModelExecutionError, symfluence_error_handler
+from symfluence.core.modeling.base.base_runner import BaseModelRunner
+from symfluence.core.process_exec import run as run_subprocess
 from symfluence.core.registries import R
-from symfluence.models.base.base_runner import BaseModelRunner
 
 logger = logging.getLogger(__name__)
 
@@ -80,10 +81,7 @@ class IGNACIORunner(BaseModelRunner):
             error_type=ModelExecutionError
         ):
             # Setup output directory
-            self.output_dir = (
-                self.project_dir / "simulations" /
-                self.config.domain.experiment_id / "IGNACIO"
-            )
+            self.output_dir = self.get_simulation_dir('IGNACIO', self.config.domain.experiment_id)
             self.output_dir.mkdir(parents=True, exist_ok=True)
 
             # Verify config file exists
@@ -292,7 +290,7 @@ class IGNACIORunner(BaseModelRunner):
 
             self.logger.info(f"Running IGNACIO CLI: {' '.join(cmd)}")
 
-            result = subprocess.run(
+            result = run_subprocess(
                 cmd,
                 cwd=str(self.project_dir),
                 capture_output=True,

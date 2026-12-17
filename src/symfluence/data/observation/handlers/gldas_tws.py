@@ -32,8 +32,7 @@ class GLDASHandler(BaseObservationHandler):
         """Locate GLDAS data or download if needed."""
         gldas_dir = Path(self._get_config_value(lambda: None, default=self.project_observations_dir / "tws" / "gldas", dict_key='GLDAS_DATA_DIR'))
 
-        force_download = self._get_config_value(
-            lambda: self.config.data.force_download, default=False)
+        force_download = self._get_config_value(lambda: self.config.data.force_download, dict_key='FORCE_DOWNLOAD')
 
         has_files = gldas_dir.exists() and any(gldas_dir.iterdir())
 
@@ -68,11 +67,11 @@ class GLDASHandler(BaseObservationHandler):
 
         # Compute anomaly
         baseline_start = self._get_config_value(
-            lambda: self.config.evaluation.gldas.baseline_start,
-            default='2004-01-01')
+            lambda: None,
+            default='2004-01-01', dict_key='GLDAS_BASELINE_START')
         baseline_end = self._get_config_value(
-            lambda: self.config.evaluation.gldas.baseline_end,
-            default='2009-12-31')
+            lambda: None,
+            default='2009-12-31', dict_key='GLDAS_BASELINE_END')
 
         if 'tws_mm' in df.columns:
             df['tws_cm'] = df['tws_mm'] / 10.0

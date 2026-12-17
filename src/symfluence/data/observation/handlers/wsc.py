@@ -35,8 +35,11 @@ class WSCStreamflowHandler(BaseObservationHandler):
 
     def acquire(self) -> Path:
         self.logger.debug("WSCStreamflowHandler.acquire called")
-        data_access = self._get_config_value(lambda: self.config.domain.data_access, default='local', dict_key='DATA_ACCESS')
-        download_enabled = self._get_config_value(lambda: self.config.evaluation.streamflow.download_wsc, default=False, dict_key='DOWNLOAD_WSC_DATA')
+        data_access = self._get_config_value(lambda: self.config.domain.data_access, dict_key='DATA_ACCESS')
+        download_enabled = self._get_config_value(
+            lambda: self.config.evaluation.streamflow.download_wsc,
+            dict_key='DOWNLOAD_WSC_DATA',
+        )
         station_id = self._get_config_value(lambda: self.config.evaluation.streamflow.station_id, dict_key='STATION_ID')
 
         # If this handler is being invoked at all, the workflow has
@@ -85,7 +88,8 @@ class WSCStreamflowHandler(BaseObservationHandler):
             # registry processing loop. Reuse the already-downloaded raw CSV
             # instead of re-hitting the GeoMet API, unless force_download.
             force_download = self._get_config_value(
-                lambda: self.config.data.force_download, default=False, dict_key='FORCE_DOWNLOAD'
+                lambda: self.config.data.force_download,
+                dict_key='FORCE_DOWNLOAD',
             )
             if raw_file.exists() and not force_download:
                 self.logger.info(f"Using existing WSC data: {raw_file}")
@@ -252,9 +256,8 @@ class WSCStreamflowHandler(BaseObservationHandler):
         df['discharge_cms'] = df[discharge_col]  # WSC is already in cms (m3/s)
 
         # Resample to target timestep
-        resample_freq = self._get_resample_freq()
-        resampled = df['discharge_cms'].resample(resample_freq).mean()
-        resampled = resampled.interpolate(method='time', limit_direction='both', limit=30)
+        # GeoMet hydrometric-daily-mean: daily means, never interpolated.
+        resampled = self._daily_streamflow_to_target(df['discharge_cms'])
 
         # Save processed data
         output_dir = self.project_observations_dir / "streamflow" / "preprocessed"
@@ -311,8 +314,8 @@ class WSCStreamflowHandler(BaseObservationHandler):
         output_dir.mkdir(parents=True, exist_ok=True)
         output_file = output_dir / f"{self.domain_name}_streamflow_processed.csv"
 
-        resample_freq = self._get_resample_freq()
-        resampled = df['discharge_cms'].resample(resample_freq).mean()
+        # HYDAT DLY_FLOWS are daily means.
+        resampled = self._daily_streamflow_to_target(df['discharge_cms'])
         resampled.to_csv(output_file, header=True, index_label='datetime')
 
         return output_file

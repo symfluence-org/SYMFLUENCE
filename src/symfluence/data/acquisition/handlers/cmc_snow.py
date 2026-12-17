@@ -38,6 +38,7 @@ from typing import Dict, Optional
 import requests
 
 from symfluence.core.registries import R
+from symfluence.data.acquisition.utils import atomic_write
 
 from ..base import BaseAcquisitionHandler
 
@@ -80,16 +81,13 @@ class CMCSnowAcquirer(BaseAcquisitionHandler):
         self.logger.info("Starting CMC Snow Depth acquisition")
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        force_download = self._get_config_value(lambda: self.config.data.force_download, default=False)
-        _snow_density = float(self._get_config_value(lambda: None, default=DEFAULT_SNOW_DENSITY, dict_key='CMC_SNOW_DENSITY'))  # noqa: F841
+        force_download = self._get_config_value(lambda: self.config.data.force_download, dict_key='FORCE_DOWNLOAD')
+        _snow_density = float(self._get_config_value(lambda: None, default=DEFAULT_SNOW_DENSITY, dict_key='CMC_SNOW_DENSITY'))
 
         # Get Earthdata credentials
-        username, password = self._get_earthdata_credentials()
-        if not username or not password:
-            raise RuntimeError(
-                "Earthdata credentials required for CMC data. "
-                "Set up ~/.netrc with: machine urs.earthdata.nasa.gov login <user> password <pass>"
-            )
+        username, password = self._earthdata_auth().require_credentials(
+            "CMC snow depth (NSIDC)"
+        )
 
         # Create authenticated session
         session = requests.Session()
@@ -159,7 +157,7 @@ class CMCSnowAcquirer(BaseAcquisitionHandler):
                         resp.raise_for_status()
 
                     total_size = 0
-                    with open(fp, 'wb') as f:
+                    with atomic_write(fp) as _part, open(_part, 'wb') as f:
                         for chunk in resp.iter_content(chunk_size=8192):
                             if chunk:
                                 f.write(chunk)
@@ -177,7 +175,7 @@ class CMCSnowAcquirer(BaseAcquisitionHandler):
                         break  # Try next filename pattern
                     self.logger.debug(f"HTTP error for {fn}: {e}")
                     time.sleep(2 ** attempt)
-                except Exception as e:  # noqa: BLE001 — retry resilience
+                except (OSError, requests.RequestException) as e:
                     self.logger.debug(f"Download error for {fn}: {e}")
                     time.sleep(2 ** attempt)
 

@@ -76,7 +76,7 @@ class CHIRPSAcquirer(BaseAcquisitionHandler):
 
         # Get product type from config
         product_type = self._get_config_value(
-            lambda: self.config.evaluation.chirps.product,
+            lambda: None,
             default='daily',
             dict_key='CHIRPS_PRODUCT'
         )
@@ -160,8 +160,7 @@ class CHIRPSAcquirer(BaseAcquisitionHandler):
 
         if out_file.exists() and not self._get_config_value(
             lambda: self.config.data.force_download,
-            default=False,
-            dict_key='FORCE_DOWNLOAD'
+            dict_key='FORCE_DOWNLOAD',
         ):
             return out_file
 

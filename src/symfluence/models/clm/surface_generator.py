@@ -127,11 +127,11 @@ class CLMSurfaceGenerator:
 
         # Try config overrides first
         pct_sand = self.pp._get_config_value(
-            lambda: self.pp.config.model.clm.pct_sand,
+            lambda: None,
             default=None, dict_key='CLM_PCT_SAND'
         )
         pct_clay = self.pp._get_config_value(
-            lambda: self.pp.config.model.clm.pct_clay,
+            lambda: None,
             default=None, dict_key='CLM_PCT_CLAY'
         )
         if pct_sand is not None and pct_clay is not None:
@@ -142,7 +142,7 @@ class CLMSurfaceGenerator:
         # `sand_0-5cm_mean`); the core `soil` group only carries class fractions.
         # Search both groups; keep the defaults if neither yields a value.
         try:
-            from symfluence.data.model_ready import open_canonical_attributes
+            from symfluence.core.modeling.model_ready import open_canonical_attributes
 
             reader = open_canonical_attributes(self.pp.project_dir, self.pp.domain_name)
             if reader is not None:
@@ -187,7 +187,7 @@ class CLMSurfaceGenerator:
 
         surfdata_file = self.pp._get_config_value(
             lambda: self.pp.config.model.clm.surfdata_file,
-            default='surfdata_clm.nc', dict_key='CLM_SURFDATA_FILE'
+            dict_key='CLM_SURFDATA_FILE',
         )
         filepath = self.pp.params_dir / surfdata_file
         ds = nc4.Dataset(str(filepath), 'w', format='NETCDF4_CLASSIC')
@@ -344,21 +344,24 @@ class CLMSurfaceGenerator:
                 setattr(v, k, a)
 
         ds.close()
+        from .surface_layout import canonicalize
+        canonicalize(filepath)
         logger.info(f"Generated CLM surface data: {filepath}")
 
     def copy_default_params(self) -> None:
         """Copy default clm5_params.nc to the project parameters directory.
 
         Resolution order:
-        1. Bundled resource (symfluence/resources/base_settings/CLM/)
+        1. Packaged base settings (resolved via the core contract; served from
+           this package's own base_settings/ directory)
         2. CLM install path (<install>/share/clm5_params.nc)
         3. Error with download URL
         """
-        from symfluence.resources import get_base_settings_dir
+        from symfluence.core.modeling.base_settings import get_base_settings_dir
 
         params_file = self.pp._get_config_value(
             lambda: self.pp.config.model.clm.params_file,
-            default='clm5_params.nc', dict_key='CLM_PARAMS_FILE'
+            dict_key='CLM_PARAMS_FILE',
         )
         params_dst = self.pp.params_dir / params_file
 
