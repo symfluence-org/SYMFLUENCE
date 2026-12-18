@@ -297,7 +297,9 @@ jobs:
             mingw-w64-x86_64-dlfcn )
           for _try in 1 2 3 4 5; do
             echo "pacman install attempt $_try..."
-            if "${_pac[@]}"; then break; fi
+            # Sync MSYS2 package databases first (runner image ships stale/empty
+            # mingw64.db so -S alone fails with "target not found").
+            if pacman -Syy --noconfirm && "${_pac[@]}"; then break; fi
             if [ "$_try" = 5 ]; then echo "pacman failed after 5 attempts" >&2; exit 1; fi
             echo "retrying after mirror failure..."; sleep 15
           done
