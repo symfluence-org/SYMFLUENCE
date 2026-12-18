@@ -28,7 +28,7 @@ dependencies:
       brew: cmake
       conda: cmake
       conda_win: cmake
-      msys2: mingw-w64-x86_64-cmake
+      msys2: mingw-w64-ucrt-x86_64-cmake
       hpc_module: cmake
 
   gcc:
@@ -47,7 +47,7 @@ dependencies:
       dnf: gcc gcc-c++
       brew: gcc
       conda: c-compiler cxx-compiler
-      msys2: mingw-w64-x86_64-gcc
+      msys2: mingw-w64-ucrt-x86_64-gcc
       hpc_module: gcc
 
   gfortran:
@@ -67,7 +67,7 @@ dependencies:
       brew: gcc
       conda: fortran-compiler
       conda_win: gfortran
-      msys2: mingw-w64-x86_64-gcc-fortran
+      msys2: mingw-w64-ucrt-x86_64-gcc-fortran
       hpc_module: gcc
 
   make:
@@ -104,7 +104,7 @@ dependencies:
       brew: pkg-config
       conda: pkg-config
       conda_win: pkg-config
-      msys2: mingw-w64-x86_64-pkg-config
+      msys2: mingw-w64-ucrt-x86_64-pkg-config
       hpc_module: pkg-config
     notes: "Required to locate HDF5/NetCDF/PROJ/GEOS/OpenBLAS during source builds."
 
@@ -127,7 +127,7 @@ dependencies:
       brew: netcdf
       conda: netcdf4
       conda_win: netcdf4
-      msys2: mingw-w64-x86_64-netcdf
+      msys2: mingw-w64-ucrt-x86_64-netcdf
       hpc_module: netcdf-c
 
   netcdf_fortran:
@@ -147,7 +147,7 @@ dependencies:
       brew: netcdf-fortran
       conda: netcdf-fortran
       conda_win: netcdf-fortran
-      msys2: mingw-w64-x86_64-netcdf-fortran
+      msys2: mingw-w64-ucrt-x86_64-netcdf-fortran
       hpc_module: netcdf-fortran
 
   hdf5:
@@ -168,7 +168,7 @@ dependencies:
       brew: hdf5
       conda: hdf5
       conda_win: hdf5
-      msys2: mingw-w64-x86_64-hdf5
+      msys2: mingw-w64-ucrt-x86_64-hdf5
       hpc_module: hdf5
 
   gdal:
@@ -189,7 +189,7 @@ dependencies:
       brew: gdal
       conda: gdal
       conda_win: gdal
-      msys2: mingw-w64-x86_64-gdal
+      msys2: mingw-w64-ucrt-x86_64-gdal
       hpc_module: gdal
 
   proj:
@@ -209,7 +209,7 @@ dependencies:
       brew: proj
       conda: proj
       conda_win: proj
-      msys2: mingw-w64-x86_64-proj
+      msys2: mingw-w64-ucrt-x86_64-proj
       hpc_module: proj
 
   geos:
@@ -229,7 +229,7 @@ dependencies:
       brew: geos
       conda: geos
       conda_win: geos
-      msys2: mingw-w64-x86_64-geos
+      msys2: mingw-w64-ucrt-x86_64-geos
       hpc_module: geos
 
   mpi:
@@ -249,7 +249,7 @@ dependencies:
       brew: open-mpi
       conda: openmpi
       conda_win: mpi4py
-      msys2: mingw-w64-x86_64-msmpi
+      msys2: mingw-w64-ucrt-x86_64-msmpi
       hpc_module: openmpi
 
   blas:
@@ -273,7 +273,7 @@ dependencies:
       brew: openblas lapack
       conda: openblas
       conda_win: openblas
-      msys2: mingw-w64-x86_64-openblas
+      msys2: mingw-w64-ucrt-x86_64-openblas
       hpc_module: openblas
 
   # ── LLVM / AD Dependencies ────────────────────────────────────────
@@ -331,7 +331,7 @@ dependencies:
       brew: udunits
       conda: udunits2
       conda_win: udunits2
-      msys2: mingw-w64-x86_64-udunits
+      msys2: mingw-w64-ucrt-x86_64-udunits
       hpc_module: udunits
 
   cdo:
@@ -419,7 +419,7 @@ dependencies:
       brew: boost
       conda: boost
       conda_win: boost
-      msys2: mingw-w64-x86_64-boost
+      msys2: mingw-w64-ucrt-x86_64-boost
       hpc_module: boost
     notes: "Header dependency for NextGen (ngen) and some geospatial builds."
 
@@ -440,7 +440,7 @@ dependencies:
       brew: expat
       conda: expat
       conda_win: expat
-      msys2: mingw-w64-x86_64-expat
+      msys2: mingw-w64-ucrt-x86_64-expat
       hpc_module: expat
     notes: "XML parser pulled in transitively by GDAL/PROJ; declared so it can be auto-installed."
 
