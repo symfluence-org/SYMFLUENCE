@@ -143,6 +143,15 @@ jobs:
               echo "VENV=$PWD/.venv" >> "$GITHUB_ENV"
               ;;
             pipx)
+              # pipx >= 1.21 refuses to write to GitHub's shared /opt/pipx
+              # path because it is writable by other accounts; isolate both
+              # home and bin dirs under $RUNNER_TEMP per pipx CI guidance.
+              export PIPX_HOME="$RUNNER_TEMP/pipx-home"
+              export PIPX_BIN_DIR="$RUNNER_TEMP/pipx-bin"
+              mkdir -p "$PIPX_HOME" "$PIPX_BIN_DIR"
+              echo "PIPX_HOME=$PIPX_HOME" >> "$GITHUB_ENV"
+              echo "PIPX_BIN_DIR=$PIPX_BIN_DIR" >> "$GITHUB_ENV"
+              echo "$PIPX_BIN_DIR" >> "$GITHUB_PATH"
               pip install --upgrade pipx
               pipx install .
               ;;
