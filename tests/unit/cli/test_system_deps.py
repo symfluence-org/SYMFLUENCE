@@ -314,12 +314,12 @@ class TestGenerateInstallScript:
         with patch.object(reg, "check_all_deps") as mock_check:
             mock_check.return_value = [
                 DepCheckResult("cmake", "CMake", found=False,
-                               install_command="pacman -S --noconfirm mingw-w64-x86_64-cmake"),
+                               install_command="pacman -S --noconfirm mingw-w64-ucrt-x86_64-cmake"),
             ]
             script = reg.generate_install_script()
         assert script is not None
         assert "pacman -S --noconfirm" in script
-        assert "mingw-w64-x86_64-cmake" in script
+        assert "mingw-w64-ucrt-x86_64-cmake" in script
         # No bash shebang for MSYS2
         assert "#!/usr/bin/env bash" not in script
 

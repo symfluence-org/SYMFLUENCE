@@ -65,7 +65,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-MINGW_PREFIX="${SYMFLUENCE_MINGW_PREFIX:-C:/msys64/mingw64}"
+MINGW_PREFIX="${SYMFLUENCE_MINGW_PREFIX:-C:/msys64/ucrt64}"
 # Unix-style view of the same prefix, for shell file tests.
 if command -v cygpath >/dev/null 2>&1; then
     MINGW_UNIX="$(cygpath -u "$MINGW_PREFIX")"
@@ -140,11 +140,15 @@ fi
 if [ -z "$VER" ] && [ -n "$PACMAN" ]; then
     # Bounded: a wedged pacman would otherwise hang here until the job's
     # timeout, with nothing on stdout to say why.
+    _netcdf_pkg="mingw-w64-ucrt-x86_64-netcdf"
+    case "$MINGW_UNIX" in
+        */mingw64|*/mingw64/) _netcdf_pkg="mingw-w64-x86_64-netcdf" ;;
+    esac
     _pacman_q() {
         if command -v timeout >/dev/null 2>&1; then
-            timeout 120 "$PACMAN" -Q mingw-w64-x86_64-netcdf 2>/dev/null || true
+            timeout 120 "$PACMAN" -Q "$_netcdf_pkg" 2>/dev/null || true
         else
-            "$PACMAN" -Q mingw-w64-x86_64-netcdf 2>/dev/null || true
+            "$PACMAN" -Q "$_netcdf_pkg" 2>/dev/null || true
         fi
     }
     VER="$(_pacman_q | awk '{print $2}' | cut -d- -f1)"
@@ -225,7 +229,7 @@ pe_imports_from() {
     ' | sort -u
 }
 
-[ -f "$PREFIX_DLL" ] || fail "stock libnetcdf.dll not found at $PREFIX_DLL (install mingw-w64-x86_64-netcdf first)"
+[ -f "$PREFIX_DLL" ] || fail "stock libnetcdf.dll not found at $PREFIX_DLL (install mingw-w64-ucrt-x86_64-netcdf first)"
 pe_exports "$PREFIX_DLL" > "$STOCK_EXPORTS"
 echo "stock libnetcdf.dll exports: $(wc -l < "$STOCK_EXPORTS")"
 

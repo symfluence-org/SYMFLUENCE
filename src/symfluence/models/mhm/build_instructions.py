@@ -132,6 +132,8 @@ if [ -z "${NETCDF_FORTRAN:-}" ]; then
         NETCDF_FORTRAN="/opt/homebrew/opt/netcdf-fortran"
     elif [ -d "/usr/local/opt/netcdf-fortran" ]; then
         NETCDF_FORTRAN="/usr/local/opt/netcdf-fortran"
+    elif [ -d "/ucrt64" ] && [ -f "/ucrt64/include/netcdf.mod" ]; then
+        NETCDF_FORTRAN="/ucrt64"
     elif [ -d "/mingw64" ] && [ -f "/mingw64/include/netcdf.mod" ]; then
         NETCDF_FORTRAN="/mingw64"
     elif [ -d "/usr" ] && [ -f "/usr/include/netcdf.mod" ]; then

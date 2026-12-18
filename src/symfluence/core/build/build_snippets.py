@@ -1033,7 +1033,7 @@ detect_or_build_udunits2() {
         # Windows. /c/msys64/... is the real MSYS2 tree; bare /mingw64 covers a
         # native mingw64 shell.
         for try_path in /usr /usr/local /opt/homebrew /opt/udunits2 $HOME/.local \
-                        /c/msys64/mingw64 /c/msys64/ucrt64 /mingw64 /ucrt64; do
+                        /c/msys64/ucrt64 /c/msys64/mingw64 /ucrt64 /mingw64; do
             if [ ! -f "$try_path/include/udunits2.h" ]; then
                 continue
             fi
@@ -1363,7 +1363,7 @@ detect_or_build_flex() {
         if [ "$LIBFL_FOUND" != "true" ]; then
             _fl_ma="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || gcc -print-multiarch 2>/dev/null || echo "")"
             for libdir in /usr/lib64 /usr/lib ${_fl_ma:+/usr/lib/${_fl_ma}} /lib64 /lib \
-                          /c/msys64/mingw64/lib /c/msys64/usr/lib /mingw64/lib; do
+                          /c/msys64/ucrt64/lib /c/msys64/mingw64/lib /c/msys64/usr/lib /ucrt64/lib /mingw64/lib; do
                 if [ -f "$libdir/libfl.a" ] || [ -f "$libdir/libfl.so" ] \
                    || [ -f "$libdir/libfl.dll.a" ]; then
                     echo "System libfl found in: $libdir"

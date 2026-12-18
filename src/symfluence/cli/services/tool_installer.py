@@ -108,8 +108,8 @@ class ToolInstaller(BaseService):
         #    MSYS2 bash — the msys subsystem mangling native compiler
         #    arguments — is neutralised by MSYSTEM=MINGW64 +
         #    MSYS2_PATH_TYPE=inherit, which _get_clean_build_env sets whenever
-        #    C:\msys64\mingw64 exists.
-        if os.path.isdir(r"C:\msys64\mingw64"):
+        #    C:\msys64\ucrt64 or C:\msys64\mingw64 exists.
+        if os.path.isdir(r"C:\msys64\ucrt64") or os.path.isdir(r"C:\msys64\mingw64"):
             msys2_bash = r"C:\msys64\usr\bin\bash.exe"
             if os.path.isfile(msys2_bash):
                 return msys2_bash
@@ -306,7 +306,7 @@ class ToolInstaller(BaseService):
                     "Or via MSYS2 (https://www.msys2.org):"
                 )
                 self._console.indent(
-                    "  pacman -S mingw-w64-x86_64-cmake mingw-w64-x86_64-gcc-fortran make"
+                    "  pacman -S mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-gcc-fortran make"
                 )
             else:
                 self._console.indent(
@@ -380,12 +380,20 @@ class ToolInstaller(BaseService):
             # bare `gcc`/`gfortran`/`make` on ONE consistent toolchain instead of
             # the runner's stray C:\mingw64 (whose make breaks MSYS-path builds).
             # Prepend in reverse priority — last prepended ends up first.
+            # Prefer the populated MSYS2 toolchain (ucrt64 first, then legacy
+            # mingw64). Check for bin\gcc.exe first so an empty preinstalled
+            # directory on CI runners does not shadow the installed toolchain.
+            msys_candidates = (r"C:\msys64\ucrt64", r"C:\msys64\mingw64")
             mingw_root = next(
-                (r for r in (r"C:\msys64\mingw64", r"C:\msys64\ucrt64")
+                (r for r in msys_candidates
+                 if os.path.isfile(os.path.join(r, "bin", "gcc.exe"))),
+                None,
+            ) or next(
+                (r for r in msys_candidates
                  if os.path.isdir(os.path.join(r, "bin"))),
                 None,
             )
-            # Move, don't skip, when already present: CI puts the mingw64 bin on
+            # Move, don't skip, when already present: CI puts the toolchain bin on
             # PATH behind conda's Library\mingw-w64\bin, and gcc's helpers
             # (cc1.exe) then load conda's older runtime DLLs and die silently.
             if mingw_root:
@@ -419,7 +427,7 @@ class ToolInstaller(BaseService):
             # sh.exe is on PATH (it always is under the MSYS2 build bash). Ninja
             # sidesteps both: native paths, no sh.exe restriction. Prefer it when
             # available, falling back to MSYS make + the MSYS generator.
-            if os.path.isfile(r"C:\msys64\mingw64\bin\ninja.exe") or shutil.which("ninja"):
+            if (mingw_root and os.path.isfile(os.path.join(mingw_root, "bin", "ninja.exe"))) or shutil.which("ninja"):
                 env.setdefault("CMAKE_GENERATOR", "Ninja")
             else:
                 env.setdefault("CMAKE_GENERATOR", "MSYS Makefiles")
@@ -444,8 +452,9 @@ class ToolInstaller(BaseService):
             # — it compiles cleanly from a non-MSYS shell). MSYSTEM=MINGW64 picks
             # the mingw64 subsystem; MSYS2_PATH_TYPE=inherit keeps the PATH we
             # assembled above instead of resetting it to the mingw64 defaults.
-            if os.path.isdir(r"C:\msys64\mingw64"):
-                env.setdefault("MSYSTEM", "MINGW64")
+            if mingw_root:
+                msystem = "UCRT64" if mingw_root.lower().endswith("ucrt64") else "MINGW64"
+                env.setdefault("MSYSTEM", msystem)
                 env.setdefault("MSYS2_PATH_TYPE", "inherit")
 
             # Ensure temp directory is set for Fortran compiler backends

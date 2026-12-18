@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.10.2] - 2026-12-18
+
+### Fixed
+- **PyPI publishing (`Metadata-Version: 2.5`)**: bumped `pypa/gh-action-pypi-publish` to `v1.14.3` in
+  `publish-pypi.yml` so wheels built with modern `setuptools` (`Metadata-Version: 2.5`) pass upload validation.
+- **Windows MSYS2 UCRT64 migration**: migrated `release-binaries.yml`, `scripts/build_netcdf_no_s3_mingw.sh`,
+  `scripts/stage_release_artifacts.sh`, `tool_installer.py`, build snippets/recipes, and `system_deps.yml`
+  from legacy `mingw64` (`mingw-w64-x86_64-*`) to `ucrt64` (`mingw-w64-ucrt-x86_64-*`) following MSYS2's
+  removal of scientific packages from the legacy MSVCRT `mingw64` repository.
+
+---
+
 ## [0.10.1] - 2026-12-18
 
 ### Fixed

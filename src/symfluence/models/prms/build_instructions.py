@@ -101,7 +101,7 @@ fi
 # MSYS2's — overriding whatever the detection above picked.
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
-        for _m in "C:/msys64/mingw64" "/mingw64"; do
+        for _m in "C:/msys64/ucrt64" "/ucrt64" "C:/msys64/mingw64" "/mingw64"; do
             if [ -f "$_m/include/netcdf.mod" ] || [ -f "$_m/include/NETCDF.mod" ]; then
                 NF_INC="$_m/include"
                 NF_FLIBS="-L$_m/lib -lnetcdff -lnetcdf"

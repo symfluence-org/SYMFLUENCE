@@ -862,7 +862,7 @@ elif printf '%s' "$OS_BUNDLE" | grep -qiE 'mingw|msys|cygwin'; then
     # the dependency tree; we skip Windows system DLLs (kernel32, msvcrt, api-ms-*,
     # ...) and the MS-MPI runtime (provided by the separately-installed MS-MPI),
     # bundling everything else (libgfortran, libstdc++, libnetcdf, libgcc_s, ...).
-    _ntldd="$(command -v ntldd || echo /c/msys64/mingw64/bin/ntldd.exe)"
+    _ntldd="$(command -v ntldd || { [ -x /c/msys64/ucrt64/bin/ntldd.exe ] && echo /c/msys64/ucrt64/bin/ntldd.exe || echo /c/msys64/mingw64/bin/ntldd.exe; })"
     if [ -x "$_ntldd" ] || command -v ntldd >/dev/null 2>&1; then
         # System DLLs that always come from Windows itself — never bundle.
         WIN_SYS_DLL_RE='^(kernel32|kernelbase|ntdll|msvcrt|user32|advapi32|ws2_32|shell32|shlwapi|ole32|oleaut32|gdi32|crypt32|secur32|bcrypt|rpcrt4|sechost|combase|ucrtbase|dbghelp|version|imm32|setupapi|userenv|iphlpapi|dnsapi|winmm|comdlg32|comctl32|powrprof|psapi|wsock32|mpr|wldap32|normaliz|netapi32|pdh|wtsapi32|dwmapi|uxtheme|msmpi|api-ms-.*|ext-ms-.*)\.dll$'

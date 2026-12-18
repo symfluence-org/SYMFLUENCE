@@ -781,7 +781,7 @@ if [ "$IS_WINDOWS" = "1" ] && ! _have_rhessys_bin; then
           _cxx=${CXX:-g++}
           _boost=""
           _clp="${CONDA_LIB_PREFIX:-$CONDA_PREFIX}"
-          for d in "$_clp/include" "$CONDA_PREFIX/include" /mingw64/include /usr/include; do
+          for d in "$_clp/include" "$CONDA_PREFIX/include" /ucrt64/include /mingw64/include /usr/include; do
               [ -d "$d/boost" ] && { _boost="-I$d"; break; }
           done
           $_cxx -c -fPIC $_boost -O2 -o RanNums.o RanNums.cpp 2>/dev/null || true
