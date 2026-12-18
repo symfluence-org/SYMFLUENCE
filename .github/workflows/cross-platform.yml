@@ -198,9 +198,9 @@ jobs:
             pip install "gdal>=${GDAL_VERSION},<${GDAL_VERSION%.*}.$((${GDAL_VERSION##*.}+1))"
           fi
 
-          # Install CPU-only torch on Linux/Windows to save space
+          # Install CPU-only torch on Linux/Windows to save space (pinned to match uv.lock)
           if [[ "${{ matrix.os }}" != "macos-"* ]]; then
-            pip install torch --index-url https://download.pytorch.org/whl/cpu
+            pip install "torch==2.13.0+cpu" --index-url https://download.pytorch.org/whl/cpu
           fi
 
           # Install package from pyproject.toml (source of truth for dependencies).
@@ -518,6 +518,11 @@ jobs:
           elif command -v gdal-config >/dev/null 2>&1; then
             GDAL_VERSION=$(gdal-config --version)
             pip install "gdal>=${GDAL_VERSION},<${GDAL_VERSION%.*}.$((${GDAL_VERSION##*.}+1))"
+          fi
+
+          # Install CPU-only torch on Linux/Windows before symfluence[test] (pinned to match uv.lock)
+          if [[ "${{ matrix.os }}" != "macos-"* ]]; then
+            pip install "torch==2.13.0+cpu" --index-url https://download.pytorch.org/whl/cpu
           fi
 
           # Install package from pyproject.toml (source of truth for dependencies)
@@ -916,6 +921,11 @@ jobs:
           elif command -v gdal-config >/dev/null 2>&1; then
             GDAL_VERSION=$(gdal-config --version)
             pip install "gdal>=${GDAL_VERSION},<${GDAL_VERSION%.*}.$((${GDAL_VERSION##*.}+1))"
+          fi
+
+          # Install CPU-only torch on Linux/Windows before symfluence[test] (pinned to match uv.lock)
+          if [[ "${{ matrix.os }}" != "macos-"* ]]; then
+            pip install "torch==2.13.0+cpu" --index-url https://download.pytorch.org/whl/cpu
           fi
 
           # Install package from pyproject.toml (source of truth for dependencies)

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.10.1] - 2026-12-18
+
+### Fixed
+- **Lazy `GDALProcessor` binding check**: deferred the `osgeo` import check in `GDALProcessor` from
+  `__init__()` to GDAL-backed methods so non-delineation CLI commands (e.g. `workflow step setup_project`)
+  work in wheel installs without Python GDAL bindings (fixes `Paper Release Acceptance` in PyPI publishing).
+- **Windows CI & binary release pipelines**: synced MSYS2 package databases (`pacman -Syy`) before package
+  installation in `release-binaries.yml`, pinned CPU `torch==2.13.0+cpu` in `cross-platform.yml` and
+  `publish-pypi.yml` to match `uv.lock`, and prepended `torch\lib` to Windows DLL search paths in
+  `tests/conftest.py` so Conda's `Library\bin` does not shadow `torch` DLLs.
+
+---
+
 ## [0.10.0] - 2026-12-10
 
 ### Performance & Architecture

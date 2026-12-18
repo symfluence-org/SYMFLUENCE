@@ -38,15 +38,23 @@ class GDALProcessor:
         """
         Initialize GDAL processor.
 
+        GDAL Python bindings (``osgeo``) are checked lazily when a GDAL-backed
+        method is invoked so offline/non-delineation commands (such as
+        ``workflow step setup_project``) work without ``osgeo`` installed.
+
         Args:
             logger: Logger instance
         """
-        if gdal is None:
+        self.logger = logger
+
+    @staticmethod
+    def _require_gdal() -> None:
+        """Raise ImportError when GDAL Python bindings (osgeo) are unavailable."""
+        if gdal is None or ogr is None:
             raise ImportError(
                 "GDAL Python bindings (osgeo) are required for GDALProcessor. "
                 "Install with: pip install GDAL"
             )
-        self.logger = logger
 
     def _mask_ocean_watersheds(self, interim_dir: Path, sea_level: float) -> str:
         """Set watershed cells at/below ``sea_level`` to nodata, return new raster path.
@@ -120,6 +128,7 @@ class GDALProcessor:
             input_raster = self._mask_ocean_watersheds(interim_dir, sea_level)
 
         try:
+            self._require_gdal()
             # First attempt: Using gdal.Polygonize directly
             src_ds = gdal.Open(input_raster)
             if src_ds is None:
@@ -220,6 +229,7 @@ class GDALProcessor:
         Raises:
             ValueError: If the raster contains no valid (non-nodata) cells
         """
+        self._require_gdal()
         gdal.UseExceptions()
         ogr.UseExceptions()
 

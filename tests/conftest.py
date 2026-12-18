@@ -35,6 +35,13 @@ os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
 # ============================================================================
 if sys.platform == "win32":
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+    # Prepend torch\lib to PATH and DLL search path so torch's bundled DLLs
+    # (e.g. uv.dll) resolve ahead of conda's Library\bin copies.
+    _torch_lib = os.path.join(sys.prefix, "Lib", "site-packages", "torch", "lib")
+    if os.path.isdir(_torch_lib):
+        os.environ["PATH"] = _torch_lib + os.pathsep + os.environ.get("PATH", "")
+        if hasattr(os, "add_dll_directory"):
+            os.add_dll_directory(_torch_lib)
     try:
         import torch  # noqa: F401
     except (ImportError, OSError):

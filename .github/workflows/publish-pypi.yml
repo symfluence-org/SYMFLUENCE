@@ -15,11 +15,11 @@
 # ============================================================================
 # 1. PyPI Trusted Publisher:
 #    https://pypi.org/manage/project/symfluence/settings/publishing/
-#    - Owner: DarriEy, Repo: SYMFLUENCE, Workflow: publish-pypi.yml, Environment: pypi
+#    - Owner: symfluence-org, Repo: SYMFLUENCE, Workflow: publish-pypi.yml, Environment: pypi
 #
 # 2. TestPyPI Trusted Publisher:
 #    https://test.pypi.org/manage/project/symfluence/settings/publishing/
-#    - Owner: DarriEy, Repo: SYMFLUENCE, Workflow: publish-pypi.yml, Environment: testpypi
+#    - Owner: symfluence-org, Repo: SYMFLUENCE, Workflow: publish-pypi.yml, Environment: testpypi
 #
 # 3. GitHub Environments (repo Settings → Environments):
 #    - "testpypi" — no protection rules needed
@@ -177,7 +177,7 @@ jobs:
 
       - name: Install built wheel and acceptance dependencies
         run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "torch==2.13.0+cpu" --index-url https://download.pytorch.org/whl/cpu
           WHEEL=$(find dist -name 'symfluence-*.whl' -print -quit)
           pip install "${WHEEL}[test]"
 
