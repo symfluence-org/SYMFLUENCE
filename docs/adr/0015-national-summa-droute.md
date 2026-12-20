@@ -105,7 +105,7 @@ daily means. dRoute from `/Users/darri/repos/dRoute` main (#17), not the SYMFLUE
 1. ~~Rebuild summa-glacier with the restart patch~~ (local and server `~/landslikan_models`, 2026-11-16); next the
    whole-country smoke month (staged on the server) and 1991–2025.
 2. Spin-up: the Tungnaá cold state is uniform; run WY1992–1996 twice and start the scored run from the second.
-3. Calibration: the Tungnaá values are priors only; a national calibration like ADR 0013 (KGE at the 72 gauges,
+3. ~~Calibration~~: done, ADR 0017 (uniform DDS calibration on a 41-gauge sub-model; full run `summa_cal1`, median mixed 0.39 → 0.52). Originally: the Tungnaá values are priors only; a national calibration like ADR 0013 (KGE at the 72 gauges,
    VÍ glacier mass balance) after the first run.
 4. dRoute mass-balance residual; lakes' level-pool parameters are defaults.
 5. Lakes and open water are not SUMMA HRU classes (dominant non-water class): lake evaporation is missing.
