@@ -46,6 +46,7 @@ Keep them short — an ADR is a record, not a design document.
 | [0014](0014-groundwater-calibration.md) | Groundwater calibration and a spring-fed objective (Iceland, landslíkan) | Accepted |
 | [0015](0015-national-summa-droute.md) | National SUMMA + dRoute (Iceland, landslíkan, paradigm 1) | Accepted |
 | [0016](0016-national-parflow-clm.md) | National ParFlow-CLM (Iceland, landslíkan, paradigm 3) | Accepted |
+| [0017](0017-national-summa-calibration.md) | National SUMMA calibration (Iceland, landslíkan, paradigm 1) | Accepted |
 | [0018](0018-two-distributions-and-the-symfluence-models-package.md) | Two distributions, and the models package is top-level `symfluence_models` | Accepted |
 
 ADR-0000 records the baseline decisions the codebase was built on, written
