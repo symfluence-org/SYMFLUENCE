@@ -53,9 +53,11 @@ def blocks(hrus: pd.DataFrame, run: str, n: int) -> list:
 
 
 def run_chunk(domain: Path, run: str, tag: str, start: str, end: str, forcing: list, out: Path, init: str,
-              procs: int, exe: Path = EXE, niceness: int = 0, restart: str = 'e') -> list:
+              procs: int, exe: Path = EXE, niceness: int = 0, restart: str = 'e', timeout_s: float | None = None
+              ) -> list:
     """Run every GRU block of one run over [start, end] (SUMMA time strings, 3-h period ends) from `init`,
-    writing restarts at SUMMA's -r frequency `restart` (e: the end; d: every day, for a state inside the run)."""
+    writing restarts at SUMMA's -r frequency `restart` (e: the end; d: every day, for a state inside the run).
+    `timeout_s`: kill a block running longer (a GRU can stall at 100 % CPU without advancing, ADR 0017) and fail."""
     hrus = pd.read_csv(domain / 'settings' / 'SUMMA' / 'hrus.csv')
     flist = domain / 'settings' / 'SUMMA' / run / f'forcing_{tag}.txt'
     flist.write_text(''.join(f'{f}\n' for f in forcing))
@@ -72,9 +74,13 @@ def run_chunk(domain: Path, run: str, tag: str, start: str, end: str, forcing: l
         # trialParams.nc ("netcdf-file_open")
         env = dict(os.environ, HDF5_USE_FILE_LOCKING='FALSE')
         with open(log, 'w') as f:
-            r = subprocess.run(nice + [str(exe), '-g', str(s), str(c), '-r', restart, '-m', str(fm)], stdout=f,
-                               stderr=subprocess.STDOUT, cwd=out, env=env)
-        return s, c, r.returncode, time.time() - t, log
+            try:
+                rc = subprocess.run(nice + [str(exe), '-g', str(s), str(c), '-r', restart, '-m', str(fm)], stdout=f,
+                                    stderr=subprocess.STDOUT, cwd=out, env=env, timeout=timeout_s).returncode
+            except subprocess.TimeoutExpired:
+                f.write(f'\nKILLED: block ran longer than {timeout_s:.0f} s\n')
+                rc = -9
+        return s, c, rc, time.time() - t, log
     with ThreadPoolExecutor(len(jobs)) as ex:
         res = list(ex.map(one, jobs))
     bad = [r for r in res if r[2] != 0 or 'finished simulation successfully' not in r[4].read_text()]
@@ -137,13 +143,14 @@ def route(fabric_dir: Path, runoff: pd.DataFrame, dt: float = 3600.0, enable_gro
 
 
 def run_both(domain: Path, tag: str, start: str, end: str, forcing: dict, out: Path, init: dict, procs: dict,
-             exe: Path = EXE, niceness: int = 0, restart: str = 'e', merge: bool = True) -> dict:
+             exe: Path = EXE, niceness: int = 0, restart: str = 'e', merge: bool = True,
+             timeout_s: float | None = None) -> dict:
     """Run the ice and land runs side by side over [start, end] and merge each run's block restarts into
     settings/SUMMA/<run>/restart_<run>_<tag>.nc; returns {run: {wall_s, slowest_s, blocks, restart}}."""
     def one(run):
         t = time.time()
         res = run_chunk(domain, run, tag, start, end, forcing[run], out / run, init[run], procs[run], exe=exe,
-                        niceness=niceness, restart=restart)
+                        niceness=niceness, restart=restart, timeout_s=timeout_s)
         name = merge_restarts(out / run, domain / 'settings' / 'SUMMA' / run, f'{run}_{tag}') if merge else None
         return run, dict(wall_s=round(time.time() - t), slowest_s=round(max(r[3] for r in res)), blocks=len(res),
                          restart=name)

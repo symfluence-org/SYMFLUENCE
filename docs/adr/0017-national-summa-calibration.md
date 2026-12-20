@@ -117,16 +117,35 @@ calibration years and the two independent windows agree to within 0.01, so the g
   deep packs on low bands make the solver stiff. This is the likely root of the GRU 7978 stall and of the slow
   ice blocks: the ice chunk WY1997–2001 took 6–16 h per block against 5 h in WY1992–1996.
 
+## Glacier mass balance (checked 2026-12-20)
+
+Annual specific mass balance of the national run's glacier domains (change of SWE + glacier ice, area-weighted, by
+ice cap; `national_calibration.glacier_mb`), WY2008–2011, against VÍ's (`calibration/glacier_mb_vi.json`):
+
+| | Vatnajökull 2008 / 2009 / 2010 / 2011 | RMSE, 3 ice caps × 4 years |
+|---|---|---|
+| VÍ | −0.63 / −0.28 / −2.01 / −0.02 | |
+| `summa_v1` | −2.16 / −1.52 / −2.44 / −0.46 | 0.73 m w.e. |
+| `summa_cal1` | +0.52 / +0.61 / −0.05 / +1.67 | **2.47 m w.e.** |
+
+The calibration removed the glacier runoff excess (bias 1.19 → 0.96) by **storing mass on the ice caps**. The
+higher snowfall multiplier and the lower melt (`glacierTempReduction`, albedo) gave positive balances of +0.5 to
++1.9 m w.e. a year where VÍ measured losses (Hofsjökull and Langjökull likewise). The discharge fit at glacier gauges
+is real, but for the wrong reason. Over a few forecast days this does not matter; over decades it does, and it feeds
+the firn accumulation above. Round 2 adds the mass balance to the objective.
+
 ## Consequences
 
-- **Verdict:** calibration makes national SUMMA a credible second paradigm: median 0.52 against 0.39, 0.45 on
+- **Verdict:** for discharge, calibration makes national SUMMA a credible second paradigm: median 0.52 against 0.39, 0.45 on
   held-out gauges, and glacier rivers on par with or better than HYPE + MODFLOW 6 (median KGE 0.65 against 0.65;
   calibration gauges 0.69 against 0.61). It does not replace HYPE + MODFLOW 6: spring-fed and lava rivers stay
-  HYPE's, and overall SUMMA is 0.06 behind.
+  HYPE's, and overall SUMMA is 0.06 behind. Its glacier mass balance is wrong (above), so `summa_cal1` is a
+  discharge model, not a glacier-change model.
 - **Forecast:** `summa_cal1` parameters are better than the Tungnaá priors on every regime except held-out
   spring-fed rivers. Adopting them in the live forecast's SUMMA (`~/landslikan_models/run/domain_landslikan`) is a
-  separate change, made only on approval. It needs a restart state from `summa_cal1` (the merged
-  `restart_*_WY2022-2025.nc`).
+  separate change (approved 2026-12-20). It needs a restart state from `summa_cal1` (the merged
+  `restart_*_WY2022-2025.nc`), advanced to the forecast's first day on the seed forcing of
+  `docs/SUMMA_FORECAST.md` (Water.Landslikan_forecast).
 - **Next, if SUMMA is pursued:**
   1. Parameters by regime or geology (`lava_frac`, regime classes) instead of one uniform set, to stop trading
      direct-runoff against spring-fed rivers.
@@ -134,3 +153,17 @@ calibration years and the two independent windows agree to within 0.01, so the g
      multi-decade glacier-change claim.
   3. A VÍ glacier mass-balance term in the objective (ADR 0015 open item 3; `calibration/glacier_mb_vi.json`),
      since the 0.96 glacier bias is a discharge fit only.
+
+## Round 2 (prepared 2026-12-20, `feat/summa-calibration-round2`)
+
+- **Parameters (`--param-set r2`, 20):** the six soil and aquifer parameters (`k_soil`, `theta_sat`,
+  `aquiferBaseflow*`, `aquiferScaleFactor`, `qSurfScale`) take one value on lava HRUs and another elsewhere. A lava
+  HRU is one whose unit is at least 30 % Holocene lava (`calibration/national_v2/lava_frac.csv`); that is 17 % of
+  the land area. The snow, glacier and routing parameters stay uniform.
+- **Objective:** flow score − 0.1 × RMSE (m w.e.) of the sub-model's annual glacier mass balance per VÍ ice cap,
+  WY2008–2011. Weighting: `summa_cal1`'s 2.47 costs 0.25, `summa_v1`'s 0.73 costs 0.07.
+- **Start:** round 1's best (class parameters from their uniform value). Initial state: `summa_cal1` on
+  1 Oct 2006 (`restart_*_WY2002-2006.nc`), not `summa_v1`.
+- **Robustness:** `--timeout-h` kills a SUMMA block that runs longer and scores the evaluation as failed, instead
+  of hanging the search on a stalled GRU (`national_run.run_chunk(timeout_s=)`).
+
