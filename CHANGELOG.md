@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- **No invented basin in WATFLOOD, PRMS, SWAT and GR preprocessing**: a missing or unreadable catchment
+  shapefile, a missing CRS with projected coordinates, or an unknown mean elevation now raises
+  `ConfigurationError` instead of silently using a made-up basin (WATFLOOD 2210 km² at 65°N 19°W, 800 m;
+  PRMS and SWAT 100 km², 500 m). When only the run's HRU shapefile is missing, another catchment or
+  river-basin outline of the same domain is used, with a warning. GR takes its PET latitude from the
+  river-basin shapefile in that case, not 45°N.
+- **WATFLOOD mean elevation and centroid** (changes generated files): the DEM is now found under
+  `data/attributes/`, where it was missed and 800 m was written to the shd file; for catchments with
+  several HRUs the latitude and grid origin are those of the whole basin, not the first HRU.
+
+---
+
 ## [0.10.2] - 2026-12-18
 
 ### Fixed

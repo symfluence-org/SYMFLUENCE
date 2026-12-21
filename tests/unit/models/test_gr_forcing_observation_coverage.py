@@ -26,15 +26,19 @@ def test_forcing_continues_after_observations_end(tmp_path, monkeypatch):
     monkeypatch.setattr(gr.gpd, 'read_file', lambda _: pd.DataFrame({'GRU_area': [1e8]}))
     monkeypatch.setattr(gr, 'ForcingDataProcessor', lambda *args: SimpleNamespace(
         resample_to_frequency=lambda ds, **kwargs: ds))
+    pet_latitudes: list[float] = []
     obj = SimpleNamespace(config={}, logger=logging.getLogger('test.gr.coverage'),
         domain_name='test', project_observations_dir=tmp_path, forcing_gr_path=tmp_path,
         _get_config_value=lambda *args, default=None, **kwargs: default,
         _get_default_path=lambda *args: tmp_path, _get_method_suffix=lambda: 'lumped',
         get_catchment_path=lambda: tmp_path / 'absent.shp',
-        calculate_pet_oudin=lambda temp, lat: xr.zeros_like(temp))
+        calculate_catchment_centroid=lambda _: (-18., 64.),
+        calculate_pet_oudin=lambda temp, lat: pet_latitudes.append(lat) or xr.zeros_like(temp))
     ds = xr.Dataset({'P': ('time', np.ones(5)), 'T': ('time', np.zeros(5))}, coords={'time': dates})
     result = pd.read_csv(gr.GRPreProcessor._prepare_lumped_forcing(obj, ds))
     assert len(result) == 5
+    # No HRU shapefile: the river-basin centroid, not an invented 45 degrees.
+    assert pet_latitudes == [64.]
     assert result.time.iloc[-1] == '2023-10-02'
     assert result.q_obs.iloc[:3].notna().all()
     assert result.q_obs.iloc[3:].isna().all()
