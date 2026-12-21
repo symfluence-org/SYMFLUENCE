@@ -173,3 +173,6 @@ the firn accumulation above. Round 2 adds the mass balance to the objective.
   `calib_r1/`) before starting round 2 in the same sub-domain. A history without `setup.json` is checked by what
   its entries show, with a warning about the rest.
 - `--mb-weight` without a VÍ balance for any ice cap and scored year of the sub-model is an error at the start.
+- **Code on the server:** `national.py`, `national_run.py`, `national_calibration.py` and `national_scores.py` (new: KGE,
+  log-KGE, LamaH-Ice reader and upstream sets, shared with the HYPE and MODFLOW 6 calibrations) in one directory;
+  symfluence is not needed there. In the package they import as `symfluence.models.summa.national*`.

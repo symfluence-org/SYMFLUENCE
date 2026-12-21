@@ -444,7 +444,6 @@ def main() -> int:
     if a.cmd == 'grid':
         cal = a.domain / 'calibration' / 'gw_v1'
         att = pd.read_csv(cal / 'attributes.csv').set_index('id')
-        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'models' / 'summa'))
         from symfluence.models.summa.national import _table
         hc = _table(a.fabric, 'hru_classes')
         x = json.loads((cal / 'best.json').read_text())['x']

@@ -36,7 +36,10 @@ except ImportError:  # standalone remote-host execution
     ModelExecutionError = RuntimeError  # type: ignore[misc,assignment]
     ValidationError = ValueError  # type: ignore[misc,assignment]
 
-import national as N
+if __package__:
+    from . import national as N
+else:  # run as a script, also on a host without symfluence: national.py lies beside this file
+    import national as N  # type: ignore[no-redef]
 
 logger = logging.getLogger(__name__)
 EXE = Path(__file__).resolve().parents[5] / 'SYMFLUENCE_data' / 'installs' / 'summa-glacier' / 'bin' / 'summa.exe'

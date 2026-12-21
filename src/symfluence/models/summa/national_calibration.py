@@ -22,6 +22,8 @@ cap against VÍ's (`mb_obs.json`); `--x0` starts from a previous round's best; `
 `calibrate` resumes from <sub_domain>/calib/history.jsonl, and only if the search is the same one: parameters, bounds,
 mass-balance weight, window and input files are recorded in calib/setup.json. Move calib/ away before a new round.
 
+The server needs no symfluence: copy national.py, national_run.py, national_scores.py and this file into one directory.
+
     # Mac (the 3-h CARRA archive is here): build the sub-model and its forcing, then copy it to the server
     python national_calibration.py build <fabric> <national_domain> <sub_domain> <gauge_costs.csv> <lamah_root> \\
         <carra_3h_dir> [--cost-max 250] [--wy0 2007 --wy1 2011]
@@ -59,9 +61,15 @@ except ImportError:  # standalone remote-host execution
     ConfigurationError = KeyError  # type: ignore[misc,assignment]
     ValidationError = ValueError  # type: ignore[misc,assignment]
 
-sys.path.insert(0, str(Path(__file__).parent))
-import national as N  # noqa: E402
-import national_run as NR  # noqa: E402
+if __package__:
+    from . import national as N
+    from . import national_run as NR
+    from .national_scores import kge, kge_log, read_lamah, upstream_sets
+else:  # run as a script, also on a host without symfluence: the files lie side by side
+    sys.path.insert(0, str(Path(__file__).parent))
+    import national as N  # type: ignore[no-redef]
+    import national_run as NR  # type: ignore[no-redef]
+    from national_scores import kge, kge_log, read_lamah, upstream_sets  # type: ignore[no-redef]
 
 logger = logging.getLogger(__name__)
 RUNS = ('ice', 'land')
@@ -124,46 +132,7 @@ ICE_CAPS = {'Hofsjökull': (64.65, 65.00, -19.30, -18.45), 'Langjökull': (64.40
             'Vatnajökull': (63.90, 64.90, -19.10, -15.10)}
 
 
-# ------------------------------------------------------------------------------------------------ scores
-# as hype/national_calibration.py (not imported: that module needs the symfluence package)
-def read_lamah(root: Path, path: str) -> pd.Series:
-    d = pd.read_csv(Path(root) / 'D_gauges' / path.split('D_gauges/')[-1], sep=';')
-    q = pd.Series(d.qobs.to_numpy(float), pd.to_datetime(dict(year=d.YYYY, month=d.MM, day=d.DD)))
-    return q.where(q >= 0)
-
-
-def kge(sim: np.ndarray, obs: np.ndarray) -> float:
-    m = np.isfinite(sim) & np.isfinite(obs)
-    if m.sum() < 365:
-        return np.nan
-    s, o = sim[m], obs[m]
-    r = np.corrcoef(s, o)[0, 1]
-    return 1 - np.sqrt((r - 1) ** 2 + (s.std() / o.std() - 1) ** 2 + (s.mean() / o.mean() - 1) ** 2)
-
-
-def kge_log(sim: np.ndarray, obs: np.ndarray) -> float:
-    """KGE of log flows (offset 1 % of the mean observed flow): weights low flows and baseflow."""
-    eps = 0.01 * np.nanmean(obs)
-    return kge(np.log(np.asarray(sim, float) + eps), np.log(np.asarray(obs, float) + eps))
-
-
 # ------------------------------------------------------------------------------------------------ sub-model
-def upstream_sets(ids: np.ndarray, toid: np.ndarray):
-    up: dict = {}
-    for a, t in zip(ids.astype(int), toid.astype(int)):
-        up.setdefault(t, []).append(a)
-
-    def ups(u: int) -> set:
-        out, stack = set(), [int(u)]
-        while stack:
-            x = stack.pop()
-            if x not in out:
-                out.add(x)
-                stack += up.get(x, [])
-        return out
-    return ups
-
-
 def select_gauges(fabric: Path, costs: pd.DataFrame, cost_max: float) -> tuple[pd.DataFrame, set]:
     """Calibration gauges (set == 'cal', cost = land HRUs + 4 x ice HRUs <= cost_max) and the union of their
     upstream units."""

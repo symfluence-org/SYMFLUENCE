@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   different objectives); it stops with an error naming the differences. `--timeout-h` no longer counts time in which
   SUMMA is stopped for a forecast cycle, and leaves no child process running. `--mb-weight` without overlapping
   glacier mass-balance observations is an error instead of failing every evaluation.
+- **National modules**: `symfluence.models.summa.national_run` imports as a package module, and importing the national
+  modules no longer changes `sys.path`.
+
+### Changed
+- **National calibrations**: the HYPE, MODFLOW 6 and SUMMA calibrations share their scores in
+  `models/summa/national_scores.py` (same values). A standalone copy of `national_calibration.py` needs that file too.
 
 ---
 
