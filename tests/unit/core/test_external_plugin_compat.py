@@ -4,11 +4,11 @@
 """External model plugins keep working against the promoted contract tier.
 
 The JAX model packages (jhbv, jsacsma, ...) are independent PyPI packages that
-subclass the calibration and adapter bases. After the phase-0/step-0
-promotions those bases live in core (``core.calibration``, ``core.modeling``)
-with shims at the historical paths — these tests pin that an installed
-external plugin still registers and that its components resolve to classes
-subclassing the canonical (core) bases.
+subclass the calibration and adapter bases in ``core.calibration`` and
+``core.modeling``. The back-compat shims at the historical paths are gone
+(ADR-0011), so a plugin release that still imports them cannot load — these
+tests pin that every installed external plugin registers, that all of its
+components resolve, and that they subclass the core bases.
 
 Two of the guards here (the contract-surface tests at the bottom) do NOT need a
 plugin installed and always run. The rest need the ``jax`` extra; when it is
@@ -166,37 +166,6 @@ def test_spatial_capabilities_public_name_survives_registry_backing():
         MODEL_SPATIAL_CAPABILITIES.pop("_PROBE_LEGACY", None)
 
 
-@pytest.mark.unit
-def test_historical_base_import_paths_alias_core_classes():
-    """The shim paths external packages import must be the SAME class objects.
-
-    Deleting ``symfluence/models/base/__init__.py`` or
-    ``symfluence/optimization/optimizers/base_model_optimizer.py`` breaks every
-    installed plugin built against the pre-promotion layout. Both sides are
-    imported here — the LEGACY path an external package writes, and the
-    CANONICAL path core now defines the class at — so the shim's existence is
-    what the assertion depends on. (An earlier revision imported the canonical
-    path twice and asserted ``X is X``, which held with both shims deleted.)
-    """
-    from symfluence.core.calibration.optimizers.base_model_optimizer import (
-        BaseModelOptimizer as core_bmo,
-    )
-    from symfluence.core.modeling.base import BaseModelRunner as core_bmr
-    from symfluence.models.base import BaseModelRunner as legacy_bmr
-    from symfluence.optimization.optimizers.base_model_optimizer import (
-        BaseModelOptimizer as legacy_bmo,
-    )
-
-    assert legacy_bmr is core_bmr, (
-        "symfluence.models.base.BaseModelRunner is no longer the core class; "
-        "an external plugin subclassing it would not be recognised"
-    )
-    assert legacy_bmo is core_bmo, (
-        "symfluence.optimization.optimizers.base_model_optimizer."
-        "BaseModelOptimizer is no longer the core class"
-    )
-
-
 # ---------------------------------------------------------------------------
 # Guards that need the jax extra installed
 # ---------------------------------------------------------------------------
@@ -214,25 +183,31 @@ def test_jax_worker_subclasses_canonical_core_base():
     worker_cls = R.workers.get("HBV")
     assert issubclass(worker_cls, InMemoryModelWorker), (
         f"{worker_cls} does not subclass the canonical core InMemoryModelWorker — "
-        "an old-path shim is no longer aliasing the same class object"
+        "it was built against another copy of the base class"
     )
 
 
 @pytest.mark.unit
 @requires_jax_extra
 @pytest.mark.parametrize("model", sorted(_EXTERNAL_PLUGIN_PACKAGES))
-def test_installed_plugin_registers_its_runner(model):
+def test_installed_plugin_components_resolve(model):
     """Every installed JAX plugin completes registration.
 
     Regression guard: removing a public name from the ``models`` contract
     surface makes the importing plugin's ``register()`` raise ImportError,
     which the plugin loader turns into an "incompatible with this SYMFLUENCE
     version" warning and an absent model — a MAJOR break disguised as a log
-    line. This test turns it into a failing assertion.
+    line. This test turns it into a failing assertion. Plugins register their
+    components lazily, so each one is resolved here: a stale import in, say,
+    the worker module does not show up at registration.
     """
-    assert R.runners.get(model) is not None, (
-        f"{model} is not registered — its external plugin package "
-        f"({_EXTERNAL_PLUGIN_PACKAGES[model]}) failed to register. Check for an "
-        "ImportError against a name that was removed or renamed on the core "
-        "contract surface."
-    )
+    for name in (
+        "preprocessors", "runners", "postprocessors", "result_extractors",
+        "optimizers", "workers", "parameter_managers",
+    ):
+        assert getattr(R, name).get(model) is not None, (
+            f"{model} has no entry in R.{name} — its external plugin package "
+            f"({_EXTERNAL_PLUGIN_PACKAGES[model]}) failed to register. Check for "
+            "an ImportError against a name that was removed or renamed on the "
+            "core contract surface."
+        )

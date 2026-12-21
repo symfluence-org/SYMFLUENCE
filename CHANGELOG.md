@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Removed
+- **The remaining 21 back-compat shim modules** (ADR-0011): `symfluence.models.{adapters,base,execution,
+  mixins,spatial_modes,state,utilities}` and their submodules, `symfluence.optimization.optimizers`,
+  `symfluence.optimization.workers.{base_worker,inmemory_worker}`,
+  `symfluence.optimization.core.{base_parameter_manager,parameter_bounds_registry}`,
+  `symfluence.optimization.regionalization.strategies`, `symfluence.evaluation.metrics`,
+  `symfluence.data.utils.netcdf_utils` and `symfluence.geospatial.geometry_utils`. Import from the canonical
+  `symfluence.core.*` modules; ADR-0011 has the old-to-new table.
+
+### Changed
+- **External model plugins must be upgraded together with this release**: the `jax` extra requires
+  `jhbv>=0.3.0`, `jhechms>=0.2.5`, `jsacsma>=0.2.6`, `jxaj>=0.2.5`, `jtopmodel>=0.2.5` and `jsnow17>=0.2.1`,
+  and the `droute` extra `droute>=0.7.0`.
+  Older plugin releases import the removed paths, so their models are missing from the registry.
+
+---
+
 ## [0.10.2] - 2026-12-18
 
 ### Fixed

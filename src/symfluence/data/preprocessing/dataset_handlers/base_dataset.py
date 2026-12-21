@@ -219,7 +219,7 @@ class BaseDatasetHandler(ABC, ConfigMixin):
     Output Format:
         Handlers output data in CFIF format by default, using CF-compliant variable
         names (e.g., 'air_temperature', 'precipitation_flux'). Model-specific adapters
-        in the models/adapters/ package convert CFIF to model-specific formats.
+        (core/modeling/adapters) convert CFIF to model-specific formats.
 
     Common Functionality:
         - Variable name standardization (dataset-specific → CFIF standard)

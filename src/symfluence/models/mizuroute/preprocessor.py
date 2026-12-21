@@ -248,7 +248,7 @@ class MizuRoutePreProcessor(BaseModelPreProcessor, GeospatialUtilsMixin, MizuRou
         - models.mizuroute.control_writer.ControlFileWriter: Control file generation
         - models.mizuroute.mixins.MizuRouteConfigMixin: Configuration accessors
         - core.geometry_utils.GeospatialUtilsMixin: Spatial utilities
-        - models.base.BaseModelPreProcessor: Base preprocessor interface
+        - core.modeling.base.BaseModelPreProcessor: Base preprocessor interface
     """
 
     MODEL_NAME = "mizuRoute"

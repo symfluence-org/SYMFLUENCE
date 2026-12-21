@@ -119,7 +119,7 @@ RUN symfluence binary info \
     && symfluence binary doctor
 
 # Bridge the npm-bundled binary location into the path the workflow runner
-# expects. The runner's resolver (src/symfluence/models/base/base_runner.py
+# expects. The runner's resolver (src/symfluence/core/modeling/base/base_runner.py
 # get_install_path) searches `<data_dir>/installs/<model>/bin/` for a `default`
 # install_path — but the npm package bundles binaries at
 # /usr/local/lib/node_modules/symfluence/dist/bin/ under different filenames

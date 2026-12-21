@@ -365,12 +365,6 @@ BOUNDARY_RULES: List[BoundaryRule] = [
                 "Auto-discovery iterates installed model packages at call time; "
                 "tolerates absence via try/except ImportError.",
             ),
-            (
-                "workers/utilities/__init__.py",
-                "symfluence.models.utilities.routing_decider",
-                "Deprecated lazy re-export (PEP 562) of RoutingDecider from its "
-                "canonical home in the models package.",
-            ),
             # ---- String-built edges (first surfaced when the scan was
             # extended). These are the deprecated PEP-562 shims the header
             # comment above already described as invisible to the AST scan;
@@ -532,7 +526,6 @@ BOUNDARY_RULES: List[BoundaryRule] = [
             "symfluence.reporting",
             "symfluence.evaluation",
             "symfluence.data.model_ready",
-            "symfluence.data.utils.netcdf_utils",
         ),
         [],
     ),
