@@ -31,6 +31,8 @@ import time
 import uuid
 from pathlib import Path
 
+from ._atomic_io import write_json_atomic
+
 # The wrapper runs the real command and durably records its exit code.
 # argv[1] = exit-code file, argv[2:] = command.
 _WRAPPER = (
@@ -68,7 +70,8 @@ def _read_record(job_id: str) -> dict:
 def _write_record(record: dict) -> None:
     record_path, _, _ = _paths(record['job_id'])
     record_path.parent.mkdir(parents=True, exist_ok=True)
-    record_path.write_text(json.dumps(record, indent=2), encoding='utf-8')
+    # The TUI polls these records while the MCP server writes them.
+    write_json_atomic(record_path, record)
 
 
 def _pid_alive(pid: int) -> bool:
