@@ -109,7 +109,6 @@ class DiagnosticPlotter(BasePlotter):
         # Boxplot
         ax2.boxplot(
             flat_data,
-            vert=True,
             patch_artist=True,
             boxprops=dict(facecolor=self.plot_config.COLOR_SIMULATED_SECONDARY, alpha=0.7),
             medianprops=dict(color='black')

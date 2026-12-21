@@ -15,7 +15,6 @@ import logging
 from datetime import datetime
 from pathlib import Path
 
-import geopandas as gpd
 import numpy as np
 import pandas as pd
 
@@ -383,31 +382,28 @@ class PRMSPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         Mirrors the projection-safe approach used by the CRHM preprocessor:
         a projected CRS is used for the centroid (then reprojected to degrees)
         and for area, otherwise a metres-CRS centroid yields an absurd UTM zone
-        and the method silently falls back to defaults (wrong PET / snowmelt).
+        (wrong PET / snowmelt).
 
         Returns a dict with lat, lon, area_km2, elev, slope (deg), aspect (deg).
-        Falls back to physically reasonable defaults if the datastore is absent.
+
+        Raises:
+            ConfigurationError: if the area, location or mean elevation cannot
+                be determined. Without a DEM, slope and aspect are nominal
+                (5 deg, south-facing) and logged.
         """
-        props = {'lat': 65.0, 'lon': -19.0, 'area_km2': 100.0,
-                 'elev': 500.0, 'slope': 5.0, 'aspect': 180.0}
-        try:
-            catchment_path = self.get_catchment_path()
-            if catchment_path and catchment_path.exists():
-                gdf = gpd.read_file(catchment_path)
-                if gdf.crs is None:
-                    gdf = gdf.set_crs(epsg=4326)
-                if gdf.crs.is_geographic:
-                    cpt = gdf.to_crs(epsg=3857).geometry.centroid.to_crs(epsg=4326).iloc[0]
-                else:
-                    cpt = gdf.geometry.centroid.to_crs(epsg=4326).iloc[0]
-                lon, lat = cpt.x, cpt.y
-                utm_zone = int((lon + 180) / 6) + 1
-                utm_crs = f"EPSG:{(32600 if lat >= 0 else 32700) + utm_zone}"
-                area_m2 = gdf.to_crs(utm_crs).geometry.area.sum()
-                props.update({'lat': lat, 'lon': lon,
-                              'area_km2': area_m2 / 1e6})
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"Could not read catchment shapefile: {e}; using defaults", exc_info=True)
+        gdf = self._read_catchment_polygons()
+        if gdf.crs.is_geographic:
+            cpt = gdf.to_crs(epsg=3857).geometry.centroid.to_crs(epsg=4326).iloc[0]
+        else:
+            cpt = gdf.geometry.centroid.to_crs(epsg=4326).iloc[0]
+        lon, lat = cpt.x, cpt.y
+        utm_zone = int((lon + 180) / 6) + 1
+        utm_crs = f"EPSG:{(32600 if lat >= 0 else 32700) + utm_zone}"
+        area_m2 = gdf.to_crs(utm_crs).geometry.area.sum()
+        if not np.isfinite(area_m2) or area_m2 <= 0:
+            raise ConfigurationError("PRMS: catchment area must be finite and positive; check the shapefile")
+        props = {'lat': lat, 'lon': lon, 'area_km2': area_m2 / 1e6, 'slope': 5.0, 'aspect': 180.0}
+        dem_elev = None
 
         # DEM-derived elevation / slope / aspect (mean over the catchment).
         try:
@@ -425,7 +421,7 @@ class PRMSPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
                 if nd is not None:
                     m &= z != nd
                 if m.any():
-                    props['elev'] = float(z[m].mean())
+                    dem_elev = float(z[m].mean())
                     if geo:
                         lat0 = np.radians((bnds.bottom + bnds.top) / 2.0)
                         xm = abs(xres) * 111320.0 * max(np.cos(lat0), 0.1)
@@ -442,8 +438,11 @@ class PRMSPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
                         (np.degrees(np.arctan2(np.nanmean(np.sin(a)),
                                                np.nanmean(np.cos(a)))) + 360.0) % 360.0)
         except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"Could not read DEM attributes: {e}; using defaults", exc_info=True)
+            logger.warning(f"Could not read DEM attributes: {e}", exc_info=True)
 
+        if dem_elev is None:
+            logger.warning("PRMS: no usable DEM; using nominal slope 5 deg and aspect 180 deg")
+        props['elev'] = self._require_mean_elevation(gdf, dem_elev)
         return props
 
     def _get_dominant_classes(self) -> dict:

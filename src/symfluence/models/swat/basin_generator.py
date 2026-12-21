@@ -240,8 +240,8 @@ class SWATBasinGenerator:
         """
         wgn_path = self.pp.txtinout_dir / '000010001.wgn'
 
-        lat = props.get('lat', 51.0)
-        elev = props.get('elev', 1000.0)
+        lat = props['lat']
+        elev = props['elev']
 
         # Reasonable monthly climate normals for a mid-latitude mountain
         # catchment (e.g. Canadian Rockies ~51N).  These are placeholder
