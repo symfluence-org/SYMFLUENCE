@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- **Agent approvals could lose the human's verdict**: `agent/approvals.py` wrote its request and reply files
+  in place, so the MCP server could read a reply mid-write and deny the action at once with "No approval
+  within 300s". Both files (and the job records the TUI polls) are now written atomically. A reply that is
+  unreadable is retried for 2 s and then denied with a message that says so; only a JSON `true` approves; and a
+  reply that lands during the last polling interval counts.
+
+---
+
 ## [0.10.2] - 2026-12-18
 
 ### Fixed

@@ -482,7 +482,8 @@ The project has several GitHub Actions workflows:
      - 20-120 min
      - Nightly, on demand, and pushes to main/develop that touch
        install-relevant paths (dependency manifests, ``scripts/``, ``npm/``,
-       build instructions/patches, the CLI install services)
+       build instructions/patches, the CLI install services). The macOS legs of
+       install-methods.yml run nightly and on demand only.
    * - docs.yml
      - ~5 min
      - PRs and pushes that touch ``docs/``, ``src/`` or dependency files
