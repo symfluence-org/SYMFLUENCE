@@ -25,7 +25,6 @@ const BMI_LIBRARIES = new Set([
   'libtopmodelbmi.dylib', 'libtopmodelbmi.so',
   'liblasambmi.dylib', 'liblasambmi.so',
   'libiso_c_bmi.dylib', 'libiso_c_bmi.so',
-  'libwmfire.dylib', 'libwmfire.so',
   'libsumma.dylib', 'libsumma.so',
 ]);
 

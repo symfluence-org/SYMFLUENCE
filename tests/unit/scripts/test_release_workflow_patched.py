@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2024-2026 SYMFLUENCE Team <dev@symfluence.org>
 
-"""The release workflow must build RHESSys the way the paper does.
+"""Guard the `--patched` RHESSys contract across `--paper-repro` and releases.
 
 `--paper-repro` forces `--patched` on purpose. argument_parser.py says why:
 
@@ -9,12 +9,12 @@
     SYMFLUENCE subsurface-GW physics, and an unpatched binary silently caps
     its calibration (KGE ~0.15 vs 0.85).
 
-The release job builds the same tool through a separate RELEASE_EXTRAS loop,
-which did not pass the flag. Released and npm-installed RHESSys was therefore
-not the paper's binary, and nothing failed to say so — a reproduction run would
-simply score ~0.15 and look like a bad calibration.
-
-These tests tie the two paths together so they cannot drift apart again.
+For licensing compliance (upstream RHESSys/RHESSys carries no formal
+open-source license file), RHESSys is intentionally excluded from precompiled
+release tarballs and built from source via `symfluence binary install rhessys
+--patched` (or `--paper-repro`). If RHESSys is ever re-added to RELEASE_EXTRAS
+after upstream adopts an open-source license, the workflow guard below still
+ensures it is built with `--patched`.
 """
 from __future__ import annotations
 
@@ -74,10 +74,12 @@ def test_the_install_invocation_actually_passes_the_flags(workflow_text):
     )
 
 
-def test_patched_tools_are_actually_released(workflow_text):
-    """A patched build nobody ships helps no one."""
+def test_unlicensed_patched_tools_excluded_from_prebuilt_release(workflow_text):
+    """RHESSys is source-build-only until upstream adopts an open-source license."""
     extras = re.search(r'RELEASE_EXTRAS="([^"]*)"', workflow_text)
     assert extras, "RELEASE_EXTRAS assignment not found"
     released = set(extras.group(1).split())
-    missing = MUST_BE_PATCHED - released
-    assert not missing, f"must-be-patched tools absent from RELEASE_EXTRAS: {missing}"
+    assert "rhessys" not in released, (
+        "rhessys must remain excluded from RELEASE_EXTRAS until upstream "
+        "RHESSys/RHESSys adopts a formal open-source license"
+    )

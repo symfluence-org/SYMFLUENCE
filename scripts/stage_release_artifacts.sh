@@ -59,6 +59,10 @@ fi
 # Resolved before the script cd's into the staging dir, so sibling scripts stay
 # reachable regardless of how this one was invoked.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# shellcheck source=stage_licenses.sh
+source "$SCRIPT_DIR/stage_licenses.sh"
 
 # Portable realpath fallback (realpath not available on all systems)
 _realpath() {
@@ -93,8 +97,18 @@ mkdir -p bin lib share LICENSES
 print_info "Created staging structure:"
 tree -L 1 . 2>/dev/null || ls -la
 
-# Counter for staged files
+# Counter for staged files and list of staged tool names (for license gate)
 STAGED_COUNT=0
+STAGED_TOOLS=()
+
+_record_staged_tool() {
+    local tool="$1"
+    local existing
+    for existing in "${STAGED_TOOLS[@]+"${STAGED_TOOLS[@]}"}"; do
+        [ "$existing" = "$tool" ] && return 0
+    done
+    STAGED_TOOLS+=("$tool")
+}
 
 # Helper function to stage a binary
 stage_binary() {
@@ -107,6 +121,7 @@ stage_binary() {
         chmod +x "bin/$dest_name"
         print_success "Staged $tool_name → bin/$dest_name"
         STAGED_COUNT=$((STAGED_COUNT + 1))
+        _record_staged_tool "$tool_name"
         return 0
     else
         print_warning "Not found: $src"
@@ -124,27 +139,24 @@ stage_library() {
         cp "$src" "lib/$dest_name"
         chmod +x "lib/$dest_name"
         print_success "Staged library $tool_name → lib/$dest_name"
+        _record_staged_tool "$tool_name"
         return 0
     else
         return 1
     fi
 }
 
-# Helper function to stage a license
+# Helper function to stage all license/copyright/notice/disclaimer files for a tool
 stage_license() {
     local src_dir="$1"
     local tool_name="$2"
 
-    for license_file in LICENSE LICENSE.txt LICENSE.md COPYING; do
-        if [ -f "$src_dir/$license_file" ]; then
-            cp "$src_dir/$license_file" "LICENSES/LICENSE-$tool_name"
-            print_success "Staged license for $tool_name"
-            return 0
-        fi
-    done
-
-    print_warning "No license found for $tool_name in $src_dir"
-    return 0  # Don't fail the build for missing licenses
+    if stage_tool_licenses "$src_dir" "$tool_name" "LICENSES"; then
+        print_success "Staged license(s) for $tool_name → LICENSES/$tool_name/"
+    else
+        print_warning "No license found for $tool_name in $src_dir"
+    fi
+    return 0
 }
 
 # ============================================================================
@@ -196,6 +208,7 @@ if [ -d "$SUMMA_DIR" ]; then
                     ;;
             esac
         done
+        stage_license "$INSTALLS_DIR/sundials" "SUNDIALS"
     else
         print_warning "SUNDIALS lib directory not found at $SUNDIALS_LIB"
     fi
@@ -338,43 +351,11 @@ else
 fi
 
 # ============================================================================
-# Stage WMFire
+# WMFire & RHESSys — intentionally NOT staged in precompiled releases
 # ============================================================================
-print_info "Staging WMFire..."
-
-WMFIRE_DIR="$INSTALLS_DIR/wmfire"
-if [ -d "$WMFIRE_DIR" ]; then
-    # WMFire is a shared library — stage to lib/ so @rpath resolution works
-    if [ "$(uname)" = "Darwin" ] && [ -f "$WMFIRE_DIR/lib/libwmfire.dylib" ]; then
-        stage_library "$WMFIRE_DIR/lib/libwmfire.dylib" "libwmfire.dylib" "WMFire"
-    elif [ -f "$WMFIRE_DIR/lib/libwmfire.dll" ]; then
-        stage_library "$WMFIRE_DIR/lib/libwmfire.dll" "libwmfire.dll" "WMFire"
-    elif [ -f "$WMFIRE_DIR/lib/libwmfire.so" ]; then
-        stage_library "$WMFIRE_DIR/lib/libwmfire.so" "libwmfire.so" "WMFire"
-    else
-        print_warning "WMFire binary not found (may not be built yet)"
-    fi
-    stage_license "$WMFIRE_DIR" "WMFire"
-else
-    print_warning "WMFire not installed"
-fi
-
-# ============================================================================
-# Stage RHESSys
-# ============================================================================
-print_info "Staging RHESSys..."
-
-RHESSYS_DIR="$INSTALLS_DIR/rhessys"
-if [ -d "$RHESSYS_DIR" ]; then
-    if [ -f "$RHESSYS_DIR/bin/rhessys" ]; then
-        stage_binary "$RHESSYS_DIR/bin/rhessys" "rhessys" "RHESSys"
-    else
-        print_warning "RHESSys binary not found (may not be built yet)"
-    fi
-    stage_license "$RHESSYS_DIR" "RHESSys"
-else
-    print_warning "RHESSys not installed"
-fi
+# Upstream RHESSys/RHESSys has no formal open-source license file; users build
+# them locally from source (`symfluence binary install rhessys --patched` /
+# `symfluence binary install wmfire`). See THIRD_PARTY_LICENSES.md.
 
 # ============================================================================
 # Stage NoahMP (noah-owp-modular)
@@ -471,23 +452,12 @@ else
 fi
 
 # ============================================================================
-# Stage WRF-Hydro
+# WRF-Hydro — intentionally NOT staged in precompiled releases
 # ============================================================================
-print_info "Staging WRF-Hydro..."
-
-WRFHYDRO_DIR="$INSTALLS_DIR/wrfhydro"
-if [ -d "$WRFHYDRO_DIR" ]; then
-    if stage_binary "$WRFHYDRO_DIR/bin/wrf_hydro.exe" "wrfhydro" "WRF-Hydro"; then
-        :
-    elif stage_binary "$WRFHYDRO_DIR/bin/wrfhydro" "wrfhydro" "WRF-Hydro"; then
-        :
-    else
-        print_warning "WRF-Hydro binary not found"
-    fi
-    stage_license "$WRFHYDRO_DIR" "WRF-Hydro"
-else
-    print_warning "WRF-Hydro not installed"
-fi
+# UCAR's WRF-Hydro license contains a non-commercial ("no fee") restriction
+# incompatible with redistributing inside a GPL-3.0-compatible archive. Users
+# build locally from source via `symfluence binary install wrfhydro`.
+# See THIRD_PARTY_LICENSES.md.
 
 # ============================================================================
 # Stage WATFLOOD
@@ -773,6 +743,7 @@ if [ "$OS_BUNDLE" = "Darwin" ]; then
                     # Resolve symlinks to copy the actual file
                     cp -L "$dep" "lib/$dep_basename"
                     chmod +x "lib/$dep_basename"
+                    stage_system_lib_license "$dep" "LICENSES"
                     BUNDLE_CHANGED=1
                     print_success "Bundled $dep_basename (from $dep)"
                 else
@@ -794,6 +765,7 @@ if [ "$OS_BUNDLE" = "Darwin" ]; then
                 if [ -n "$found" ]; then
                     cp -L "$found" "lib/$rdep_name"
                     chmod +x "lib/$rdep_name"
+                    stage_system_lib_license "$found" "LICENSES"
                     BUNDLE_CHANGED=1
                     print_success "Bundled $rdep_name (from $found, resolved @rpath ref)"
                 fi
@@ -847,6 +819,7 @@ elif [ "$OS_BUNDLE" = "Linux" ]; then
 
                     cp -L "$dep" "lib/$dep_basename"
                     chmod +x "lib/$dep_basename"
+                    stage_system_lib_license "$dep" "LICENSES"
                     BUNDLE_CHANGED=1
                     print_success "Bundled $dep_basename (from $dep)"
                 done < <(ldd "$elf" 2>/dev/null | awk '/=>/ && $3 ~ /^\// {print $3}')
@@ -949,6 +922,7 @@ elif printf '%s' "$OS_BUNDLE" | grep -qiE 'mingw|msys|cygwin'; then
                 esac
                 cp -L "$dep_unix" "bin/$dep_base"
                 chmod +x "bin/$dep_base"
+                stage_system_lib_license "$dep_unix" "LICENSES"
                 print_success "Bundled $dep_base"
             done < <("$_ntldd" -R "$exe" 2>/dev/null | tr -d '\r' \
                 | sed -n 's/^[[:space:]]*\([^ ][^ ]*\) => \(.*\)$/\1|\2/p' \
@@ -961,6 +935,8 @@ elif printf '%s' "$OS_BUNDLE" | grep -qiE 'mingw|msys|cygwin'; then
     else
         print_warning "ntldd not found — Windows DLLs not bundled (binaries may not relocate)"
     fi
+
+    write_windows_netcdf_modification_notice "$STAGE_DIR" "LICENSES"
 
     # Hard gate: prove every packaged PE image can resolve all of its imports.
     # A missing DLL does not fail loudly on Windows — the loader aborts with
@@ -1126,17 +1102,20 @@ This archive contains compiled binaries for:
 - **PRMS**: Precipitation-Runoff Modeling System
 - **mHM**: mesoscale Hydrologic Model
 - **CRHM**: Cold Regions Hydrological Model
-- **WRF-Hydro**: Weather Research and Forecasting Hydrological model
 - **WATFLOOD**: Waterloo Flood forecasting model
 - **MODFLOW**: USGS Modular Groundwater Flow Model (mf6)
 - **ParFlow**: Parallel subsurface flow model
 - **PIHM**: Penn State Integrated Hydrologic Model
 - **GSFLOW**: Coupled Groundwater and Surface-water Flow model
 - **CLM**: Community Land Model
-- **RHESSys**: Regional Hydro-Ecologic Simulation System
-- **WMFire**: Wildfire Module (shared library)
+- **NoahMP**: NOAA-OWP Modular Land Surface Model
 
 Not all models build on all platforms. Check the staging summary for availability.
+
+Source-build-only models (excluded from precompiled archives for licensing
+compliance; install locally with `symfluence binary install <tool>`):
+- **RHESSys** / **WMFire** (`symfluence binary install rhessys --patched`)
+- **WRF-Hydro** (`symfluence binary install wrfhydro`)
 
 ## Installation
 
@@ -1164,7 +1143,7 @@ npm install -g symfluence
 See `toolchain.json` for build details.
 
 ### Linux
-- glibc ≥ 2.39
+- glibc ≥ 2.31
 - NetCDF ≥ 4.8
 - HDF5 ≥ 1.10
 
@@ -1180,9 +1159,17 @@ Build metadata is available in `toolchain.json`:
 - Library versions
 - Build timestamp
 
-## Licenses
+## Licenses & Corresponding Source
 
-See `LICENSES/` directory for individual tool licenses.
+This archive is an **aggregate** (GPLv3 §5) of independent open-source and
+public-domain scientific tools and runtime libraries, each governed by its own
+upstream license:
+
+- See `THIRD_PARTY_LICENSES.md` for the complete license inventory, attributions,
+  and disclaimers.
+- See `LICENSES/` for verbatim license texts, `NOTICE` files, USGS disclaimers,
+  and bundled runtime library copyright notices (`LICENSES/system-libs/`).
+- See `SOURCE_OFFER.md` for our GPL/LGPL Corresponding Source offer.
 
 ## Support
 
@@ -1195,6 +1182,27 @@ See `LICENSES/` directory for individual tool licenses.
 EOF
 
 print_success "Created README.md"
+
+# Stage top-level compliance documents (aggregate license inventory & GPL/LGPL
+# Corresponding Source offer) alongside README.md inside the archive root.
+for _doc in THIRD_PARTY_LICENSES.md SOURCE_OFFER.md; do
+    if [ -f "$REPO_ROOT/$_doc" ]; then
+        cp "$REPO_ROOT/$_doc" "$STAGE_DIR/$_doc"
+        print_success "Staged $_doc"
+    else
+        print_error "Required compliance document not found: $REPO_ROOT/$_doc"
+        exit 1
+    fi
+done
+
+# Hard license compliance gate: every staged tool must have at least one
+# non-empty license/notice file under LICENSES/<tool>/, and both compliance
+# docs must be present in the staged archive.
+verify_license_compliance "LICENSES" "$STAGE_DIR" "${STAGED_TOOLS[@]+"${STAGED_TOOLS[@]}"}" || {
+    print_error "License compliance verification failed"
+    exit 1
+}
+print_success "License compliance gate passed (${#STAGED_TOOLS[@]} staged tool(s) verified)"
 
 # ============================================================================
 # Summary
