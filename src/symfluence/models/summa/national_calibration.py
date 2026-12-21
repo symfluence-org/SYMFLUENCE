@@ -16,7 +16,11 @@ range spans decades). Objective: the mean over the three regimes (glacier, sprin
 Round 2 (ADR 0017 next steps; `--param-set r2`): the soil and aquifer parameters take one value on Holocene-lava units
 (`lava` column of hrus.csv, `classes` command) and another elsewhere, so the spring-fed rivers are not traded against the
 direct-runoff ones; `--mb-weight` subtracts weight x RMSE (m w.e.) of the sub-model's annual glacier mass balance per ice
-cap against VÍ's (`mb_obs.json`); `--x0` starts from a previous round's best; `--timeout-h` fails a stalled evaluation.
+cap against VÍ's (`mb_obs.json`); `--x0` starts from a previous round's best; `--timeout-h` fails a stalled evaluation
+(time paused for a forecast cycle does not count).
+
+`calibrate` resumes from <sub_domain>/calib/history.jsonl, and only if the search is the same one: parameters, bounds,
+mass-balance weight, window and input files are recorded in calib/setup.json. Move calib/ away before a new round.
 
     # Mac (the 3-h CARRA archive is here): build the sub-model and its forcing, then copy it to the server
     python national_calibration.py build <fabric> <national_domain> <sub_domain> <gauge_costs.csv> <lamah_root> \\
@@ -32,6 +36,7 @@ cap against VÍ's (`mb_obs.json`); `--x0` starts from a previous round's best; `
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -205,7 +210,8 @@ def classes(a) -> int:
     h.to_csv(f, index=False)
     shutil.copy2(a.mb_json, sub / 'mb_obs.json')
     ice = h[h.run == 'ice']
-    caps = pd.Series([ice_cap(r.latitude, r.longitude) for r in ice.itertuples()]).value_counts(dropna=False)
+    names: list = [ice_cap(r.latitude, r.longitude) for r in ice.itertuples()]
+    caps = pd.Series(names).value_counts(dropna=False)
     info = dict(lava_min=a.lava_min, lava_hrus={r: int(h.lava[h.run == r].sum()) for r in RUNS},
                 lava_area_frac=round(float(h.area_km2[h.lava].sum() / h.area_km2.sum()), 3),
                 ice_hrus_by_cap={str(k): int(v) for k, v in caps.items()})
@@ -256,6 +262,8 @@ def write_params(sub: Path, x: np.ndarray, params=PARAMS) -> dict:
     """settings/SUMMA/<run>/trialParams.nc = the base file with each parameter set to its value: uniformly, or on
     the HRUs of its class (hrus.csv `lava`; the HRU order is the attributes' order)."""
     import xarray as xr
+    if len(x) != len(params):
+        raise ValidationError(f'{len(x)} values for {len(params)} parameters')
     vals = {p.key: p.value(u) for p, u in zip(params, x)}
     h = pd.read_csv(sub / 'settings' / 'SUMMA' / 'hrus.csv') if any(p.cls for p in params) else None
     for run in RUNS:
@@ -281,12 +289,14 @@ def write_params(sub: Path, x: np.ndarray, params=PARAMS) -> dict:
 
 class Pauser:
     """Stops this calibration's SUMMA processes (SIGSTOP) while a forecast cycle runs on the host and continues
-    them after (SIGCONT), so the live forecast keeps its timing."""
+    them after (SIGCONT), so the live forecast keeps its timing. `clock` stands still while they are stopped."""
 
     def __init__(self, marker: str, busy_pattern: str = r'landslikan_forecast\.(cli|summa_cycle)', every: float = 15):
         self.marker, self.busy, self.every = marker, busy_pattern, every
         self.stopped, self._halt = False, threading.Event()
-        self.paused_s = 0.0
+        self._paused_s, self._since = 0.0, None       # finished pauses; start of the current one
+        self._lock = threading.Lock()
+        self._held: set = set()                       # processes sent SIGSTOP in this pause
         self.t = threading.Thread(target=self._loop, daemon=True)
 
     def _pids(self, pattern: str) -> list:
@@ -294,27 +304,59 @@ class Pauser:
         return [int(p) for p in r.stdout.split() if int(p) != os.getpid()]
 
     def _signal(self, sig) -> None:
-        for p in self._pids(self.marker):
+        pids = set(self._pids(self.marker))
+        if sig == signal.SIGSTOP:
+            self._held |= pids
+        else:       # also those that no longer match: a child stopped between fork and exec has a new command line
+            pids |= self._held
+            self._held = set()
+        for p in pids:
             try:
                 os.kill(p, sig)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
 
+    @property
+    def paused_s(self) -> float:
+        """Seconds paused so far, the current pause included."""
+        with self._lock:
+            return self._paused_s + (time.monotonic() - self._since if self._since is not None else 0.0)
+
+    def clock(self) -> float:
+        """Seconds (from an arbitrary start) that pass only while the calibration may run."""
+        with self._lock:
+            return (time.monotonic() if self._since is None else self._since) - self._paused_s
+
+    def _resume(self) -> None:
+        self._signal(signal.SIGCONT)
+        with self._lock:
+            self.stopped = False
+            self._paused_s += time.monotonic() - self._since
+            self._since = None
+
+    def _check(self) -> None:
+        busy = bool(self._pids(self.busy))
+        if busy and not self.stopped:
+            with self._lock:
+                self.stopped, self._since = True, time.monotonic()
+            self._signal(signal.SIGSTOP)
+            logger.info('forecast cycle running: calibration paused')
+        elif not busy and self.stopped:
+            self._resume()
+            logger.info('calibration continued')
+        elif self.stopped:
+            self._signal(signal.SIGSTOP)      # blocks started after the pause
+
     def _loop(self) -> None:
-        t0 = None
+        failed = False
         while not self._halt.wait(self.every):
-            busy = bool(self._pids(self.busy))
-            if busy and not self.stopped:
-                self._signal(signal.SIGSTOP)
-                self.stopped, t0 = True, time.time()
-                logger.info('forecast cycle running: calibration paused')
-            elif not busy and self.stopped:
-                self._signal(signal.SIGCONT)
-                self.stopped = False
-                self.paused_s += time.time() - t0
-                logger.info('calibration continued')
-            elif self.stopped:
-                self._signal(signal.SIGSTOP)      # blocks started after the pause
+            try:
+                self._check()
+                failed = False
+            except OSError as e:              # e.g. no process to spare for pgrep; a dead thread never continues
+                if not failed:
+                    logger.warning('pause check failed: %s', e)
+                failed = True
 
     def __enter__(self):
         self.t.start()
@@ -324,7 +366,7 @@ class Pauser:
         self._halt.set()
         self.t.join()
         if self.stopped:
-            self._signal(signal.SIGCONT)
+            self._resume()
 
 
 def procs_split(h: pd.DataFrame, procs: int) -> dict:
@@ -411,9 +453,34 @@ class Setup:
     mb_weight: float = 0.0
 
 
+def mb_years(s: Setup) -> range:
+    """Water years of the mass-balance term: the window after the spin-up."""
+    return range(s.wy0 + s.spinup, s.wy1 + 1)
+
+
+def read_mb_obs(s: Setup) -> dict:
+    """VÍ's annual balances {cap: {year: ba}}; an error if none is for an ice cap of the sub-model and a scored
+    year, since every evaluation would then fail on a missing mass-balance term."""
+    f = s.sub / 'mb_obs.json'
+    if not f.exists():
+        raise ValidationError(f'--mb-weight {s.mb_weight} needs {f}: run the `classes` command first')
+    obs = json.loads(f.read_text())['ba']
+    h = pd.read_csv(s.sub / 'settings' / 'SUMMA' / 'hrus.csv')
+    caps = {c for r in h[h.run == 'ice'].itertuples() if (c := ice_cap(r.latitude, r.longitude))}
+    have = [(c, wy) for c in caps for wy in mb_years(s)
+            if (v := obs.get(c, {}).get(str(wy))) is not None and np.isfinite(v)]
+    if not have:
+        raise ValidationError(
+            f'--mb-weight {s.mb_weight}: {f} has no glacier mass balance to compare with. Sub-model ice caps: '
+            f'{sorted(caps) or "none"}; scored water years: {s.wy0 + s.spinup}-{s.wy1}; observed: '
+            f'{ {c: f"{min(v)}-{max(v)}" for c, v in obs.items() if v} }. Use --mb-weight 0 or fix the observations.')
+    return obs
+
+
 def evaluate(s: Setup, x: np.ndarray, tag: str, keep: bool = False) -> dict:
     """Run the sub-model with parameters x, route, score. Returns {score, regimes, seconds, scores (DataFrame)}."""
     t0 = time.time()
+    mb_obs = read_mb_obs(s) if s.mb_weight else {}
     vals = write_params(s.sub, x, s.params)
     h = pd.read_csv(s.sub / 'settings' / 'SUMMA' / 'hrus.csv')
     out = s.sub / 'simulations' / tag
@@ -424,7 +491,8 @@ def evaluate(s: Setup, x: np.ndarray, tag: str, keep: bool = False) -> dict:
         with Pauser(str(s.sub / 'settings' / 'SUMMA')) as pz:
             run = NR.run_both(s.sub, 'cal', f'{s.wy0 - 1}-10-01 03:00', f'{s.wy1}-10-01 00:00', forcing, out,
                               {r: 'init.nc' for r in RUNS}, procs_split(h, s.procs), exe=s.exe,
-                              niceness=s.niceness, merge=False, timeout_s=s.timeout_s)
+                              niceness=s.niceness, merge=False, timeout_s=s.timeout_s,
+                              clock=pz.clock)
         res['run'] = {r: {k: v for k, v in d.items() if k != 'restart'} for r, d in run.items()}
         res['paused_s'] = round(pz.paused_s)
         ro = pd.concat([NR.gru_runoff(out / r) for r in RUNS], axis=1)
@@ -439,10 +507,11 @@ def evaluate(s: Setup, x: np.ndarray, tag: str, keep: bool = False) -> dict:
         score_val, regimes = objective(sc)
         res['flow_score'] = score_val
         if s.mb_weight:
-            mb = glacier_mb(out / 'ice', pd.read_csv(s.sub / 'settings' / 'SUMMA' / 'hrus.csv'),
-                            range(s.wy0 + s.spinup, s.wy1 + 1))
-            rmse, mb = mb_penalty(mb, json.loads((s.sub / 'mb_obs.json').read_text())['ba'])
+            mb = glacier_mb(out / 'ice', h, mb_years(s))
+            rmse, mb = mb_penalty(mb, mb_obs)
             res['mb_rmse'], res['mb'] = rmse, mb.round(3).to_dict('records')
+            if not np.isfinite(rmse):
+                res['error'] = 'no simulated mass balance for the observed ice caps and years'
             score_val = score_val - s.mb_weight * rmse
         res['score'], res['regimes'] = score_val, regimes
         res['scores'] = sc
@@ -514,12 +583,101 @@ def _default(sub: Path, name: str) -> float:
     raise ConfigurationError(name)
 
 
+def search_setup(s: Setup) -> dict:
+    """What makes two evaluations comparable: parameters (in the order of x), objective and input files."""
+    st = s.sub / 'settings' / 'SUMMA'
+    files = [s.sub / 'gauges.csv', s.sub / 'obs.csv', st / 'hrus.csv']
+    files += [st / r / f for r in RUNS for f in ('trialParams_base.nc', 'init.nc')]
+    files += [s.sub / 'mb_obs.json'] if s.mb_weight else []
+    return dict(params=[dict(key=p.key, lo=p.lo, hi=p.hi, log=p.log, dim=p.dim) for p in s.params],
+                mb_weight=s.mb_weight, wy0=s.wy0, wy1=s.wy1, spinup=s.spinup,
+                inputs={str(f.relative_to(s.sub)): hashlib.sha256(f.read_bytes()).hexdigest() if f.exists() else None
+                        for f in files})
+
+
+def setup_differences(old: dict, new: dict) -> list:
+    """Differences between two `search_setup`s, in words."""
+    a, b = [p['key'] for p in old['params']], [p['key'] for p in new['params']]
+    out = []
+    if a != b:
+        out.append(f'parameters: the history has {len(a)}, this run {len(b)} (only in the history: '
+                   f'{[k for k in a if k not in b]}, only in this run: {[k for k in b if k not in a]})')
+    byk = {p['key']: p for p in old['params']}
+    out += [f'{p["key"]}: the history has {byk[p["key"]]}, this run {p}' for p in new['params']
+            if p['key'] in byk and byk[p['key']] != p]
+    out += [f'{k}: the history has {old.get(k)}, this run {new[k]}' for k in ('mb_weight', 'wy0', 'wy1', 'spinup')
+            if old.get(k) != new[k]]
+    oi, ni = old.get('inputs', {}), new['inputs']
+    out += [f'{f}: changed since the search began' for f in ni if f in oi and oi[f] != ni[f]]
+    return out
+
+
+def history_differences(hist: list, s: Setup) -> list:
+    """What the evaluations themselves say against continuing them with setup s (all there is to go by in a history
+    without setup.json): parameter keys, the values the bounds give, and the mass-balance term of the score."""
+    keys = [p.key for p in s.params]
+    for e in hist:
+        at = f'evaluation {e.get("it", "?")}'
+        k = e.get('param_set') or list(e.get('params', {})) or None
+        if len(e['x']) != len(keys) or (k is not None and k != keys):
+            return [f'parameters: {at} has {len(e["x"])}, this run {len(keys)} (only in the history: '
+                    f'{[q for q in k or [] if q not in keys]}, only in this run: '
+                    f'{[q for q in keys if k is not None and q not in k]})']
+        for p, u in zip(s.params, e['x']):
+            v = e.get('params', {}).get(p.key)
+            if v is not None and not np.isclose(v, p.value(u), rtol=1e-9, atol=0):
+                return [f'{p.key}: {at} has {v:.6g}, the bounds of this run give {p.value(u):.6g}']
+        rmse = e.get('mb_rmse')
+        if rmse is None and (e.get('error') or e['score'] <= FAIL_SCORE):
+            continue                                    # failed before that term: says nothing about the objective
+        if (rmse is not None) != bool(s.mb_weight):
+            return [f'mb_weight: {at} was scored {"with" if rmse is not None else "without"} the glacier '
+                    f'mass-balance term, this run has {s.mb_weight}']
+        if rmse and np.isfinite(rmse) and e['score'] > FAIL_SCORE and 'flow_score' in e:
+            if not np.isclose(e['flow_score'] - s.mb_weight * rmse, e['score'], rtol=0, atol=1e-9):
+                return [f'mb_weight: {at} was scored with {(e["flow_score"] - e["score"]) / rmse:.6g}, this run has '
+                        f'{s.mb_weight}']
+    return []
+
+
+def check_resume(s: Setup, hist: list, seed: int, x0: dict | None) -> None:
+    """Refuse to continue a history made with another setup, else record this one in calib/setup.json. The seed and
+    x0 only choose where the search goes, not what a score means: a change is allowed, with a warning."""
+    f = s.sub / 'calib' / 'setup.json'
+    new = search_setup(s)
+    if hist:
+        old = json.loads(f.read_text()) if f.exists() else None
+        diff = (setup_differences(old, new) if old else []) or history_differences(hist, s)
+        if diff:
+            raise ValidationError(
+                f'{f.parent / "history.jsonl"} ({len(hist)} evaluations) is from a different search:\n  '
+                + '\n  '.join(diff) + f'\nTo start a new search, move {f.parent} away first (e.g. to calib_r1; an --x0 '
+                'file in it moves too). To continue the old one, use its options and input files.')
+        if old:
+            if x0 is not None and x0 != old.get('x0'):
+                logger.warning('--x0 differs from the one this search started from: ignored, it only sets evaluation 0')
+            if seed != old.get('seed'):
+                logger.warning('continuing with seed %s, the search began with %s', seed, old.get('seed'))
+            return
+        logger.warning('%s has no setup.json: parameters and objective agree as far as its entries show, but not '
+                       'checked: window (this run: WY%d-%d, %d spin-up), input files, x0. Recording the present setup.',
+                       f.parent, s.wy0, s.wy1, s.spinup)
+        new['note'] = f'recorded at evaluation {len(hist)}; window, inputs, seed and x0 before that are not known'
+    tmp = f.with_suffix('.tmp')
+    tmp.write_text(json.dumps(dict(new, seed=seed, x0=x0), indent=1, default=float))
+    tmp.rename(f)
+
+
 def calibrate(s: Setup, n_iter: int, seed: int = 1, x0: dict | None = None) -> dict:
-    """Sequential DDS from the prior (or x0); resumes from <sub>/calib/history.jsonl."""
+    """Sequential DDS from the prior (or x0); resumes from <sub>/calib/history.jsonl if that is the same search
+    (`check_resume`; n_iter may change)."""
+    if s.mb_weight:
+        read_mb_obs(s)
     cal = s.sub / 'calib'
     cal.mkdir(exist_ok=True)
     hist_f = cal / 'history.jsonl'
     hist = [json.loads(x) for x in hist_f.read_text().splitlines()] if hist_f.exists() else []
+    check_resume(s, hist, seed, x0)
     rng = np.random.default_rng([seed, len(hist)])    # a resumed search continues with a fresh stream
     best = max(hist, key=lambda e: e['score']) if hist else None
     for it in range(len(hist), n_iter):

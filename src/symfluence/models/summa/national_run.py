@@ -19,10 +19,12 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import pandas as pd
@@ -52,12 +54,62 @@ def blocks(hrus: pd.DataFrame, run: str, n: int) -> list:
     return [(int(s) + 1, int(e - s)) for s, e in zip(starts, ends) if e > s]
 
 
+def _descendants(pid: int) -> list:
+    """Process ids of the children of pid, their children, and so on."""
+    r = subprocess.run(['pgrep', '-P', str(pid)], capture_output=True, text=True)
+    kids = [int(p) for p in r.stdout.split()]
+    return kids + [q for k in kids for q in _descendants(k)]
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """SIGKILL proc and its descendants (`nice` execs SUMMA, so that is one process, but `exe` may be a wrapper
+    script). SIGKILL also ends processes stopped with SIGSTOP."""
+    if proc.poll() is not None:
+        return
+    try:
+        kids = _descendants(proc.pid)
+    except OSError:                     # no pgrep, or no process to spare for it
+        kids = []
+    proc.kill()
+    for p in kids:
+        try:
+            os.kill(p, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    proc.wait()
+
+
+def _run_limited(cmd: list, timeout_s: float | None, clock: Callable[[], float], poll_s: float = 5.0,
+                 **popen) -> int | None:
+    """Run cmd; its exit code, or None if it was killed after running for timeout_s seconds of `clock`."""
+    proc = subprocess.Popen(cmd, **popen)
+    try:
+        if timeout_s is None:
+            return proc.wait()
+        t0 = clock()
+        while True:
+            left = timeout_s - (clock() - t0)
+            if left <= 0:
+                if proc.poll() is None:
+                    _kill_tree(proc)
+                    return None
+                return proc.returncode
+            try:
+                return proc.wait(timeout=min(left, poll_s))
+            except subprocess.TimeoutExpired:       # look at the clock again: it may have stood still
+                pass
+    except BaseException:
+        _kill_tree(proc)
+        raise
+
+
 def run_chunk(domain: Path, run: str, tag: str, start: str, end: str, forcing: list, out: Path, init: str,
-              procs: int, exe: Path = EXE, niceness: int = 0, restart: str = 'e', timeout_s: float | None = None
-              ) -> list:
+              procs: int, exe: Path = EXE, niceness: int = 0, restart: str = 'e', timeout_s: float | None = None,
+              clock: Callable[[], float] = time.monotonic) -> list:
     """Run every GRU block of one run over [start, end] (SUMMA time strings, 3-h period ends) from `init`,
     writing restarts at SUMMA's -r frequency `restart` (e: the end; d: every day, for a state inside the run).
-    `timeout_s`: kill a block running longer (a GRU can stall at 100 % CPU without advancing, ADR 0017) and fail."""
+    `timeout_s`: kill a block running longer (a GRU can stall at 100 % CPU without advancing, ADR 0017) and fail;
+    measured on `clock` (seconds), which a caller that pauses the blocks stops meanwhile."""
     hrus = pd.read_csv(domain / 'settings' / 'SUMMA' / 'hrus.csv')
     flist = domain / 'settings' / 'SUMMA' / run / f'forcing_{tag}.txt'
     flist.write_text(''.join(f'{f}\n' for f in forcing))
@@ -74,10 +126,9 @@ def run_chunk(domain: Path, run: str, tag: str, start: str, end: str, forcing: l
         # trialParams.nc ("netcdf-file_open")
         env = dict(os.environ, HDF5_USE_FILE_LOCKING='FALSE')
         with open(log, 'w') as f:
-            try:
-                rc = subprocess.run(nice + [str(exe), '-g', str(s), str(c), '-r', restart, '-m', str(fm)], stdout=f,
-                                    stderr=subprocess.STDOUT, cwd=out, env=env, timeout=timeout_s).returncode
-            except subprocess.TimeoutExpired:
+            rc = _run_limited(nice + [str(exe), '-g', str(s), str(c), '-r', restart, '-m', str(fm)], timeout_s,
+                              clock, stdout=f, stderr=subprocess.STDOUT, cwd=out, env=env)
+            if rc is None:
                 f.write(f'\nKILLED: block ran longer than {timeout_s:.0f} s\n')
                 rc = -9
         return s, c, rc, time.time() - t, log
@@ -144,13 +195,13 @@ def route(fabric_dir: Path, runoff: pd.DataFrame, dt: float = 3600.0, enable_gro
 
 def run_both(domain: Path, tag: str, start: str, end: str, forcing: dict, out: Path, init: dict, procs: dict,
              exe: Path = EXE, niceness: int = 0, restart: str = 'e', merge: bool = True,
-             timeout_s: float | None = None) -> dict:
+             timeout_s: float | None = None, clock: Callable[[], float] = time.monotonic) -> dict:
     """Run the ice and land runs side by side over [start, end] and merge each run's block restarts into
     settings/SUMMA/<run>/restart_<run>_<tag>.nc; returns {run: {wall_s, slowest_s, blocks, restart}}."""
     def one(run):
         t = time.time()
         res = run_chunk(domain, run, tag, start, end, forcing[run], out / run, init[run], procs[run], exe=exe,
-                        niceness=niceness, restart=restart, timeout_s=timeout_s)
+                        niceness=niceness, restart=restart, timeout_s=timeout_s, clock=clock)
         name = merge_restarts(out / run, domain / 'settings' / 'SUMMA' / run, f'{run}_{tag}') if merge else None
         return run, dict(wall_s=round(time.time() - t), slowest_s=round(max(r[3] for r in res)), blocks=len(res),
                          restart=name)

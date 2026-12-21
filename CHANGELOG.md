@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- **National SUMMA calibration (ADR 0017)**: `national_calibration.py calibrate` no longer resumes a history made with
+  other parameters, bounds, mass-balance weight, window or input files (it returned the old best or compared scores of
+  different objectives); it stops with an error naming the differences. `--timeout-h` no longer counts time in which
+  SUMMA is stopped for a forecast cycle, and leaves no child process running. `--mb-weight` without overlapping
+  glacier mass-balance observations is an error instead of failing every evaluation.
+
+---
+
 ## [0.10.2] - 2026-12-18
 
 ### Fixed
