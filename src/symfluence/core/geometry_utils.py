@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 from typing import Optional, Tuple, Union
 
+import pandas as pd
 from pyproj.exceptions import CRSError
 from shapely.errors import GEOSException
 from shapely.geometry import GeometryCollection, MultiPolygon, Polygon
@@ -254,6 +255,18 @@ def feature_lengths_m(gdf: 'gpd.GeoDataFrame') -> 'gpd.GeoSeries':
     if gdf.crs.is_projected:
         return gdf.geometry.length
     return gdf.to_crs(gdf.estimate_utm_crs()).geometry.length
+
+
+def mean_elevation_attribute(gdf: 'gpd.GeoDataFrame') -> Optional[float]:
+    """Area-weighted mean of the ``elev_mean`` column, or None if it has no values."""
+    if 'elev_mean' not in gdf.columns:
+        return None
+    elevs = pd.to_numeric(gdf['elev_mean'], errors='coerce')
+    weights = gdf.to_crs(gdf.estimate_utm_crs()).geometry.area
+    valid = elevs.notna()
+    if not valid.any():
+        return None
+    return float((elevs[valid] * weights[valid]).sum() / weights[valid].sum())
 
 
 def calculate_feature_centroids(
