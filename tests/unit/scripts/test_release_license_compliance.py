@@ -18,9 +18,11 @@ and the `symfluence` npm package:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -86,8 +88,29 @@ def test_stage_script_wires_license_compliance_gates() -> None:
     assert "SOURCE_OFFER.md" in text
 
 
-@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+def _find_posix_bash() -> str | None:
+    """Find a real bash executable (avoid Windows' System32/bash.exe WSL stub)."""
+    if sys.platform == "win32":
+        for cand in (
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\msys64\usr\bin\bash.exe",
+        ):
+            if os.path.isfile(cand):
+                return cand
+        found = shutil.which("bash")
+        if found and "system32" not in found.lower():
+            return found
+        return None
+    return shutil.which("bash")
+
+
+_BASH = _find_posix_bash()
+
+
+@pytest.mark.skipif(_BASH is None, reason="POSIX bash not available")
 def test_stage_licenses_captures_case_insensitive_notices_and_gates(tmp_path: Path) -> None:
+    assert _BASH is not None
     installs = tmp_path / "installs"
     stage_dir = tmp_path / "stage"
     licenses = stage_dir / "LICENSES"
@@ -129,16 +152,16 @@ def test_stage_licenses_captures_case_insensitive_notices_and_gates(tmp_path: Pa
 
     cmd = f"""
 set -euo pipefail
-source "{LICENSE_HELPERS}"
-stage_tool_licenses "{taudem}" "TauDEM" "{licenses}"
-stage_tool_licenses "{crhm}" "CRHM" "{licenses}"
-stage_tool_licenses "{modflow}" "MODFLOW" "{licenses}"
-stage_tool_licenses "{prms}" "PRMS" "{licenses}"
-stage_tool_licenses "{installs}/hype_empty" "HYPE" "{licenses}"
-NETCDF_VERSION=4.10.1 write_windows_netcdf_modification_notice "{stage_dir}" "{licenses}"
-verify_license_compliance "{licenses}" "{stage_dir}" TauDEM CRHM MODFLOW PRMS HYPE
+source "{LICENSE_HELPERS.as_posix()}"
+stage_tool_licenses "{taudem.as_posix()}" "TauDEM" "{licenses.as_posix()}"
+stage_tool_licenses "{crhm.as_posix()}" "CRHM" "{licenses.as_posix()}"
+stage_tool_licenses "{modflow.as_posix()}" "MODFLOW" "{licenses.as_posix()}"
+stage_tool_licenses "{prms.as_posix()}" "PRMS" "{licenses.as_posix()}"
+stage_tool_licenses "{(installs / 'hype_empty').as_posix()}" "HYPE" "{licenses.as_posix()}"
+NETCDF_VERSION=4.10.1 write_windows_netcdf_modification_notice "{stage_dir.as_posix()}" "{licenses.as_posix()}"
+verify_license_compliance "{licenses.as_posix()}" "{stage_dir.as_posix()}" TauDEM CRHM MODFLOW PRMS HYPE
 """
-    res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+    res = subprocess.run([_BASH, "-c", cmd], capture_output=True, text=True)
     assert res.returncode == 0, f"staging helper failed:\n{res.stdout}\n{res.stderr}"
 
     assert (licenses / "TauDEM" / "license.txt").is_file()
@@ -157,10 +180,10 @@ verify_license_compliance "{licenses}" "{stage_dir}" TauDEM CRHM MODFLOW PRMS HY
     # Hard gate MUST fail when a staged tool has no license
     fail_cmd = f"""
 set -u
-source "{LICENSE_HELPERS}"
-stage_tool_licenses "{unlicensed}" "UnlicensedTool" "{licenses}" || true
-verify_license_compliance "{licenses}" "{stage_dir}" TauDEM UnlicensedTool
+source "{LICENSE_HELPERS.as_posix()}"
+stage_tool_licenses "{unlicensed.as_posix()}" "UnlicensedTool" "{licenses.as_posix()}" || true
+verify_license_compliance "{licenses.as_posix()}" "{stage_dir.as_posix()}" TauDEM UnlicensedTool
 """
-    fail_res = subprocess.run(["bash", "-c", fail_cmd], capture_output=True, text=True)
+    fail_res = subprocess.run([_BASH, "-c", fail_cmd], capture_output=True, text=True)
     assert fail_res.returncode != 0
     assert "UnlicensedTool" in fail_res.stderr
