@@ -25,7 +25,7 @@ from typing import Dict, List, Optional
 import numpy as np
 import xarray as xr
 
-from symfluence.core.exceptions import FileOperationError
+from symfluence.core.exceptions import ConfigurationError, FileOperationError
 from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
 from symfluence.core.registries import R
 
@@ -132,6 +132,10 @@ class SWATPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             # Get simulation dates
             start_date, end_date = self._get_simulation_dates()
 
+            # Fail on unknown basin geometry here: the forcing generator treats
+            # any error as missing forcing and tries synthetic weather.
+            self._get_catchment_properties()
+
             # Generate forcing files from ERA5
             self.forcing_generator.generate_forcing_files(start_date, end_date)
 
@@ -177,68 +181,55 @@ class SWATPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         Returns:
             Dict with centroid lat/lon, area, elevation, mean slope, and the
             dominant land-use / soil-hydrologic-group / CN2 for the lumped HRU.
+
+        Raises:
+            ConfigurationError: if the area, location or mean elevation
+                cannot be determined.
         """
         if self._catch_props is not None:
             return self._catch_props
-        try:
-            import geopandas as gpd
-            catchment_path = self.get_catchment_path()
-            if catchment_path.exists():
-                gdf = gpd.read_file(catchment_path)
-                if gdf.crs is None:
-                    gdf = gdf.set_crs(epsg=4326)
+        gdf = self._read_catchment_polygons()
 
-                # Centroid in GEOGRAPHIC degrees. The shapefile is often in a
-                # projected CRS (e.g. EPSG:3057 metres); a centroid taken there
-                # yields lon/lat in metres -> an absurd UTM zone and wrong area.
-                if gdf.crs.is_geographic:
-                    cpt = gdf.to_crs(epsg=3857).geometry.centroid.to_crs(epsg=4326).iloc[0]
-                else:
-                    cpt = gdf.geometry.centroid.to_crs(epsg=4326).iloc[0]
-                lon, lat = cpt.x, cpt.y
+        # Centroid in GEOGRAPHIC degrees. The shapefile is often in a
+        # projected CRS (e.g. EPSG:3057 metres); a centroid taken there
+        # yields lon/lat in metres -> an absurd UTM zone and wrong area.
+        if gdf.crs.is_geographic:
+            cpt = gdf.to_crs(epsg=3857).geometry.centroid.to_crs(epsg=4326).iloc[0]
+        else:
+            cpt = gdf.geometry.centroid.to_crs(epsg=4326).iloc[0]
+        lon, lat = cpt.x, cpt.y
 
-                # Accurate area via the UTM zone derived from the degree centroid.
-                utm_zone = int((lon + 180) / 6) + 1
-                utm_crs = f"EPSG:{(32600 if lat >= 0 else 32700) + utm_zone}"
-                area_m2 = gdf.to_crs(utm_crs).geometry.area.sum()
+        # Accurate area via the UTM zone derived from the degree centroid.
+        utm_zone = int((lon + 180) / 6) + 1
+        utm_crs = f"EPSG:{(32600 if lat >= 0 else 32700) + utm_zone}"
+        area_m2 = gdf.to_crs(utm_crs).geometry.area.sum()
+        if not np.isfinite(area_m2) or area_m2 <= 0:
+            raise ConfigurationError("SWAT: catchment area must be finite and positive; check the shapefile")
 
-                elev = float(gdf.get('elev_mean', [1000])[0]) if 'elev_mean' in gdf.columns else None
-                if elev is None:
-                    elev = self._mean_dem_elev()
+        # The shapefile attribute comes first here, then the DEM.
+        elev = float(gdf['elev_mean'].iloc[0]) if 'elev_mean' in gdf.columns else None
+        if elev is None or not elev > -500.0:  # absent, NaN or a nodata value
+            elev = self._require_mean_elevation(gdf, self._mean_dem_elev())
 
-                cls = self._dominant_classes()
-                self._catch_props = {
-                    'lat': lat,
-                    'lon': lon,
-                    'area_m2': area_m2,
-                    'area_km2': area_m2 / 1e6,
-                    'elev': elev,
-                    'slope': self._mean_dem_slope(),
-                    'lulc': cls['lulc'],
-                    'hydgrp': cls['hydgrp'],
-                    'cn2': cls['cn2'],
-                }
-                return self._catch_props
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"Could not read catchment properties: {e}", exc_info=True)
-
-        return {
-            'lat': 65.0,
-            'lon': -19.0,
-            'area_m2': 1e8,
-            'area_km2': 100.0,
-            'elev': 500.0,
-            'slope': 0.05,
-            'lulc': 'RNGE',
-            'hydgrp': 'C',
-            'cn2': 78.0,
+        cls = self._dominant_classes()
+        self._catch_props = {
+            'lat': lat,
+            'lon': lon,
+            'area_m2': area_m2,
+            'area_km2': area_m2 / 1e6,
+            'elev': elev,
+            'slope': self._mean_dem_slope(),
+            'lulc': cls['lulc'],
+            'hydgrp': cls['hydgrp'],
+            'cn2': cls['cn2'],
         }
+        return self._catch_props
 
-    def _mean_dem_elev(self) -> float:
-        """Mean catchment elevation from the model-ready DEM (fallback 500 m)."""
+    def _mean_dem_elev(self) -> Optional[float]:
+        """Mean elevation (m) of the domain DEM, or None without a usable one."""
         try:
             import rasterio
-            dd = self.project_dir / 'attributes' / 'elevation' / 'dem'
+            dd = self.project_attributes_dir / 'elevation' / 'dem'
             dems = sorted(dd.glob('*_elv.tif')) if dd.exists() else []
             if dems:
                 with rasterio.open(dems[0]) as src:
@@ -251,7 +242,7 @@ class SWATPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
                     return float(a[m].mean())
         except Exception as e:  # noqa: BLE001 — model execution resilience
             logger.warning(f"Could not read DEM elevation: {e}", exc_info=True)
-        return 500.0
+        return None
 
     def _mean_dem_slope(self) -> float:
         """Mean catchment slope (m/m) from the DEM (fallback 0.05)."""

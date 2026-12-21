@@ -23,13 +23,15 @@ import pandas as pd
 import xarray as xr
 
 from symfluence.core.constants import ModelDefaults, UnitConversion
-from symfluence.core.exceptions import ModelExecutionError, symfluence_error_handler
+from symfluence.core.exceptions import ConfigurationError, ModelExecutionError, symfluence_error_handler
 from symfluence.core.mixins import ShapefileAccessMixin
 from symfluence.core.modeling.mixins import ModelComponentMixin, ObservationLoaderMixin
 from symfluence.core.modeling.utilities.periods import to_pydatetime
 from symfluence.core.path_resolver import PathResolverMixin
 
 if TYPE_CHECKING:
+    import geopandas as gpd
+
     from symfluence.core.config.models import SymfluenceConfig
 
 
@@ -255,6 +257,7 @@ class BaseModelPreProcessor(ABC, ModelComponentMixin, PathResolverMixin, Shapefi
         from symfluence.core.geometry_utils import (
             calculate_catchment_area_km2,
             calculate_catchment_centroid,
+            mean_elevation_attribute,
         )
 
         catchment_path = self.get_catchment_path()
@@ -273,15 +276,69 @@ class BaseModelPreProcessor(ABC, ModelComponentMixin, PathResolverMixin, Shapefi
         lon, lat = calculate_catchment_centroid(gdf, self.logger)
         area_m2 = calculate_catchment_area_km2(gdf, self.logger) * 1e6
 
-        elev: Optional[float] = None
-        if 'elev_mean' in gdf.columns:
-            elevs = pd.to_numeric(gdf['elev_mean'], errors='coerce')
-            weights = gdf.to_crs(gdf.estimate_utm_crs()).geometry.area
-            valid = elevs.notna()
-            if valid.any():
-                elev = float((elevs[valid] * weights[valid]).sum() / weights[valid].sum())
+        return {'lat': float(lat), 'lon': float(lon), 'area_m2': float(area_m2),
+                'elev': mean_elevation_attribute(gdf)}
 
-        return {'lat': float(lat), 'lon': float(lon), 'area_m2': float(area_m2), 'elev': elev}
+    def _read_catchment_polygons(self) -> 'gpd.GeoDataFrame':
+        """Read this run's catchment polygons, or raise; never a placeholder basin.
+
+        Uses the canonical path (:meth:`get_catchment_path`), then any existing
+        catchment or river-basin outline of this domain. Features without
+        geometry are dropped. A file without a CRS is read as EPSG:4326, as
+        elsewhere, but only if its coordinates can be degrees.
+
+        Raises:
+            ConfigurationError: if there is no readable, georeferenced polygon.
+        """
+        import geopandas as gpd
+
+        path: Optional[Path] = self.get_catchment_path()
+        if path is None or not path.exists():
+            canonical, path = path, self._find_basin_shapefile()
+            if path is None:
+                raise ConfigurationError(
+                    f"{self.MODEL_NAME}: catchment shapefile not found ({canonical}), so the basin "
+                    "area and location are unknown. Run define_domain and discretize_domain first, "
+                    "or set CATCHMENT_PATH/CATCHMENT_SHP_NAME.")
+            self.logger.warning(f"{self.MODEL_NAME}: {canonical} not found; using basin geometry from {path}")
+        try:
+            gdf = gpd.read_file(path)
+        except (OSError, RuntimeError, ValueError) as e:
+            raise ConfigurationError(
+                f"{self.MODEL_NAME}: catchment shapefile {path} could not be read ({e}). "
+                "Re-run discretize_domain to regenerate it.") from e
+
+        geometry = gdf.geometry if 'geometry' in gdf.columns else None
+        if geometry is not None:
+            gdf = gdf[geometry.notna() & ~geometry.is_empty].reset_index(drop=True)
+        if geometry is None or gdf.empty:
+            raise ConfigurationError(
+                f"{self.MODEL_NAME}: catchment shapefile {path} has no geometry. "
+                "Re-run discretize_domain to regenerate it.")
+        if gdf.crs is None:
+            minx, miny, maxx, maxy = gdf.total_bounds
+            if minx < -180 or maxx > 180 or miny < -90 or maxy > 90:
+                raise ConfigurationError(
+                    f"{self.MODEL_NAME}: catchment shapefile {path} has no CRS (.prj) and its "
+                    "coordinates are not degrees, so the basin cannot be located. Assign its CRS.")
+            self.logger.warning(f"Catchment CRS not defined in {path}; assuming EPSG:4326")
+            gdf = gdf.set_crs(epsg=4326)
+        return gdf
+
+    def _require_mean_elevation(self, gdf: 'gpd.GeoDataFrame', dem_elev: Optional[float]) -> float:
+        """Mean basin elevation (m): *dem_elev*, else ``elev_mean`` of *gdf*, else raise."""
+        from symfluence.core.geometry_utils import mean_elevation_attribute
+
+        if dem_elev is not None:
+            return dem_elev
+        elev = mean_elevation_attribute(gdf)
+        if elev is None or elev < -500.0:  # below any land surface: a nodata value
+            raise ConfigurationError(
+                f"{self.MODEL_NAME}: mean basin elevation is unknown: no usable *_elv.tif DEM in "
+                f"{self.project_attributes_dir / 'elevation' / 'dem'} and no usable elev_mean in the "
+                "catchment shapefile. Run attribute acquisition or discretize_domain.")
+        self.logger.info(f"{self.MODEL_NAME}: no DEM; mean elevation {elev:.1f} m from elev_mean")
+        return elev
 
     def get_river_network_path(self) -> Path:
         """

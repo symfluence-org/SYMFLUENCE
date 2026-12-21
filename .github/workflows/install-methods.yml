@@ -3,7 +3,8 @@ name: Install Methods
 # Review item 16: build SYMFLUENCE via each documented install method in a clean
 # environment and smoke-test it (`symfluence --version` + `import symfluence`).
 # Tiered (not on PRs): nightly, on demand, and after merges to develop/main that
-# touch install-relevant paths (see on.push.paths).
+# touch install-relevant paths (see on.push.paths). macOS runs nightly and on
+# demand only (see the matrix).
 #
 # Methods proven to work in CI gate the matrix; methods that still hit the §8
 # install gaps (G1–G7) are marked experimental (continue-on-error) so the grid
@@ -48,26 +49,23 @@ jobs:
     name: ${{ matrix.method }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    continue-on-error: ${{ matrix.experimental }}
+    # Reported but non-blocking: heavier methods with deep §8 install gaps
+    # (conda toolchain G5, npm bundle G6). See the G1–G7 tracking issue.
+    continue-on-error: ${{ matrix.method == 'conda' || matrix.method == 'npm' }}
     strategy:
       fail-fast: false
-      # Cap concurrent matrix legs so all 6 macos-latest jobs don't flood
-      # GitHub's macOS runner pool at once and hit the ~25m queue-acquisition
-      # cancellation when Cross-Platform Testing runs on the same push.
-      max-parallel: 4
+      # When GitHub is short of macOS runners it cancels a job it cannot place
+      # ("The job was not acquired by Runner of type hosted"), and the more legs
+      # we queue at once the more are lost. Pushes therefore run Linux only:
+      # Cross-Platform Testing pip-installs on macOS for every push already.
+      # Two legs at a time because, with four, the nightly run of 2026-12-21
+      # still lost one although nothing else of ours was using macOS.
+      max-parallel: 2
       matrix:
-        os: [ubuntu-24.04, macos-latest]
-        # Blocking: package-manager installs validated at the shallow (install +
-        # CLI + import) level — all green as of this PR.
-        method: [pip, uv-pip, pipx, uv-tool]
-        experimental: [false]
-        include:
-          # Reported but non-blocking: heavier methods with deep §8 install gaps
-          # (conda toolchain G5, npm bundle G6). See the G1–G7 tracking issue.
-          - { os: ubuntu-24.04, method: conda, experimental: true }
-          - { os: macos-latest, method: conda, experimental: true }
-          - { os: ubuntu-24.04, method: npm,   experimental: true }
-          - { os: macos-latest, method: npm,   experimental: true }
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "macos-latest"]') }}
+        # pip to uv-tool are blocking: package-manager installs validated at the
+        # shallow (install + CLI + import) level.
+        method: [pip, uv-pip, pipx, uv-tool, conda, npm]
         # NOTE: the source/compile path needs the full build toolchain and is
         # validated separately by install-validate.yml, not in this lightweight matrix.
 
@@ -81,19 +79,19 @@ jobs:
           sudo apt-get clean
 
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
 
       - name: Set up Python
         if: matrix.method != 'conda'
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
 
       - name: Set up Node (npm method)
         if: matrix.method == 'npm'
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '20'
 

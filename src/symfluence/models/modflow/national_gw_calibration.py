@@ -27,6 +27,7 @@ import numpy as np
 import pandas as pd
 
 from symfluence.core.exceptions import ValidationError
+from symfluence.models.summa.national_scores import kge
 
 from . import national_model as nm
 
@@ -115,13 +116,7 @@ def monthly_discharge(sim: Path, months: pd.DatetimeIndex) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------- objective
-def kge(s: np.ndarray, o: np.ndarray) -> float:
-    m = np.isfinite(s) & np.isfinite(o)
-    s, o = s[m], o[m]
-    if len(o) < 24 or o.std() == 0 or s.std() == 0:
-        return np.nan
-    r = np.corrcoef(s, o)[0, 1]
-    return float(1 - np.sqrt((r - 1) ** 2 + (s.std() / o.std() - 1) ** 2 + (s.mean() / o.mean() - 1) ** 2))
+MIN_MONTHS = 24
 
 
 def gauge_scores(gw: pd.DataFrame, fast: pd.DataFrame, obs: pd.DataFrame, upstream: dict, win: slice) -> pd.DataFrame:
@@ -133,7 +128,8 @@ def gauge_scores(gw: pd.DataFrame, fast: pd.DataFrame, obs: pd.DataFrame, upstre
         o = obs[g]
         s, oo = q.loc[win].to_numpy(float), o.loc[win].to_numpy(float)
         eps = 0.01 * np.nanmean(oo)
-        out[g] = dict(kge=kge(s, oo), kge_log=kge(np.log(s + eps), np.log(oo + eps)),
+        out[g] = dict(kge=kge(s, oo, MIN_MONTHS),
+                      kge_log=kge(np.log(s + eps), np.log(oo + eps), MIN_MONTHS),
                       beta=float(np.nanmean(s[np.isfinite(oo)]) / np.nanmean(oo)))
     return pd.DataFrame(out).T
 
