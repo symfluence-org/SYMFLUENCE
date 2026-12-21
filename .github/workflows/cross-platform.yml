@@ -1000,8 +1000,10 @@ jobs:
       # Everything else stays strict, and a 'cancelled' LEG still fails here.
       #
       # That distinction is load-bearing. With the workflow itself not cancelled, a
-      # cancelled matrix leg means it hit `timeout-minutes` and was killed — which
-      # IS a failure, and one this repository has actually had: the ubuntu unit leg
+      # cancelled matrix leg means one of two things, and neither is a pass. Either
+      # GitHub never found it a runner, so nothing was tested (macOS, 2026-12-18);
+      # or it hit `timeout-minutes` and was killed, which this repository has also
+      # had: the ubuntu unit leg
       # was killed twice at 20m16s against a 20-minute limit while every test in it
       # was passing (fixed by raising the headroom to 30). Treating 'cancelled' as
       # benign across the board would have hidden that.
@@ -1021,8 +1023,9 @@ jobs:
              [[ "${{ needs.integration-tests-matrix.result }}" != "success" ]]; then
             echo "❌ Some tests failed"
             echo ""
-            echo "A 'cancelled' leg above means that leg exceeded its"
-            echo "timeout-minutes and was killed — the workflow itself was not"
+            echo "A 'cancelled' leg above either exceeded its timeout-minutes and"
+            echo "was killed, or never got a runner (no steps, and an annotation"
+            echo "saying it 'was not acquired'). The workflow itself was not"
             echo "cancelled, or this step would not have run."
             exit 1
           else
