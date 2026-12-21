@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Changed
+- **Benchmark scores change with hydrobm 1.1**: the `monthly_rainfall_runoff_ratio_*` benchmarks now predict (and
+  score) zero flow in months without rain or melt, which were skipped before, so they can score much lower in cold,
+  snowy basins. `annual_mean_flow` and `annual_median_flow` no longer get an evaluation score from a partial
+  boundary year. The other benchmarks are unchanged.
+
+---
+
 ## [0.10.2] - 2026-12-18
 
 ### Fixed
