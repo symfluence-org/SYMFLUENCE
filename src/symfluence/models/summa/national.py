@@ -533,7 +533,7 @@ def write_forcing_nc(f: Path, end: np.ndarray, hru_ids: np.ndarray, data: dict, 
             var.long_name = 'mean over the 3 h ending at time' if k in ('pptrate', 'SWRadAtm', 'LWRadAtm') else k
             var[:] = v.astype('f4')
         ds.source = source
-    f.with_suffix('.tmp').rename(f)
+    f.with_suffix('.tmp').replace(f)
     return f
 
 

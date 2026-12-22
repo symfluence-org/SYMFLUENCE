@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   score) zero flow in months without rain or melt, which were skipped before, so they can score much lower in cold,
   snowy basins. `annual_mean_flow` and `annual_median_flow` no longer get an evaluation score from a partial
   boundary year. The other benchmarks are unchanged.
+- **National calibrations**: the HYPE, MODFLOW 6 and SUMMA calibrations share their scores in
+  `models/summa/national_scores.py` (same values). A standalone copy of `national_calibration.py` needs that file too.
 
 ### Fixed
 - **Agent approvals could lose the human's verdict**: `agent/approvals.py` wrote its request and reply files
@@ -30,6 +32,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **WATFLOOD mean elevation and centroid** (changes generated files): the DEM is now found under
   `data/attributes/`, where it was missed and 800 m was written to the shd file; for catchments with
   several HRUs the latitude and grid origin are those of the whole basin, not the first HRU.
+- **National SUMMA calibration (ADR 0017)**: `national_calibration.py calibrate` no longer resumes a history made with
+  other parameters, bounds, mass-balance weight, window or input files (it returned the old best or compared scores of
+  different objectives); it stops with an error naming the differences. `--timeout-h` no longer counts time in which
+  SUMMA is stopped for a forecast cycle, and leaves no child process running. `--mb-weight` without overlapping
+  glacier mass-balance observations is an error instead of failing every evaluation.
+- **National modules**: `symfluence.models.summa.national_run` imports as a package module, and importing the national
+  modules no longer changes `sys.path`.
 
 ---
 
