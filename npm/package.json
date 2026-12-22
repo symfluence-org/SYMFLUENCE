@@ -15,17 +15,14 @@
     "prms": "bin/prms",
     "mhm": "bin/mhm",
     "crhm": "bin/crhm",
-    "wrfhydro": "bin/wrfhydro",
     "watflood": "bin/watflood",
     "mf6": "bin/mf6",
     "parflow": "bin/parflow",
     "pihm": "bin/pihm",
     "gsflow": "bin/gsflow",
     "clm": "bin/clm",
-    "rhessys": "bin/rhessys",
     "hype": "bin/hype",
-    "mesh": "bin/mesh",
-    "wmfire": "bin/wmfire"
+    "mesh": "bin/mesh"
   },
   "scripts": {
     "postinstall": "node install.js",
@@ -70,6 +67,8 @@
     "dist/",
     "install.js",
     "uninstall.js",
-    "README.md"
+    "README.md",
+    "THIRD_PARTY_LICENSES.md",
+    "SOURCE_OFFER.md"
   ]
 }

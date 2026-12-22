@@ -435,8 +435,13 @@ jobs:
 
           echo "Default tools build completed"
 
-          # Install experimental models for release
-          RELEASE_EXTRAS="vic swat prms mhm crhm wrfhydro watflood modflow parflow clmparflow pihm gsflow clm rhessys wmfire noahmp"
+          # Install additional open-source models for precompiled release.
+          # Excluded from precompiled tarballs for licensing compliance (still
+          # supported via `symfluence binary install <tool>` from source):
+          #   - rhessys, wmfire: RHESSys/RHESSys has no formal open-source license
+          #   - wrfhydro: UCAR license carries a non-commercial (no-fee) restriction
+          #     incompatible with redistributing in a GPL-3.0-compatible bundle
+          RELEASE_EXTRAS="vic swat prms mhm crhm watflood modflow parflow clmparflow pihm gsflow clm noahmp"
           for tool in $RELEASE_EXTRAS; do
             # CLM/CTSM is explicitly unsupported on Windows: its build pulls
             # external components via git-fleximod (which loops to a MemoryError
@@ -449,13 +454,8 @@ jobs:
               continue
             fi
             echo "::group::Installing $tool"
-            # RHESSys must ship patched. `--paper-repro` forces --patched
-            # because the paper's runs use the SYMFLUENCE subsurface-GW
-            # pathway, and binary_commands.py records why: "an unpatched
-            # binary silently caps calibration." This loop did not pass the
-            # flag, so released/npm RHESSys was NOT the paper's binary — it
-            # scores KGE ~0.15 against ~0.85, with nothing failing to say so.
-            # Keep this list in step with the --paper-repro behaviour.
+            # If any patched model is ever added back to RELEASE_EXTRAS (e.g.,
+            # once upstream adds an OSI license), ensure --patched is passed.
             EXTRA_INSTALL_FLAGS=""
             case "$tool" in
               rhessys) EXTRA_INSTALL_FLAGS="--patched" ;;
@@ -809,12 +809,22 @@ jobs:
 
           if [ -n "$TAG" ]; then
             VERSION="${TAG#v}"
-            echo "Installing symfluence@${VERSION} from npm..."
-            npm install -g "symfluence@${VERSION}"
+            PKG_SPEC="symfluence@${VERSION}"
           else
-            echo "Installing latest symfluence from npm..."
-            npm install -g symfluence
+            PKG_SPEC="symfluence"
           fi
+          # npm's CDN edge caches can lag 15-60s right after `npm publish`,
+          # returning ETARGET on the first install attempt; retry briefly.
+          for _try in 1 2 3 4 5; do
+            echo "Installing ${PKG_SPEC} from npm (attempt $_try)..."
+            if npm install -g "${PKG_SPEC}"; then break; fi
+            if [ "$_try" = 5 ]; then
+              echo "::error::npm install -g ${PKG_SPEC} failed after 5 attempts"
+              exit 1
+            fi
+            echo "Waiting 20s for npm CDN propagation..."
+            sleep 20
+          done
 
       - name: Test CLI commands
         run: |
@@ -862,7 +872,8 @@ jobs:
           # parflow-clm. `pitremove` stands in for TauDEM's 13 utilities (if the
           # TauDEM build fails, none exist). Keep this list in sync with what the
           # build actually stages, or a tool can silently stop shipping unnoticed.
-          OPTIONAL_BINS="fuse ngen vic swat prms mhm crhm wrfhydro watflood mf6 parflow parflow-clm pitremove pihm gsflow clm rhessys hype mesh noah_owp_modular"
+          # rhessys, wmfire, and wrfhydro are intentionally source-build-only.
+          OPTIONAL_BINS="fuse ngen vic swat prms mhm crhm watflood mf6 parflow parflow-clm pitremove pihm gsflow clm hype mesh noah_owp_modular"
 
           for binary in $REQUIRED_BINS; do
             if [ -f "$BIN_DIR/$binary" ] || [ -f "$BIN_DIR/$binary.exe" ]; then
