@@ -98,7 +98,7 @@ Check in this order:
 
 ### E. Regionalization: params don't vary spatially
 - `TransferFunctionRegionalization` computes `param = a + b * attribute_norm`
-  (`optimization/regionalization/strategies.py`). If `b` isn't being calibrated
+  (`core/calibration/regionalization/strategies.py`). If `b` isn't being calibrated
   (`calibrate_b: False`) or the attribute is constant across units, params are
   uniform. Check the model's param config (e.g.
   `models/hype/calibration/hype_regionalization.py` `HYPE_*_PARAM_CONFIG`).
@@ -125,13 +125,13 @@ Check in this order:
 
 | Concern | File |
 |---------|------|
-| Worker base, `evaluate`, retry, score transform | `optimization/workers/base_worker.py` |
-| `WorkerTask` / `WorkerResult` dataclasses | `optimization/workers/base_worker.py` |
-| Parameter normalize/denormalize/bounds | `optimization/core/base_parameter_manager.py` |
+| Worker base, `evaluate`, retry, score transform | `core/calibration/workers/base_worker.py` |
+| `WorkerTask` / `WorkerResult` dataclasses | `core/calibration/workers/base_worker.py` |
+| Parameter normalize/denormalize/bounds | `core/calibration/parameters/base_parameter_manager.py` |
 | Optimizer algorithms (loop, callbacks) | `core/calibration/optimizers/algorithms/{dds,pso,sce_ua,de,nsga2,moead}.py` |
 | Process-dir creation & settings copy | `core/calibration/mixins/parallel/directory_manager.py` |
 | Calibration targets (sim file location, extraction) | `optimization/calibration_targets/`, `models/<m>/calibration/targets.py` |
-| Regionalization strategies | `optimization/regionalization/strategies.py` |
+| Regionalization strategies | `core/calibration/regionalization/strategies.py` |
 | Model-specific worker / param manager | `models/<model>/calibration/{worker,parameter_manager}.py` |
 | Optimizer/worker registration | `model_manifest(worker=, parameter_manager=)` |
 | Optimization algorithms | `ALGORITHM_REGISTRY` in `core/calibration/optimizers/algorithms/__init__.py` |

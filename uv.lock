@@ -1044,12 +1044,12 @@ wheels = [
 
 [[package]]
 name = "droute"
-version = "0.6.1"
+version = "0.7.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/bb/5a/5bf7c9e82f2af1b3f65d73a30af99b544223e26202390690004d94bdae8c/droute-0.6.1.tar.gz", hash = "sha256:1c1bb3bf7461f7370f9f617a584aca366b935258f064a0aaaddb09d04488c860", size = 197871, upload-time = "2026-06-12T19:02:34.696Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c2/7f/5ab2ea73f5a285968b24947e75b198354a4861a5fc8f5f1826036cd8ecf9/droute-0.7.0.tar.gz", hash = "sha256:56d4f0004273c9c6c6ba9e8e1a40cecb6ce64908f722cb39ffa3f59a5d6da2fc", size = 229980, upload-time = "2026-12-21T23:27:15.226Z" }
 
 [[package]]
 name = "duckdb"
@@ -2049,30 +2049,30 @@ wheels = [
 
 [[package]]
 name = "jhbv"
-version = "0.2.4"
+version = "0.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
     { name = "pydantic" },
     { name = "symfluence" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1f/b6/1dcc0d7e1f01969736d479f0c12515659d93734167f0849acc25167e525d/jhbv-0.2.4.tar.gz", hash = "sha256:b6aa786aabf9c86566e907fb2c0350c589d7269e3821f9b6eeb8cb44bdf99e74", size = 100871, upload-time = "2026-06-10T23:46:57.149Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ec/49/526e466ca51189d3b2b9eeaa20fb69baf4115471354a1235d9bd73415906/jhbv-0.3.0.tar.gz", hash = "sha256:92cee332b059ac500d02fddfb6baea3dc260f1a5bb2a4e3b39c349365f860c43", size = 755618, upload-time = "2026-12-21T23:27:39.601Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e4/05/7b4aeda172233b29723a75f94397168838532bbc35fef34840c78b56ea08/jhbv-0.2.4-py3-none-any.whl", hash = "sha256:04b004d3b9998c55f45a3501a7fb0ba70c1b18d8bc6331ff48fb484899a3e7a5", size = 109992, upload-time = "2026-06-10T23:46:55.927Z" },
+    { url = "https://files.pythonhosted.org/packages/32/1a/05b66721c91f3ef2d196a48373a0e2a7a7bb032668acb8d35d98feb35521/jhbv-0.3.0-py3-none-any.whl", hash = "sha256:aec094b7247a8bb1802f05ea909034bc0645d337c8df8f085759bdcf182342f9", size = 121747, upload-time = "2026-12-21T23:27:37.89Z" },
 ]
 
 [[package]]
 name = "jhechms"
-version = "0.2.3"
+version = "0.2.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
     { name = "pydantic" },
     { name = "symfluence" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ac/eb/f2cd6b819b92262204a66e561303284f3343a758d8abbf1407dd3dec4e0b/jhechms-0.2.3.tar.gz", hash = "sha256:786953f82bcd9ed6385793c894bf4ae6a516b9fe921f57dcfdca4bfd73d3c58e", size = 29532, upload-time = "2026-06-10T23:47:02.03Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/76/e6/6aff2cc21b8e4b83b968faca968a5f8723b9281dbc6ee4784ff3a22bda46/jhechms-0.2.5.tar.gz", hash = "sha256:0b7a947eacf7869d46d603cd166bda3443cf3f48bf2bbc245e21b940a06f5127", size = 36792, upload-time = "2026-12-21T23:27:16.664Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0b/76/8e6f7a24e759d4a577140a7bddfa7ffda6732a43f9c592720c3dafc676bd/jhechms-0.2.3-py3-none-any.whl", hash = "sha256:72cdc13bf9c928473985eeec82be6e743007912229b8242e91c72740b7d2a80b", size = 41499, upload-time = "2026-06-10T23:47:01.126Z" },
+    { url = "https://files.pythonhosted.org/packages/d0/b9/7b20cb77fb0bd6b1c320f3f2f69be7c30227b94196ca12e06c380f07763c/jhechms-0.2.5-py3-none-any.whl", hash = "sha256:428ef19c21d806fdbcca2231d4ba6f2a6396d3dfa70029493bb61b311c57a9bd", size = 45819, upload-time = "2026-12-21T23:27:14.714Z" },
 ]
 
 [[package]]
@@ -2107,7 +2107,7 @@ wheels = [
 
 [[package]]
 name = "jsacsma"
-version = "0.2.4"
+version = "0.2.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jsnow17" },
@@ -2117,23 +2117,23 @@ dependencies = [
     { name = "symfluence" },
     { name = "xarray" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9a/72/2b31f2ff7d2f1a8d293d50045fa8e79b6079ab0ca3725e24143e5396efb1/jsacsma-0.2.4.tar.gz", hash = "sha256:0558ea3328b038fab3465952128ce79bceefed119f3e7821e224128f5362e9e3", size = 42912, upload-time = "2026-07-12T13:51:10.647Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c2/d8/51363a6485b095e7e96b20ffc8df746a039121858dadc5e4347565783e5c/jsacsma-0.2.6.tar.gz", hash = "sha256:1af30103fa2cf2dc4f80ca9bda5b2971bd8a00a91ee5f184e87a41d6cf795989", size = 46398, upload-time = "2026-12-21T23:47:14.884Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/16/a3/15b16c1fe755a4455e669be0008008a754a2ef4dccf28985e930f725c3ae/jsacsma-0.2.4-py3-none-any.whl", hash = "sha256:444a47c088f2738f34a6c8d57db7d28e53a1f4530396ae4a29d1d59653231e62", size = 45692, upload-time = "2026-07-12T13:51:09.4Z" },
+    { url = "https://files.pythonhosted.org/packages/df/1a/53045c8859b87395a721acfaf1e5d296cd7bcc11de9a1c98a89f719ce58a/jsacsma-0.2.6-py3-none-any.whl", hash = "sha256:5fd9f87fa285cdf2ba5b24cdc54d8049b6d618b2320ae8bef053658c3f591a65", size = 47583, upload-time = "2026-12-21T23:47:13.647Z" },
 ]
 
 [[package]]
 name = "jsnow17"
-version = "0.2.0"
+version = "0.2.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
     { name = "pydantic" },
     { name = "symfluence" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c5/08/9cbb0d4ea218c9b43bddcdbcbcfd8276f11d7579f6ecd7577c04313a140e/jsnow17-0.2.0.tar.gz", hash = "sha256:bccf1a36a3ecb8e4f7054e08d2c0de76d8ff46e0ef4a2ec83a52c9047e2321d5", size = 15464, upload-time = "2026-03-08T23:01:52.1Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3a/7d/b8349814d6a29d1436db52dee43b215af843f714501bdb7e78a762b0a580/jsnow17-0.2.1.tar.gz", hash = "sha256:5bfc74171e3d910af729d63bde09b3f87539eb0b31d906b6db4ccb5cb0540563", size = 17382, upload-time = "2026-12-21T23:26:24.541Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/21/09/0a6b8bc8e96766cb389b895e7c2f13cd018e812e669395882f195d9819f4/jsnow17-0.2.0-py3-none-any.whl", hash = "sha256:75089b0451a78c857a603cf010d8920308e6d433aeee17b667db4eeea3d3b968", size = 19322, upload-time = "2026-03-08T23:01:50.929Z" },
+    { url = "https://files.pythonhosted.org/packages/53/54/396c58d3c1b7cd435988a33799930edc237e14fbe22f1872540d0634f45b/jsnow17-0.2.1-py3-none-any.whl", hash = "sha256:864e3beb22be9131e2c2f26e6811128480bb7284d5b93dff031f6b5405ebeafd", size = 20679, upload-time = "2026-12-21T23:26:23.472Z" },
 ]
 
 [[package]]
@@ -2196,16 +2196,16 @@ wheels = [
 
 [[package]]
 name = "jtopmodel"
-version = "0.2.3"
+version = "0.2.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
     { name = "pydantic" },
     { name = "symfluence" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4f/89/4b9e15786326e3497b86c67159af9ba6d96f4c4f4d2c95de507d624fbac3/jtopmodel-0.2.3.tar.gz", hash = "sha256:3c905d8badb1b242a2094201cf4912c66fec5460f555640566640bdbe771c6ff", size = 29339, upload-time = "2026-06-10T23:47:04.093Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/82/46/7c088188731bfbd26600c831ec434805ab34b45bf692fbaab701530da41a/jtopmodel-0.2.5.tar.gz", hash = "sha256:16cbe19ca0c09cb548b4dded3827546d8d2137c5540ea1a2ff4492d8c8d71964", size = 36997, upload-time = "2026-12-21T23:27:15.78Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5b/4d/3171c9f78d6fd79b4352c5f77b067c75693b41f84fcbcb962f5d2f8e2b56/jtopmodel-0.2.3-py3-none-any.whl", hash = "sha256:191506dad84651a4e76da9cd0e20d0261ce4dbd31f06940f52668e90cbbe7d46", size = 41535, upload-time = "2026-06-10T23:47:03.257Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/16/80a93891259de10333ca0de4234f9d8cd964df8959d822a40467e10cec4d/jtopmodel-0.2.5-py3-none-any.whl", hash = "sha256:e3ea47e0444aa81d3dfd2464b50721ea595ba16ef7622a8426f0dab0c802f665", size = 46410, upload-time = "2026-12-21T23:27:14.483Z" },
 ]
 
 [[package]]
@@ -2364,7 +2364,7 @@ wheels = [
 
 [[package]]
 name = "jxaj"
-version = "0.2.3"
+version = "0.2.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jsnow17" },
@@ -2373,9 +2373,9 @@ dependencies = [
     { name = "symfluence" },
     { name = "xarray" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/61/15/57898f6557a644cdc4e6b75651d74077f693e58045f07596ec9456e0e4b0/jxaj-0.2.3.tar.gz", hash = "sha256:c2c7bdc60a1026e3b21a3937c8cd930171468e225fb3d8aa78e2b49cbbbc6797", size = 35275, upload-time = "2026-06-10T23:47:06.355Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4d/5f/a05b5b6c66789a7f29dba07a95ab2f09b633266a21af3bebbb9f804f7d4c/jxaj-0.2.5.tar.gz", hash = "sha256:e0b80f865d99fe80041846746c116a5f09a791f6af0395b94ef3dfd6a5af8055", size = 41397, upload-time = "2026-12-21T23:47:14.074Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7b/38/c39526c252f4b85f767792b638f6387417dae728d229524b590bda234aea/jxaj-0.2.3-py3-none-any.whl", hash = "sha256:92f77b26df0c982c51f3dddcd68443f64677392b646551a1c36d607e4025a29e", size = 42397, upload-time = "2026-06-10T23:47:05.33Z" },
+    { url = "https://files.pythonhosted.org/packages/90/dd/21c466c6c17f9299fb8335f574d083c69ed09d6e679d692b099662318ea9/jxaj-0.2.5-py3-none-any.whl", hash = "sha256:517c7ccaa65eb83c2a4a500c214273a4367e0a4a5562c08c2139c16bc91d61ce", size = 45831, upload-time = "2026-12-21T23:47:12.872Z" },
 ]
 
 [[package]]
@@ -5319,7 +5319,7 @@ requires-dist = [
     { name = "dcoupler", marker = "extra == 'dev-all'", specifier = ">=0.2.0" },
     { name = "dcoupler", marker = "extra == 'ml'", specifier = ">=0.2.0" },
     { name = "dcoupler", marker = "extra == 'test'", specifier = ">=0.2.0" },
-    { name = "droute", marker = "extra == 'droute'", specifier = ">=0.6.1" },
+    { name = "droute", marker = "extra == 'droute'", specifier = ">=0.7.0" },
     { name = "easymore" },
     { name = "exactextract", specifier = ">=0.3.0" },
     { name = "fiona", specifier = ">=1.9.0,<2.0.0" },
@@ -5336,26 +5336,26 @@ requires-dist = [
     { name = "jax", marker = "extra == 'dev-all'", specifier = ">=0.4.26" },
     { name = "jax", marker = "extra == 'jax'", specifier = ">=0.4.26" },
     { name = "jax", marker = "extra == 'test'", specifier = ">=0.4.26" },
-    { name = "jhbv", marker = "extra == 'dev-all'", specifier = ">=0.2.4" },
-    { name = "jhbv", marker = "extra == 'jax'", specifier = ">=0.2.4" },
-    { name = "jhbv", marker = "extra == 'test'", specifier = ">=0.2.4" },
-    { name = "jhechms", marker = "extra == 'dev-all'", specifier = ">=0.2.3" },
-    { name = "jhechms", marker = "extra == 'jax'", specifier = ">=0.2.3" },
-    { name = "jhechms", marker = "extra == 'test'", specifier = ">=0.2.3" },
-    { name = "jsacsma", marker = "extra == 'dev-all'", specifier = ">=0.2.4" },
-    { name = "jsacsma", marker = "extra == 'jax'", specifier = ">=0.2.4" },
-    { name = "jsacsma", marker = "extra == 'test'", specifier = ">=0.2.4" },
-    { name = "jsnow17", marker = "extra == 'dev-all'", specifier = ">=0.1.0" },
-    { name = "jsnow17", marker = "extra == 'jax'", specifier = ">=0.1.0" },
-    { name = "jsnow17", marker = "extra == 'test'", specifier = ">=0.1.0" },
-    { name = "jtopmodel", marker = "extra == 'dev-all'", specifier = ">=0.2.3" },
-    { name = "jtopmodel", marker = "extra == 'jax'", specifier = ">=0.2.3" },
-    { name = "jtopmodel", marker = "extra == 'test'", specifier = ">=0.2.3" },
+    { name = "jhbv", marker = "extra == 'dev-all'", specifier = ">=0.3.0" },
+    { name = "jhbv", marker = "extra == 'jax'", specifier = ">=0.3.0" },
+    { name = "jhbv", marker = "extra == 'test'", specifier = ">=0.3.0" },
+    { name = "jhechms", marker = "extra == 'dev-all'", specifier = ">=0.2.5" },
+    { name = "jhechms", marker = "extra == 'jax'", specifier = ">=0.2.5" },
+    { name = "jhechms", marker = "extra == 'test'", specifier = ">=0.2.5" },
+    { name = "jsacsma", marker = "extra == 'dev-all'", specifier = ">=0.2.6" },
+    { name = "jsacsma", marker = "extra == 'jax'", specifier = ">=0.2.6" },
+    { name = "jsacsma", marker = "extra == 'test'", specifier = ">=0.2.6" },
+    { name = "jsnow17", marker = "extra == 'dev-all'", specifier = ">=0.2.1" },
+    { name = "jsnow17", marker = "extra == 'jax'", specifier = ">=0.2.1" },
+    { name = "jsnow17", marker = "extra == 'test'", specifier = ">=0.2.1" },
+    { name = "jtopmodel", marker = "extra == 'dev-all'", specifier = ">=0.2.5" },
+    { name = "jtopmodel", marker = "extra == 'jax'", specifier = ">=0.2.5" },
+    { name = "jtopmodel", marker = "extra == 'test'", specifier = ">=0.2.5" },
     { name = "jupyterlab", marker = "extra == 'dev-all'", specifier = ">=4.0.0,<5.0.0" },
     { name = "jupyterlab", marker = "extra == 'notebook'", specifier = ">=4.0.0,<5.0.0" },
-    { name = "jxaj", marker = "extra == 'dev-all'", specifier = ">=0.2.3" },
-    { name = "jxaj", marker = "extra == 'jax'", specifier = ">=0.2.3" },
-    { name = "jxaj", marker = "extra == 'test'", specifier = ">=0.2.3" },
+    { name = "jxaj", marker = "extra == 'dev-all'", specifier = ">=0.2.5" },
+    { name = "jxaj", marker = "extra == 'jax'", specifier = ">=0.2.5" },
+    { name = "jxaj", marker = "extra == 'test'", specifier = ">=0.2.5" },
     { name = "matplotlib", specifier = ">=3.7.0,<4.0.0" },
     { name = "mpi4py", marker = "extra == 'hpc'", specifier = ">=3.0.0,<4.0.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0.0" },

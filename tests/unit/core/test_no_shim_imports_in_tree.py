@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2024-2026 SYMFLUENCE Team <dev@symfluence.org>
 
-"""In-tree code must import canonical core paths, never back-compat shims.
+"""The retired back-compat shim paths stay retired (ADR-0011).
 
 The service-decomposition promotions left shim modules at historical import
-paths so external packages keep working. The ones no plugin imports were
-deleted; the rest warn on import and go before 1.0 (ADR-0011). In-tree code was migrated to the canonical
-``symfluence.core.*`` paths — this guard keeps it that way, so the shims'
-lifecycle is a purely external-facing decision.
+paths until the external model plugins had moved to the canonical
+``symfluence.core.*`` paths. The shims are deleted; these guards keep in-tree
+code from importing the old paths and keep the modules from coming back. The
+import guard matters even though such an import now fails: many in-tree imports
+are deferred or wrapped in ``except ImportError``, where it would go unnoticed.
 """
 from __future__ import annotations
 
@@ -19,11 +20,9 @@ import pytest
 REPO = Path(__file__).resolve().parents[3]
 SRC = REPO / "src" / "symfluence"
 
-# Deprecated shim module prefixes (canonical homes are under symfluence.core).
-SHIM_PREFIXES = (
-    # Kept only for the external model plugins (see
-    # docs/adr/0011-retire-unused-back-compat-shims.md); each emits a
-    # DeprecationWarning on import.
+# Retired shim module prefixes; docs/adr/0011-retire-unused-back-compat-shims.md
+# lists the canonical home of each under symfluence.core.
+RETIRED_PREFIXES = (
     "symfluence.models.base",
     "symfluence.models.mixins",
     "symfluence.models.execution",
@@ -45,22 +44,6 @@ SHIM_PREFIXES = (
 # but optimization_manager still imports it to seed parameter-manager discovery
 # (``from symfluence.optimization import parameter_managers``), so it is not
 # listed here until that seeding moves.
-
-# The shim files themselves (they self-reference their canonical target and
-# legitimately live at the deprecated paths).
-_SHIM_FILE_MARKER = "Back-compat shim"
-_SHIM_DIR_HINTS = (
-    "models/base", "models/mixins", "models/execution", "models/state",
-    "models/templates", "models/utilities", "models/adapters",
-    "optimization/optimizers", "optimization/mixins", "optimization/workers",
-    "optimization/core", "optimization/parameter_managers",
-    "cli/services", "evaluation", "geospatial",
-)
-
-
-def _is_shim_file(path: Path, text: str) -> bool:
-    rel = str(path.relative_to(SRC)).replace("\\", "/")
-    return _SHIM_FILE_MARKER in text and any(h in rel for h in _SHIM_DIR_HINTS)
 
 
 def _module_name(path: Path) -> str:
@@ -86,14 +69,12 @@ def _resolve_from(module: str, is_package: bool, node: ast.ImportFrom):
 
 
 @pytest.mark.unit
-def test_no_in_tree_imports_of_deprecated_shim_paths():
+def test_no_in_tree_imports_of_retired_shim_paths():
     offenders = []
     for py in SRC.rglob("*.py"):
         if "__pycache__" in py.parts:
             continue
         text = py.read_text(encoding="utf-8", errors="replace")
-        if _is_shim_file(py, text):
-            continue
         tree = ast.parse(text)
         module = _module_name(py)
         for node in ast.walk(tree):
@@ -106,11 +87,21 @@ def test_no_in_tree_imports_of_deprecated_shim_paths():
             elif isinstance(node, ast.Import):
                 names = [a.name for a in node.names]
             for name in names:
-                if any(name == p or name.startswith(p + ".") for p in SHIM_PREFIXES):
+                if any(name == p or name.startswith(p + ".") for p in RETIRED_PREFIXES):
                     offenders.append(
                         f"{py.relative_to(SRC)}:{node.lineno}: {name}"
                     )
     assert offenders == [], (
-        "in-tree imports of deprecated shim paths (use the canonical "
+        "in-tree imports of retired shim paths (use the canonical "
         "symfluence.core.* homes):\n" + "\n".join(offenders)
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", RETIRED_PREFIXES)
+def test_retired_shim_module_is_gone(name):
+    # Checked on disk, not with find_spec: a leftover ``__pycache__`` directory
+    # still resolves as an (empty) namespace package.
+    path = SRC.parent.joinpath(*name.split("."))
+    assert not path.with_suffix(".py").exists()
+    assert not list(path.rglob("*.py"))

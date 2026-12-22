@@ -144,13 +144,12 @@ Directory Structure
        ├── reporting_manager.py
        └── plotters/             # Specialized plot generators
 
-A few historical import paths for code promoted into ``core`` (e.g.
+The historical import paths of code promoted into ``core`` (e.g.
 ``symfluence.models.base``, ``symfluence.optimization.optimizers.base_model_optimizer``,
-``symfluence.evaluation.metrics``) remain as back-compat shims because external
-model plugins still import them. Each emits a ``DeprecationWarning`` naming its
-canonical module and will be removed before 1.0; in-tree code imports the
-canonical ``core`` paths only (enforced by a guard test). See
-``docs/adr/0011-retire-unused-back-compat-shims.md`` for the list.
+``symfluence.evaluation.metrics``) no longer exist. Plugins and scripts import the
+canonical ``symfluence.core.*`` modules; the old-to-new table is in
+``docs/adr/0011-retire-unused-back-compat-shims.md``. A guard test keeps the old
+paths from coming back.
 
 Contract families
 =================
