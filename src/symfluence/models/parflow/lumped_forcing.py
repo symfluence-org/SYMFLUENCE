@@ -281,7 +281,7 @@ def save_forcing_cache(
     np.savez_compressed(
         Path(directory) / FORCING_CACHE_NAME,
         ppt_mm_hr=ppt_mm_hr, pet_mm_hr=pet_mm_hr,
-        temp_c=temp_c, times=times.astype('int64'),
+        temp_c=temp_c, times=pd.DatetimeIndex(times).as_unit('ns').asi8,
         band_elevations=np.asarray(bands.elevations, dtype='float64'),
         band_fractions=np.asarray(bands.fractions, dtype='float64'),
         band_reference_elev=np.float64(bands.reference_elev),

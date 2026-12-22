@@ -166,7 +166,7 @@ def read_zrxp(path: Union[str, Path]) -> ZrxpBlock:
             rows.append(line.split())
     frame = pd.DataFrame(rows, columns=layout)
     index = pd.DatetimeIndex(pd.to_datetime(frame['timestamp'], format=TIME_FORMAT), name='time')
-    values = pd.to_numeric(frame['value']).to_numpy(dtype=float)
+    values = pd.to_numeric(frame['value']).to_numpy(dtype=float, copy=True)  # read-only in pandas 3 otherwise
     if 'RINVAL' in header:
         values[values == float(header['RINVAL'])] = float('nan')
     forecast = None

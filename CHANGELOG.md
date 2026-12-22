@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `symfluence.core.*` modules; ADR-0011 has the old-to-new table.
 
 ### Fixed
+- **pandas 3 readiness**: time steps in forecast verification, KiWIS interval means, HYPE forcing and the ParFlow
+  Snow-17 cache no longer assume nanosecond time stamps, and `read_zrxp` no longer writes into a read-only array.
+  The `pandas<3` pin stays, because `copulae` requires it.
 - **Agent approvals could lose the human's verdict**: `agent/approvals.py` wrote its request and reply files
   in place, so the MCP server could read a reply mid-write and deny the action at once with "No approval
   within 300s". Both files (and the job records the TUI polls) are now written atomically. A reply that is

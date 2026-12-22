@@ -173,7 +173,7 @@ def interval_mean(
     if sample_step is None:
         if len(clean) < 2:
             raise ValidationError('sample_step is needed with fewer than two samples')
-        step = pd.Timedelta(np.median(np.diff(clean.index.asi8)), unit='ns')
+        step = pd.Timedelta(np.median(np.diff(clean.index.as_unit('ns').asi8)), unit='ns')
     else:
         step = pd.Timedelta(sample_step)
     if step <= pd.Timedelta(0) or step > span:
