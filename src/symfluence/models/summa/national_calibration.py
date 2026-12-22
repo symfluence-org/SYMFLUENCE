@@ -252,7 +252,7 @@ def write_params(sub: Path, x: np.ndarray, params=PARAMS) -> dict:
             tp[p.name] = ((p.dim,), v)
         tmp = d / 'trialParams.tmp.nc'
         tp.to_netcdf(tmp)
-        tmp.rename(d / 'trialParams.nc')
+        tmp.replace(d / 'trialParams.nc')
     return vals
 
 
@@ -634,7 +634,7 @@ def check_resume(s: Setup, hist: list, seed: int, x0: dict | None) -> None:
         new['note'] = f'recorded at evaluation {len(hist)}; window, inputs, seed and x0 before that are not known'
     tmp = f.with_suffix('.tmp')
     tmp.write_text(json.dumps(dict(new, seed=seed, x0=x0), indent=1, default=float))
-    tmp.rename(f)
+    tmp.replace(f)
 
 
 def calibrate(s: Setup, n_iter: int, seed: int = 1, x0: dict | None = None) -> dict:

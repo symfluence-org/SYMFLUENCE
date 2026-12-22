@@ -71,12 +71,17 @@ def refused(sub, s, match, n_iter=8, **kw):
     assert 'move' in str(e.value)
 
 
+def warnings_in(caplog) -> list:
+    """Records of WARNING and above: info logging may be on, depending on the tests run before."""
+    return [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
 def test_same_search_resumes_and_n_iter_may_change(sub, runs, caplog):
     nc.calibrate(setup(sub), 3)
     with caplog.at_level(logging.WARNING):
         nc.calibrate(setup(sub), 5)
         best = nc.calibrate(setup(sub), 4)          # already finished
-    assert len(runs) == 5 and not caplog.records
+    assert len(runs) == 5 and not warnings_in(caplog)
     hist = [json.loads(x) for x in (sub / 'calib' / 'history.jsonl').read_text().splitlines()]
     assert best['score'] == max(e['score'] for e in hist)
 
@@ -135,7 +140,7 @@ def test_seed_and_x0_only_warn(sub, runs, caplog):
     nc.calibrate(setup(sub), 2, x0={'k_soil': 1e-4})
     nc.calibrate(setup(sub), 3, x0={'k_soil': 1e-4})
     nc.calibrate(setup(sub), 4)
-    assert not caplog.records
+    assert not warnings_in(caplog)
     nc.calibrate(setup(sub), 5, seed=2, x0={'k_soil': 1e-5})
     assert '--x0 differs' in caplog.text and 'seed 2' in caplog.text
 
@@ -155,7 +160,7 @@ def test_legacy_history_warns_once_then_is_guarded(sub, runs, caplog):
     assert 'evaluation 4' in json.loads((sub / 'calib' / 'setup.json').read_text())['note']
     caplog.clear()
     nc.calibrate(setup(sub, 'r2', mb_weight=0.1), 6)
-    assert not caplog.records
+    assert not warnings_in(caplog)
 
 
 def test_setup_without_evaluations_is_replaced(sub, runs):
