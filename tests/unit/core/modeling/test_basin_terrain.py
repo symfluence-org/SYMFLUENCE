@@ -68,3 +68,16 @@ def test_no_data_in_the_basin_is_none(block, tmp_path):
     z = np.full((20, 20), 100.0)
     z[:8, :8] = -9999
     assert read_basin_terrain(_dem(tmp_path / 'd.tif', z), _basin(block)) is None
+
+
+@pytest.mark.parametrize('rise, aspect', [('north', 180.), ('south', 0.), ('east', 270.), ('west', 90.)])
+def test_aspect_is_the_downslope_compass_direction(rise, aspect, tmp_path):
+    row, col = np.mgrid[0:20, 0:20] * 10.0
+    z = {'north': 200 - row, 'south': row, 'east': col, 'west': 200 - col}[rise]
+    terrain = read_basin_terrain(_dem(tmp_path / 'd.tif', z), _basin((5, 5, 10, 10)))
+    assert np.cos(np.radians(terrain.mean_aspect - aspect)) == pytest.approx(1.0)
+
+
+def test_flat_ground_has_no_aspect(tmp_path):
+    terrain = read_basin_terrain(_dem(tmp_path / 'd.tif', np.full((20, 20), 5.0)), _basin((5, 5, 10, 10)))
+    assert terrain.mean_aspect is None and terrain.mean_slope == 0.0

@@ -30,7 +30,7 @@ class BasinTerrain:
 
     elevation: np.ndarray  #: m
     slope: np.ndarray      #: m/m; NaN beside a nodata pixel
-    aspect: np.ndarray     #: degrees, as computed by the model preprocessors
+    aspect: np.ndarray     #: degrees clockwise from north, downslope; NaN where flat
 
     @property
     def mean_elevation(self) -> float:
@@ -108,5 +108,6 @@ def read_basin_terrain(dem_path: Path, basin: 'gpd.GeoDataFrame') -> Optional[Ba
     else:
         dzdy, dzdx = np.gradient(np.where(valid, z, np.nan), yres, xres)
         slope = np.hypot(dzdx, dzdy)
-        aspect = np.degrees(np.arctan2(-dzdy, dzdx)) % 360.0
+        # Rows run southwards, so downslope points (east, north) = (-dzdx, dzdy).
+        aspect = np.where(slope > 0, np.degrees(np.arctan2(-dzdx, dzdy)) % 360.0, np.nan)
     return BasinTerrain(z[pixels], slope[pixels], aspect[pixels])
