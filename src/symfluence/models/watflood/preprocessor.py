@@ -127,9 +127,10 @@ class WATFLOODPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         gproj = gdf.to_crs(epsg=epsg)
         area_km2 = float(gproj.geometry.area.sum()) / 1e6
         pc = self._basin_centroid(gproj.geometry).iloc[0]
+        terrain = self._basin_terrain(gdf)
         self._catch_props = {
             'area_km2': area_km2, 'lat': lat, 'lon': lon,
-            'elev': self._require_mean_elevation(gdf, self._mean_dem_elev()),
+            'elev': self._require_mean_elevation(gdf, terrain.mean_elevation if terrain else None),
             # 3x3 grid of 5 km cells centred on the catchment.
             'x_origin': float(pc.x) - 1.5 * 5000.0,
             'y_origin': float(pc.y) - 1.5 * 5000.0,
@@ -156,25 +157,6 @@ class WATFLOODPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         return gpd.GeoSeries(gpd.points_from_xy(
             [np.average(centroids.x, weights=area)], [np.average(centroids.y, weights=area)]),
             crs=geometry.crs)
-
-    def _mean_dem_elev(self) -> Optional[float]:
-        """Mean elevation (m) of the domain DEM, or None without a usable one."""
-        try:
-            import rasterio
-            dd = self.project_attributes_dir / 'elevation' / 'dem'
-            dems = sorted(dd.glob('*_elv.tif')) if dd.exists() else []
-            if dems:
-                with rasterio.open(dems[0]) as src:
-                    a = src.read(1).astype('float64')
-                    nd = src.nodata
-                m = np.isfinite(a) & (a > -100.0)
-                if nd is not None:
-                    m &= a != nd
-                if m.any():
-                    return float(a[m].mean())
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"WATFLOOD DEM elevation failed: {e}", exc_info=True)
-        return None
 
     # ------------------------------------------------------------------
     # ERA5 loading

@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     import geopandas as gpd
 
     from symfluence.core.config.models import SymfluenceConfig
+    from symfluence.core.modeling.utilities.basin_terrain import BasinTerrain
 
 
 class BaseModelPreProcessor(ABC, ModelComponentMixin, PathResolverMixin, ShapefileAccessMixin, ObservationLoaderMixin):  # type: ignore[misc]
@@ -324,6 +325,22 @@ class BaseModelPreProcessor(ABC, ModelComponentMixin, PathResolverMixin, Shapefi
             self.logger.warning(f"Catchment CRS not defined in {path}; assuming EPSG:4326")
             gdf = gdf.set_crs(epsg=4326)
         return gdf
+
+    def _basin_terrain(self, gdf: 'gpd.GeoDataFrame') -> Optional['BasinTerrain']:
+        """Domain DEM inside the polygons of *gdf*, or None without a usable one."""
+        from rasterio.errors import RasterioError
+
+        from symfluence.core.modeling.utilities.basin_terrain import read_basin_terrain
+
+        dem_dir = self.project_attributes_dir / 'elevation' / 'dem'
+        dems = sorted(dem_dir.glob('*_elv.tif')) if dem_dir.exists() else []
+        if not dems:
+            return None
+        try:
+            return read_basin_terrain(dems[0], gdf)
+        except (RasterioError, OSError, RuntimeError, ValueError) as e:
+            self.logger.warning(f"{self.MODEL_NAME}: could not read DEM {dems[0]}: {e}", exc_info=True)
+            return None
 
     def _require_mean_elevation(self, gdf: 'gpd.GeoDataFrame', dem_elev: Optional[float]) -> float:
         """Mean basin elevation (m): *dem_elev*, else ``elev_mean`` of *gdf*, else raise."""

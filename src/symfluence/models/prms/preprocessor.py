@@ -378,7 +378,7 @@ class PRMSPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         Derive HRU geometry from the per-domain model-ready datastore.
 
         Reads the catchment shapefile for centroid lat/lon and area, and the
-        DEM (attributes/elevation/dem) for mean elevation, slope and aspect.
+        DEM pixels inside it for mean elevation, slope and aspect.
         Mirrors the projection-safe approach used by the CRHM preprocessor:
         a projected CRS is used for the centroid (then reprojected to degrees)
         and for area, otherwise a metres-CRS centroid yields an absurd UTM zone
@@ -403,46 +403,14 @@ class PRMSPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         if not np.isfinite(area_m2) or area_m2 <= 0:
             raise ConfigurationError("PRMS: catchment area must be finite and positive; check the shapefile")
         props = {'lat': lat, 'lon': lon, 'area_km2': area_m2 / 1e6, 'slope': 5.0, 'aspect': 180.0}
-        dem_elev = None
-
-        # DEM-derived elevation / slope / aspect (mean over the catchment).
-        try:
-            import rasterio  # local import: only needed here
-            dem_dir = self.project_attributes_dir / 'elevation' / 'dem'
-            dems = sorted(dem_dir.glob('*_elv.tif')) if dem_dir.exists() else []
-            if dems:
-                with rasterio.open(dems[0]) as src:
-                    z = src.read(1).astype('float64')
-                    nd = src.nodata
-                    xres, yres = src.res
-                    geo = src.crs is not None and src.crs.is_geographic
-                    bnds = src.bounds
-                m = np.isfinite(z) & (z > -100.0)
-                if nd is not None:
-                    m &= z != nd
-                if m.any():
-                    dem_elev = float(z[m].mean())
-                    if geo:
-                        lat0 = np.radians((bnds.bottom + bnds.top) / 2.0)
-                        xm = abs(xres) * 111320.0 * max(np.cos(lat0), 0.1)
-                        ym = abs(yres) * 111320.0
-                    else:
-                        xm, ym = abs(xres), abs(yres)
-                    zz = np.where(m, z, np.nan)
-                    dy, dx = np.gradient(zz, ym, xm)
-                    slope = np.degrees(np.arctan(np.hypot(dx, dy)))
-                    asp = (np.degrees(np.arctan2(-dy, dx)) + 360.0) % 360.0
-                    props['slope'] = float(np.nanmean(slope[m]))
-                    a = np.radians(asp[m])
-                    props['aspect'] = float(
-                        (np.degrees(np.arctan2(np.nanmean(np.sin(a)),
-                                               np.nanmean(np.cos(a)))) + 360.0) % 360.0)
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"Could not read DEM attributes: {e}", exc_info=True)
-
-        if dem_elev is None:
+        terrain = self._basin_terrain(gdf)
+        slope = terrain.mean_slope_degrees if terrain else None
+        aspect = terrain.mean_aspect if terrain else None
+        if slope is None or aspect is None:
             logger.warning("PRMS: no usable DEM; using nominal slope 5 deg and aspect 180 deg")
-        props['elev'] = self._require_mean_elevation(gdf, dem_elev)
+        else:
+            props.update(slope=slope, aspect=aspect)
+        props['elev'] = self._require_mean_elevation(gdf, terrain.mean_elevation if terrain else None)
         return props
 
     def _get_dominant_classes(self) -> dict:
