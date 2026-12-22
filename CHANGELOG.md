@@ -31,6 +31,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `symfluence.core.*` modules; ADR-0011 has the old-to-new table.
 
 ### Fixed
+- **No invented weather in SWAT, CRHM and mHM**: forcing that cannot be read, or that lacks a variable the model
+  needs, now stops preprocessing. SWAT and CRHM wrote random weather instead, and mHM wrote zero precipitation or a
+  sine-curve temperature. SWAT files made that way have `SYMFLUENCE synthetic` in the first line of `pcp1.pcp`.
+  CRHM now needs wind speed, and humidity (relative or specific), in the forcing.
+- **Basin elevation, slope and relief no longer include the DEM outside the basin** (changes generated files): WATFLOOD,
+  PRMS, SWAT, GSFLOW (generic grid mode) and the CRHM elevation bands used the whole bounding-box raster. The mean
+  moves by -311 to +291 m on 14 example domains (Bow at Banff +243 m). SWAT also finds the DEM under
+  `data/attributes/` for its slope (it used 0.05), and weights `elev_mean` by HRU area. Preprocess again and
+  recalibrate to use the new values.
+- **PRMS and CRHM aspect** (changes generated files): it is now the downslope direction clockwise from north; a
+  south-facing basin was given 90° (east) instead of 180°. In CRHM this affects `CRHM_TERRAIN_RADIATION` only.
 - **Agent approvals could lose the human's verdict**: `agent/approvals.py` wrote its request and reply files
   in place, so the MCP server could read a reply mid-write and deny the action at once with "No approval
   within 300s". Both files (and the job records the TUI polls) are now written atomically. A reply that is
