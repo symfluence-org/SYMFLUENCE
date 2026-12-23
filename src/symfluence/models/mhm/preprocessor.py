@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from symfluence.core.exceptions import ConfigurationError, FileOperationError, GeospatialError
+from symfluence.core.exceptions import ConfigurationError, FileOperationError, GeospatialError, ValidationError
 from symfluence.core.geometry_utils import calculate_catchment_centroid
 from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
 from symfluence.core.modeling.mixins.pet_calculator import PETCalculatorMixin
@@ -749,20 +749,13 @@ class MHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         # Forcing arrives under the canonical CFIF vocabulary (precipitation_flux
         # kg m-2 s-1 == mm s-1, air_temperature K) from open_canonical_forcing.
-        if 'precipitation_flux' in forcing_ds:
-            precip = self._basin_mean_series(forcing_ds, 'precipitation_flux') * 86400.0  # mm/s -> mm/day rate
-        else:
-            logger.warning("No canonical precip (precipitation_flux); using zeros")
-            precip = np.zeros(len(times))
-
-        if 'air_temperature' in forcing_ds:
-            temp = self._basin_mean_series(forcing_ds, 'air_temperature')
-            if np.nanmean(temp) > 100:   # Kelvin
-                temp = temp - 273.15
-        else:
-            logger.warning("No canonical airtemp; estimating")
-            day_frac = np.arange(len(times)) / 365.0
-            temp = 10 + 10 * np.sin(2 * np.pi * day_frac)
+        missing = [v for v in ('precipitation_flux', 'air_temperature') if v not in forcing_ds]
+        if missing:
+            raise ValidationError(f"mHM: forcing has no {' or '.join(missing)}; found {sorted(forcing_ds.data_vars)}")
+        precip = self._basin_mean_series(forcing_ds, 'precipitation_flux') * 86400.0  # mm/s -> mm/day rate
+        temp = self._basin_mean_series(forcing_ds, 'air_temperature')
+        if np.nanmean(temp) > 100:   # Kelvin
+            temp = temp - 273.15
 
         # Aggregate sub-daily forcing to daily (mHM expects daily timesteps)
         time_index = pd.DatetimeIndex(times)
