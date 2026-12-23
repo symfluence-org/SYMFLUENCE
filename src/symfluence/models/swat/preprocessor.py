@@ -26,6 +26,7 @@ import numpy as np
 import xarray as xr
 
 from symfluence.core.exceptions import ConfigurationError, FileOperationError
+from symfluence.core.geometry_utils import mean_elevation_attribute
 from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
 from symfluence.core.registries import R
 
@@ -132,8 +133,7 @@ class SWATPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             # Get simulation dates
             start_date, end_date = self._get_simulation_dates()
 
-            # Fail on unknown basin geometry here: the forcing generator treats
-            # any error as missing forcing and tries synthetic weather.
+            # Fail on unknown basin geometry before writing any file.
             self._get_catchment_properties()
 
             # Generate forcing files from ERA5
@@ -206,10 +206,15 @@ class SWATPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         if not np.isfinite(area_m2) or area_m2 <= 0:
             raise ConfigurationError("SWAT: catchment area must be finite and positive; check the shapefile")
 
+        terrain = self._basin_terrain(gdf)
         # The shapefile attribute comes first here, then the DEM.
-        elev = float(gdf['elev_mean'].iloc[0]) if 'elev_mean' in gdf.columns else None
+        elev = mean_elevation_attribute(gdf)
         if elev is None or not elev > -500.0:  # absent, NaN or a nodata value
-            elev = self._require_mean_elevation(gdf, self._mean_dem_elev())
+            elev = self._require_mean_elevation(gdf, terrain.mean_elevation if terrain else None)
+        slope = terrain.mean_slope if terrain else None
+        if slope is None:
+            logger.warning("SWAT: no usable DEM; using nominal slope 0.05 m/m")
+            slope = 0.05
 
         cls = self._dominant_classes()
         self._catch_props = {
@@ -218,62 +223,12 @@ class SWATPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             'area_m2': area_m2,
             'area_km2': area_m2 / 1e6,
             'elev': elev,
-            'slope': self._mean_dem_slope(),
+            'slope': float(np.clip(slope, 0.001, 1.0)),
             'lulc': cls['lulc'],
             'hydgrp': cls['hydgrp'],
             'cn2': cls['cn2'],
         }
         return self._catch_props
-
-    def _mean_dem_elev(self) -> Optional[float]:
-        """Mean elevation (m) of the domain DEM, or None without a usable one."""
-        try:
-            import rasterio
-            dd = self.project_attributes_dir / 'elevation' / 'dem'
-            dems = sorted(dd.glob('*_elv.tif')) if dd.exists() else []
-            if dems:
-                with rasterio.open(dems[0]) as src:
-                    a = src.read(1).astype('float64')
-                    nd = src.nodata
-                m = np.isfinite(a) & (a > -100.0)
-                if nd is not None:
-                    m &= a != nd
-                if m.any():
-                    return float(a[m].mean())
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"Could not read DEM elevation: {e}", exc_info=True)
-        return None
-
-    def _mean_dem_slope(self) -> float:
-        """Mean catchment slope (m/m) from the DEM (fallback 0.05)."""
-        try:
-            import rasterio
-            dd = self.project_dir / 'attributes' / 'elevation' / 'dem'
-            dems = sorted(dd.glob('*_elv.tif')) if dd.exists() else []
-            if dems:
-                with rasterio.open(dems[0]) as src:
-                    a = src.read(1).astype('float64')
-                    nd = src.nodata
-                    xr_, yr_ = src.res
-                    geo = src.crs is not None and src.crs.is_geographic
-                    bnds = src.bounds
-                m = np.isfinite(a) & (a > -100.0)
-                if nd is not None:
-                    m &= a != nd
-                if m.sum() > 4:
-                    if geo:
-                        lat0 = np.radians((bnds.bottom + bnds.top) / 2.0)
-                        xm = abs(xr_) * 111320.0 * max(np.cos(lat0), 0.1)
-                        ym = abs(yr_) * 111320.0
-                    else:
-                        xm, ym = abs(xr_), abs(yr_)
-                    z = np.where(m, a, np.nan)
-                    dy, dx = np.gradient(z, ym, xm)
-                    slope = np.hypot(dx, dy)
-                    return float(np.clip(np.nanmean(slope[m]), 0.001, 1.0))
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"Could not read DEM slope: {e}", exc_info=True)
-        return 0.05
 
     def _dominant_classes(self) -> dict:
         """Dominant land-use (SWAT 4-char LULC) and soil hydrologic group from
@@ -327,10 +282,8 @@ class SWATPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         # A legacy untokened store can still mix remaps (a 1-HRU lumped basin
         # average beside a 12-band elevation split). open_canonical_forcing
-        # refuses to merge mixed spatial shapes and raises ("hru {1, 12}"), which
-        # the forcing generator would otherwise swallow and replace with
-        # FABRICATED synthetic weather. Pick one spatially-compatible remap
-        # (mirrors mHM/RHESSys #376).
+        # refuses to merge mixed spatial shapes and raises ("hru {1, 12}").
+        # Pick one spatially-compatible remap (mirrors mHM/RHESSys #376).
         forcing_files = self._select_forcing_files(forcing_files)
 
         logger.info(f"Loading forcing from {len(forcing_files)} files")

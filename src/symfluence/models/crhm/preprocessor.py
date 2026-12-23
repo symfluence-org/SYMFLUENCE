@@ -23,6 +23,7 @@ import xarray as xr
 from symfluence.core.exceptions import ConfigurationError, ValidationError
 from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
 from symfluence.core.modeling.spatial_modes import SpatialMode
+from symfluence.core.modeling.utilities.basin_terrain import read_basin_terrain
 from symfluence.core.registries import R
 
 logger = logging.getLogger(__name__)
@@ -192,7 +193,7 @@ class CRHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
     def _get_elevation_bands(self, total_area_km2: float):
         """
-        Derive fixed-width elevation bands from the catchment DEM.
+        Derive fixed-width elevation bands from the DEM pixels inside the basin.
 
         Returns a list of {'elev': mean_elev_m, 'area_km2': band_area} dicts
         (ordered low -> high) plus the area-weighted mean elevation, which is
@@ -214,49 +215,17 @@ class CRHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
                                  for e, a in zip(elevations, areas)]
                         return bands, float(np.average(elevations, weights=areas))
 
-        try:
-            import rasterio  # local import: only needed when bands are enabled
-        except ImportError:
-            logger.warning("rasterio unavailable; cannot build elevation bands")
-            return None, None
-
         dem_path = self._find_dem_path()
         if dem_path is None:
             logger.warning("No DEM found; falling back to lumped CRHM (1 HRU)")
             return None, None
 
-        with rasterio.open(dem_path) as src:
-            arr2d = src.read(1).astype('float64')
-            nodata = src.nodata
-            xres, yres = src.res
-            bnds = src.bounds
-            is_geographic = src.crs is not None and src.crs.is_geographic
-
-        valid = np.isfinite(arr2d) & (arr2d > -100.0)
-        if nodata is not None:
-            valid &= arr2d != nodata
-        if int(valid.sum()) == 0:
-            logger.warning("DEM has no valid pixels; falling back to lumped CRHM")
+        terrain = read_basin_terrain(dem_path, self._read_catchment_polygons())
+        if terrain is None:
+            logger.warning("DEM has no valid pixels in the basin; falling back to lumped CRHM")
             return None, None
 
-        # Per-pixel slope (deg) and aspect (deg, 0=N) for terrain radiation.
-        slope2d = aspect2d = None
-        if self.use_terrain_radiation:
-            if is_geographic:
-                lat0 = np.radians((bnds.bottom + bnds.top) / 2.0)
-                xres_m = abs(xres) * 111320.0 * max(np.cos(lat0), 0.1)
-                yres_m = abs(yres) * 111320.0
-            else:
-                xres_m, yres_m = abs(xres), abs(yres)
-            z = np.where(valid, arr2d, np.nan)
-            dzdy, dzdx = np.gradient(z, yres_m, xres_m)
-            slope2d = np.degrees(np.arctan(np.hypot(dzdx, dzdy)))
-            aspect2d = (np.degrees(np.arctan2(-dzdy, dzdx)) + 360.0) % 360.0
-
-        arr = arr2d[valid]
-        sl = slope2d[valid] if slope2d is not None else None
-        asp = aspect2d[valid] if aspect2d is not None else None
-
+        arr = terrain.elevation
         size = self.elev_band_size
         lo_edge = np.floor(arr.min() / size) * size
         hi_edge = np.ceil(arr.max() / size) * size
@@ -273,12 +242,10 @@ class CRHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
                 'elev': float(arr[sel].mean()),
                 'area_km2': total_area_km2 * (n / npix),
             }
-            if sl is not None and asp is not None:
-                band['slope'] = float(np.nanmean(sl[sel]))
-                a = np.radians(asp[sel])
-                band['aspect'] = float(
-                    (np.degrees(np.arctan2(np.nanmean(np.sin(a)),
-                                           np.nanmean(np.cos(a)))) + 360.0) % 360.0)
+            if self.use_terrain_radiation:
+                pixels = terrain.select(sel)
+                band['slope'] = pixels.mean_slope_degrees or 0.0
+                band['aspect'] = pixels.mean_aspect or 0.0
             bands.append(band)
 
         if len(bands) < 2:
@@ -320,13 +287,8 @@ class CRHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         start_date, end_date = self._get_simulation_dates()
 
-        # Try to load forcing data
-        try:
-            forcing_ds = self._load_forcing_data()
-            self._write_obs_file(forcing_ds, obs_path, start_date, end_date)
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"Could not load forcing data: {e}, using synthetic", exc_info=True)
-            self._generate_synthetic_obs(obs_path, start_date, end_date)
+        # An unreadable forcing raises; weather is never invented.
+        self._write_obs_file(self._load_forcing_data(), obs_path, start_date, end_date)
 
         logger.info(f"Observation file written: {obs_path}")
 
@@ -370,8 +332,7 @@ class CRHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         # Variable mapping from ERA5/forcing names to CRHM names
         var_map = {
             # NOTE: includes CARRA/SUMMA-style names (airtemp, pptrate, windspd,
-            # SWRadAtm). Without them every variable fell back to SYNTHETIC data
-            # (constant-ish temp ramp, ~5x-low precip) -> meaningless simulation.
+            # SWRadAtm).
             't': ['air_temperature', 'temperature', 'tas', 'temp', 't2m', 'airtemp'],
             'p': ['precipitation_flux', 'precipitation', 'pr', 'precip', 'tp', 'pptrate'],
             'rh': ['rh', 'relative_humidity', 'hurs'],
@@ -441,52 +402,38 @@ class CRHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
                     found = True
                     break
 
+            if not found and crhm_var == 'rh':
+                rh = self._rh_from_specific_humidity(forcing_ds, data_columns['t'])
+                if rh is not None:
+                    data_columns['rh'] = rh
+                    found = True
             if not found:
-                # Generate synthetic values for missing variables
-                n = len(time_index)
-                day_frac = np.arange(n) / 24.0
-
-                if crhm_var == 't':
-                    data_columns[crhm_var] = 5.0 + 10.0 * np.sin(2 * np.pi * day_frac / 365)
-                elif crhm_var == 'p':
-                    data_columns[crhm_var] = np.random.exponential(0.1, n)
-                elif crhm_var == 'rh':
-                    # Derive from specific humidity if available
-                    derived = False
-                    if 't' in data_columns:
-                        for q_name in ['specific_humidity', 'huss', 'q', 'spechum']:
-                            if q_name in forcing_ds:
-                                q_data = forcing_ds[q_name].values
-                                if q_data.ndim > 1:
-                                    while q_data.ndim > 1:
-                                        q_data = np.nanmean(q_data, axis=-1)
-                                q_data = q_data[:n]
-                                temp_c = data_columns['t']
-                                es = 610.8 * np.exp(17.27 * temp_c / (temp_c + 237.3))
-                                # Approximate pressure
-                                p_pa = 101325.0 * np.exp(-1000.0 / 8500.0)
-                                if 'surface_air_pressure' in forcing_ds:
-                                    p_pa = forcing_ds['surface_air_pressure'].values.reshape(n, -1).mean(axis=1)
-                                e = q_data * p_pa / (0.622 + 0.378 * q_data)
-                                rh = np.clip(e / es * 100.0, 0, 100)
-                                data_columns[crhm_var] = rh
-                                derived = True
-                                logger.info(f"Derived RH from specific humidity ({q_name})")
-                                break
-                    if not derived:
-                        data_columns[crhm_var] = 60.0 * np.ones(n)
-                        logger.warning("Using default RH=60%")
-                elif crhm_var == 'u':
-                    data_columns[crhm_var] = np.abs(np.random.normal(3.0, 1.0, n))
-                elif crhm_var == 'Qsi':
-                    data_columns[crhm_var] = np.maximum(
-                        0, 200 + 150 * np.sin(2 * np.pi * (day_frac - 80) / 365)
-                    )
-                if crhm_var != 'rh' or not derived:
-                    logger.warning(f"Variable {crhm_var} not found in forcing, using synthetic")
+                raise ValidationError(
+                    f"CRHM: no forcing variable for '{crhm_var}' (looked for {', '.join(candidates)}"
+                    f"{' and specific humidity' if crhm_var == 'rh' else ''}); found {sorted(forcing_ds.data_vars)}")
 
         # Write the .obs file
         self._write_obs_text(obs_path, time_index + pd.Timedelta(seconds=dt_seconds), data_columns)
+
+    @staticmethod
+    def _rh_from_specific_humidity(forcing_ds: xr.Dataset, temp_c: np.ndarray) -> Optional[np.ndarray]:
+        """Relative humidity (%) from specific humidity, or None without one."""
+        n = len(temp_c)
+        for q_name in ['specific_humidity', 'huss', 'q', 'spechum']:
+            if q_name in forcing_ds:
+                q_data = forcing_ds[q_name].values
+                while q_data.ndim > 1:
+                    q_data = np.nanmean(q_data, axis=-1)
+                q_data = q_data[:n]
+                es = 610.8 * np.exp(17.27 * temp_c / (temp_c + 237.3))
+                # Approximate pressure
+                p_pa = 101325.0 * np.exp(-1000.0 / 8500.0)
+                if 'surface_air_pressure' in forcing_ds:
+                    p_pa = forcing_ds['surface_air_pressure'].values.reshape(n, -1).mean(axis=1)
+                e = q_data * p_pa / (0.622 + 0.378 * q_data)
+                logger.info(f"Derived RH from specific humidity ({q_name})")
+                return np.clip(e / es * 100.0, 0, 100)
+        return None
 
     def _write_obs_text(
         self,
@@ -541,30 +488,6 @@ class CRHMPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             lines.append(line)
 
         obs_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-
-    def _generate_synthetic_obs(
-        self,
-        obs_path: Path,
-        start_date: datetime,
-        end_date: datetime
-    ) -> None:
-        """Generate synthetic observation data for testing."""
-        self._get_catchment_properties()
-        dates = pd.date_range(start_date, end_date, freq='h')
-        n = len(dates)
-
-        day_frac = np.arange(n) / 24.0
-
-        data_columns = {
-            't': 5.0 + 10.0 * np.sin(2 * np.pi * day_frac / 365),
-            'rh': 60.0 + 20.0 * np.sin(2 * np.pi * day_frac / 365 + np.pi),
-            'p': np.random.exponential(0.1, n),
-            'u': np.abs(np.random.normal(3.0, 1.0, n)),
-            'Qsi': np.maximum(0, 200 + 150 * np.sin(2 * np.pi * (day_frac - 80) / 365)),
-        }
-
-        self._write_obs_text(obs_path, dates, data_columns)
-        logger.info(f"Synthetic observation file written: {obs_path}")
 
     # Module version string used when writing the Modules section.
     # CRHM parses "<module> <DLLName> <version>" for each line.
