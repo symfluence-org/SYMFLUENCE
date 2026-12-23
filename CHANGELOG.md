@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `symfluence.core.*` modules; ADR-0011 has the old-to-new table.
 
 ### Fixed
+- **pandas 3 readiness**: time steps in forecast verification, KiWIS interval means, HYPE forcing and the ParFlow
+  Snow-17 cache no longer assume nanosecond time stamps, and `read_zrxp` no longer writes into a read-only array.
+  The `pandas<3` pin stays, because `copulae` requires it.
 - **No invented weather in SWAT, CRHM and mHM**: forcing that cannot be read, or that lacks a variable the model
   needs, now stops preprocessing. SWAT and CRHM wrote random weather instead, and mHM wrote zero precipitation or a
   sine-curve temperature. SWAT files made that way have `SYMFLUENCE synthetic` in the first line of `pcp1.pcp`.

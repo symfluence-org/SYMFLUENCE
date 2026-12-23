@@ -70,7 +70,7 @@ def complete_day_window(
     if step_seconds is None:
         if len(idx) < 2:
             return idx[0].normalize(), idx[-1].normalize(), [], []
-        step_seconds = float(np.median(np.diff(idx.asi8)) / 1e9)
+        step_seconds = float(np.median(np.diff(idx.as_unit('ns').asi8)) / 1e9)
     if not step_seconds or step_seconds <= 0 or step_seconds >= 86400:
         return idx[0].normalize(), idx[-1].normalize(), [], []
     expected = int(round(86400 / step_seconds))
@@ -460,7 +460,7 @@ class HYPEForcingProcessor(BaseForcingProcessor):
         frame = pd.concat(chunks).sort_index()
         if frame.index.has_duplicates or frame.columns.has_duplicates:
             raise ValidationError(f'Duplicate {variable} timestamps or IDs')
-        dt = np.diff(frame.index.asi8) / 1e9
+        dt = np.diff(frame.index.as_unit('ns').asi8) / 1e9
         if not len(dt) or dt[0] <= 0 or not np.all(dt == dt[0]) or 86400 % dt[0] != 0:
             raise ValidationError(f'{variable} forcing must have a regular timestep dividing one day')
         if not np.isfinite(frame.to_numpy()).all():
