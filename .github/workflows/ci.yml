@@ -59,7 +59,10 @@ jobs:
         run: |
           uv export --quiet --locked --no-dev --no-emit-project \
             --output-file /tmp/symfluence-runtime.txt
-          uvx pip-audit -r /tmp/symfluence-runtime.txt --no-deps
+          # CVE-2026-137940: Pillow ImageMath crashes on INT32_MIN / -1. No release
+          # fixes it (13.0.0 is the latest, 2026-12-22) and SYMFLUENCE does not
+          # import Pillow. Remove the exception once a fixed Pillow can be locked.
+          uvx pip-audit -r /tmp/symfluence-runtime.txt --no-deps --ignore-vuln CVE-2026-137940
 
       - name: Lint with ruff
         run: |
