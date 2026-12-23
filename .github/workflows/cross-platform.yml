@@ -262,6 +262,12 @@ jobs:
   # ===========================================================================
   binary-validation-matrix:
     name: Binary Validation (${{ matrix.os }})
+    # The three matrices run one after another so that this workflow asks for one
+    # macOS runner at a time. GitHub drops a job that has waited 15 minutes for a
+    # runner, and queued side by side the macOS legs waited for each other
+    # (2026-12-18, 2026-12-21). `!cancelled()`: a failure must not skip the rest.
+    needs: unit-tests-matrix
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
 
@@ -655,6 +661,8 @@ jobs:
   # ===========================================================================
   integration-tests-matrix:
     name: Integration Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    needs: binary-validation-matrix  # one macOS runner at a time, see above
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
 
