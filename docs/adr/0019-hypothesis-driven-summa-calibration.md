@@ -129,24 +129,23 @@ coefficient ranges (≤ 20 runs). The ledger then shows what the reasoning achie
 
 ### 6. Where it runs
 
-- **Reasoning, diagnostics, routing and scoring: on the Mac.** The model output needed for scoring is small, and
-  dRoute already runs on the Mac (`~/repos/dRoute` build).
-- **SUMMA runs: on the server** (24 cores, 23 GB RAM). They go through the existing `national_remote` driver
-  (`done_*.json` polling, fetch, clean-up), which already pauses for forecast cycles.
-- The Mac is not suitable as the main SUMMA host:
-  - no SUMMA build (it needs gfortran and netCDF-Fortran installed by the user);
-  - 10 cores;
-  - only ~13 GB of free disk (97 % full).
-
-  Once SUMMA is built there, it could take land-only and probe runs as a second worker.
+- **Reasoning, diagnostics, routing and scoring: on the Mac.** dRoute already runs there (`~/repos/dRoute`
+  build).
+- **SUMMA runs on both machines.** The Mac has the same `summa-glacier` build as the server (commit b851c3df,
+  `SYMFLUENCE_data/installs/summa-glacier/bin/summa.exe`).
+  - **The Mac** (Apple M5, 10 cores, 24 GB RAM) takes P1 and the early hypothesis runs while round 2 occupies the
+    server. It has fast single cores, which suits the straggler-dominated ice runs and the small probe models.
+    Disk is the constraint, so runs keep daily output only and clean up after scoring.
+  - **The server** (24 cores) joins through the existing `national_remote` driver (`done_*.json` polling, fetch,
+    clean-up, pausing for forecast cycles) once round 2 finishes.
 
 ## Phases
 
 | Phase | Work | Server cores |
 |---|---|---|
 | P0 (now, alongside round 2) | Attribute layers per HRU (SoilGrids, geology, wetness, impervious, ice cap). Transfer-function module with prior table and tests. Diagnostic report generator (signatures, MODIS fSCA/albedo, mass balance). Ledger tooling. Domain splitting, block rebalancing, probe sub-models | none |
-| P1 | Benchmark the prior (transfer functions at default γ) and round-2's best through the diagnostics. Sensitivity screen of γ on probes | few |
-| P2 | Hypothesis loop, ~15–25 iterations | after round 2 finishes (~mid-January), or by stopping round 2 early |
+| P1 | Benchmark the prior (transfer functions at default γ) and round-2's best through the diagnostics. Sensitivity screen of γ on probes | none (Mac) |
+| P2 | Hypothesis loop, ~15–25 iterations | Mac first; the server joins after round 2 finishes (~mid-January) |
 | P3 | Endgame polish; held-out and validation scoring; national rerun with the winner; write-up | full |
 
 ## Consequences
@@ -162,10 +161,9 @@ coefficient ranges (≤ 20 runs). The ledger then shows what the reasoning achie
 
 ## Open questions
 
-1. Data downloads: SoilGrids 250 m (sand, clay, organic carbon, bulk density; a few hundred MB for Iceland) and the
-   Icelandic geology map 1:600k (Náttúrufræðistofnun) at full resolution. Both need approval, and the Mac's disk is
-   nearly full.
-2. Whether to stop round 2 early to start P2 sooner. The recommendation is no: a completed DDS control is what
-   makes the comparison credible.
+1. ~~Data downloads~~ Done 2026-12-24 (approved):
+   - SoilGrids 2.0: sand, silt, clay, soc, bdod and cfvo at 6 depths, 79 MB, in `landslikan/data/raw/soilgrids`.
+   - NÍ geology 1:600k: units, Holocene lavas and age classes from the NÍ WFS, in `landslikan/data/raw/geology`.
+2. ~~Stop round 2 early?~~ No (decided 2026-12-24): it runs to completion as the DDS control.
 3. Weighting of snow cover and albedo in the objective, versus using them only as Pareto checks (proposed: checks
    only, so the round-2 comparison stays like-for-like).
