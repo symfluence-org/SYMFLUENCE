@@ -53,17 +53,22 @@ def blocks(hrus: pd.DataFrame, run: str, n: int) -> list:
 
 
 def run_chunk(domain: Path, run: str, tag: str, start: str, end: str, forcing: list, out: Path, init: str,
-              procs: int, exe: Path = EXE, niceness: int = 0, restart: str = 'e', timeout_s: float | None = None
-              ) -> list:
+              procs: int, exe: Path = EXE, niceness: int = 0, restart: str = 'e', timeout_s: float | None = None,
+              n_blocks: int | None = None, prior_s: dict | None = None) -> list:
     """Run every GRU block of one run over [start, end] (SUMMA time strings, 3-h period ends) from `init`,
     writing restarts at SUMMA's -r frequency `restart` (e: the end; d: every day, for a state inside the run).
-    `timeout_s`: kill a block running longer (a GRU can stall at 100 % CPU without advancing, ADR 0017) and fail."""
+    `timeout_s`: kill a block running longer (a GRU can stall at 100 % CPU without advancing, ADR 0017) and fail.
+    `n_blocks` (> procs): smaller blocks from a queue served by `procs` workers, so one slow GRU no longer holds a
+    whole block of others; `prior_s` ({first GRU: seconds} of an earlier run with the same blocks) starts the
+    slowest first. Block times go to <out>/blocks_<run>_<tag>.json."""
     hrus = pd.read_csv(domain / 'settings' / 'SUMMA' / 'hrus.csv')
     flist = domain / 'settings' / 'SUMMA' / run / f'forcing_{tag}.txt'
     flist.write_text(''.join(f'{f}\n' for f in forcing))
     out.mkdir(parents=True, exist_ok=True)
     fm = N.write_filemanager(domain, run, start, end, flist.name, out, f'{run}_{tag}', init=init)
-    jobs = blocks(hrus, run, procs)
+    jobs = blocks(hrus, run, max(n_blocks or procs, procs))
+    if prior_s:
+        jobs.sort(key=lambda j: -prior_s.get(j[0], prior_s.get(str(j[0]), 0.0)))
     nice = ['nice', '-n', str(niceness)] if niceness else []
 
     def one(job):
@@ -81,8 +86,9 @@ def run_chunk(domain: Path, run: str, tag: str, start: str, end: str, forcing: l
                 f.write(f'\nKILLED: block ran longer than {timeout_s:.0f} s\n')
                 rc = -9
         return s, c, rc, time.time() - t, log
-    with ThreadPoolExecutor(len(jobs)) as ex:
+    with ThreadPoolExecutor(min(procs, len(jobs))) as ex:
         res = list(ex.map(one, jobs))
+    (out / f'blocks_{run}_{tag}.json').write_text(json.dumps({r[0]: round(r[3], 1) for r in res}))
     bad = [r for r in res if r[2] != 0 or 'finished simulation successfully' not in r[4].read_text()]
     if bad:
         raise ModelExecutionError(f'{run} {tag}: {len(bad)} blocks failed, e.g. {bad[0][4]}')
@@ -144,13 +150,15 @@ def route(fabric_dir: Path, runoff: pd.DataFrame, dt: float = 3600.0, enable_gro
 
 def run_both(domain: Path, tag: str, start: str, end: str, forcing: dict, out: Path, init: dict, procs: dict,
              exe: Path = EXE, niceness: int = 0, restart: str = 'e', merge: bool = True,
-             timeout_s: float | None = None) -> dict:
+             timeout_s: float | None = None, n_blocks: dict | None = None, prior_s: dict | None = None) -> dict:
     """Run the ice and land runs side by side over [start, end] and merge each run's block restarts into
-    settings/SUMMA/<run>/restart_<run>_<tag>.nc; returns {run: {wall_s, slowest_s, blocks, restart}}."""
+    settings/SUMMA/<run>/restart_<run>_<tag>.nc; returns {run: {wall_s, slowest_s, blocks, restart}}.
+    `n_blocks`, `prior_s`: per run, as run_chunk."""
     def one(run):
         t = time.time()
         res = run_chunk(domain, run, tag, start, end, forcing[run], out / run, init[run], procs[run], exe=exe,
-                        niceness=niceness, restart=restart, timeout_s=timeout_s)
+                        niceness=niceness, restart=restart, timeout_s=timeout_s,
+                        n_blocks=(n_blocks or {}).get(run), prior_s=(prior_s or {}).get(run))
         name = merge_restarts(out / run, domain / 'settings' / 'SUMMA' / run, f'{run}_{tag}') if merge else None
         return run, dict(wall_s=round(time.time() - t), slowest_s=round(max(r[3] for r in res)), blocks=len(res),
                          restart=name)
