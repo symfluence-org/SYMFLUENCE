@@ -31,7 +31,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install uv
-        uses: astral-sh/setup-uv@e92bafb6253dcd438e0484186d7669ea7a8ca1cc # v6
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v6
         with:
           version: "0.10.4"
 
@@ -47,7 +47,7 @@ jobs:
           uv run python -m sphinx -M html docs/source docs/_build -W --keep-going
 
       - name: Upload built docs
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: symfluence-docs-html
           path: docs/_build/html
