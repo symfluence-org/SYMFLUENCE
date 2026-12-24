@@ -209,7 +209,7 @@ docs = [
 # Interactive development
 notebook = [
   "jupyterlab>=4.0.0,<5.0.0",
-  "ipykernel>=6.20.0,<7.0.0",
+  "ipykernel>=6.20.0,<8.0.0",
 ]
 # Panel-based web GUI
 gui = [
