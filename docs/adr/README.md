@@ -48,6 +48,7 @@ Keep them short — an ADR is a record, not a design document.
 | [0016](0016-national-parflow-clm.md) | National ParFlow-CLM (Iceland, landslíkan, paradigm 3) | Accepted |
 | [0017](0017-national-summa-calibration.md) | National SUMMA calibration (Iceland, landslíkan, paradigm 1) | Accepted |
 | [0018](0018-two-distributions-and-the-symfluence-models-package.md) | Two distributions, and the models package is top-level `symfluence_models` | Accepted |
+| [0019](0019-hypothesis-driven-summa-calibration.md) | Hypothesis-driven SUMMA calibration with LLM reasoning (round 3) | Proposed |
 
 ADR-0000 records the baseline decisions the codebase was built on, written
 down retroactively when the ADR practice was adopted; ADR-0001 onward record
