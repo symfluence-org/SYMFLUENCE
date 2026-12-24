@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [0.11.0] - 2026-12-24
+
+**Before you upgrade:** WATFLOOD, PRMS, SWAT, GSFLOW (generic grid mode) and CRHM setups need preprocessing again, and
+calibrated ones need recalibrating (see Fixed). External model plugins must be upgraded together with this release.
+
+### Added
+- **National SUMMA calibration round 2 (ADR 0017)**: `national_calibration.py` can split soil and aquifer parameters
+  by Holocene-lava class (`--param-set r2`), penalise errors in glacier mass balance (`--mb-weight`), start from an
+  earlier round's best (`--x0`) and stop a stalled evaluation (`--timeout-h`).
+- **Licence texts in the binary archives**: every `symfluence-tools` archive now has the licences of its tools and
+  libraries, `THIRD_PARTY_LICENSES.md` and `SOURCE_OFFER.md`.
+
 ### Changed
 - **Benchmark scores change with hydrobm 1.1**: the `monthly_rainfall_runoff_ratio_*` benchmarks now predict (and
   score) zero flow in months without rain or melt, which were skipped before, so they can score much lower in cold,
@@ -22,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Older plugin releases import the removed paths, so their models are missing from the registry.
 
 ### Removed
+- **RHESSys, WMFire and WRF-Hydro are no longer in the prebuilt binaries or the npm package**, because their licences do
+  not allow it. Build them with `symfluence binary install rhessys` (or `wmfire`, `wrfhydro`).
 - **The remaining 21 back-compat shim modules** (ADR-0011): `symfluence.models.{adapters,base,execution,
   mixins,spatial_modes,state,utilities}` and their submodules, `symfluence.optimization.optimizers`,
   `symfluence.optimization.workers.{base_worker,inmemory_worker}`,
