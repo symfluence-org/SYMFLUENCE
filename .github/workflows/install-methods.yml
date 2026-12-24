@@ -97,7 +97,7 @@ jobs:
 
       - name: Set up Miniconda (conda method)
         if: matrix.method == 'conda'
-        uses: conda-incubator/setup-miniconda@fc2d68f6413eb2d87b895e92f8584b5b94a10167 # v3
+        uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
         with:
           # Install into a named environment rather than `base`. `python-version`
           # only governs the environment this action provisions; `base` keeps
