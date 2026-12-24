@@ -25,7 +25,8 @@ from typing import Dict, List, Optional
 import numpy as np
 import xarray as xr
 
-from symfluence.core.exceptions import FileOperationError
+from symfluence.core.exceptions import ConfigurationError, FileOperationError
+from symfluence.core.geometry_utils import mean_elevation_attribute
 from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
 from symfluence.core.registries import R
 
@@ -132,6 +133,9 @@ class SWATPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
             # Get simulation dates
             start_date, end_date = self._get_simulation_dates()
 
+            # Fail on unknown basin geometry before writing any file.
+            self._get_catchment_properties()
+
             # Generate forcing files from ERA5
             self.forcing_generator.generate_forcing_files(start_date, end_date)
 
@@ -177,112 +181,54 @@ class SWATPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
         Returns:
             Dict with centroid lat/lon, area, elevation, mean slope, and the
             dominant land-use / soil-hydrologic-group / CN2 for the lumped HRU.
+
+        Raises:
+            ConfigurationError: if the area, location or mean elevation
+                cannot be determined.
         """
         if self._catch_props is not None:
             return self._catch_props
-        try:
-            import geopandas as gpd
-            catchment_path = self.get_catchment_path()
-            if catchment_path.exists():
-                gdf = gpd.read_file(catchment_path)
-                if gdf.crs is None:
-                    gdf = gdf.set_crs(epsg=4326)
+        gdf = self._read_catchment_polygons()
 
-                # Centroid in GEOGRAPHIC degrees. The shapefile is often in a
-                # projected CRS (e.g. EPSG:3057 metres); a centroid taken there
-                # yields lon/lat in metres -> an absurd UTM zone and wrong area.
-                if gdf.crs.is_geographic:
-                    cpt = gdf.to_crs(epsg=3857).geometry.centroid.to_crs(epsg=4326).iloc[0]
-                else:
-                    cpt = gdf.geometry.centroid.to_crs(epsg=4326).iloc[0]
-                lon, lat = cpt.x, cpt.y
+        # Centroid in GEOGRAPHIC degrees. The shapefile is often in a
+        # projected CRS (e.g. EPSG:3057 metres); a centroid taken there
+        # yields lon/lat in metres -> an absurd UTM zone and wrong area.
+        if gdf.crs.is_geographic:
+            cpt = gdf.to_crs(epsg=3857).geometry.centroid.to_crs(epsg=4326).iloc[0]
+        else:
+            cpt = gdf.geometry.centroid.to_crs(epsg=4326).iloc[0]
+        lon, lat = cpt.x, cpt.y
 
-                # Accurate area via the UTM zone derived from the degree centroid.
-                utm_zone = int((lon + 180) / 6) + 1
-                utm_crs = f"EPSG:{(32600 if lat >= 0 else 32700) + utm_zone}"
-                area_m2 = gdf.to_crs(utm_crs).geometry.area.sum()
+        # Accurate area via the UTM zone derived from the degree centroid.
+        utm_zone = int((lon + 180) / 6) + 1
+        utm_crs = f"EPSG:{(32600 if lat >= 0 else 32700) + utm_zone}"
+        area_m2 = gdf.to_crs(utm_crs).geometry.area.sum()
+        if not np.isfinite(area_m2) or area_m2 <= 0:
+            raise ConfigurationError("SWAT: catchment area must be finite and positive; check the shapefile")
 
-                elev = float(gdf.get('elev_mean', [1000])[0]) if 'elev_mean' in gdf.columns else None
-                if elev is None:
-                    elev = self._mean_dem_elev()
+        terrain = self._basin_terrain(gdf)
+        # The shapefile attribute comes first here, then the DEM.
+        elev = mean_elevation_attribute(gdf)
+        if elev is None or not elev > -500.0:  # absent, NaN or a nodata value
+            elev = self._require_mean_elevation(gdf, terrain.mean_elevation if terrain else None)
+        slope = terrain.mean_slope if terrain else None
+        if slope is None:
+            logger.warning("SWAT: no usable DEM; using nominal slope 0.05 m/m")
+            slope = 0.05
 
-                cls = self._dominant_classes()
-                self._catch_props = {
-                    'lat': lat,
-                    'lon': lon,
-                    'area_m2': area_m2,
-                    'area_km2': area_m2 / 1e6,
-                    'elev': elev,
-                    'slope': self._mean_dem_slope(),
-                    'lulc': cls['lulc'],
-                    'hydgrp': cls['hydgrp'],
-                    'cn2': cls['cn2'],
-                }
-                return self._catch_props
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"Could not read catchment properties: {e}", exc_info=True)
-
-        return {
-            'lat': 65.0,
-            'lon': -19.0,
-            'area_m2': 1e8,
-            'area_km2': 100.0,
-            'elev': 500.0,
-            'slope': 0.05,
-            'lulc': 'RNGE',
-            'hydgrp': 'C',
-            'cn2': 78.0,
+        cls = self._dominant_classes()
+        self._catch_props = {
+            'lat': lat,
+            'lon': lon,
+            'area_m2': area_m2,
+            'area_km2': area_m2 / 1e6,
+            'elev': elev,
+            'slope': float(np.clip(slope, 0.001, 1.0)),
+            'lulc': cls['lulc'],
+            'hydgrp': cls['hydgrp'],
+            'cn2': cls['cn2'],
         }
-
-    def _mean_dem_elev(self) -> float:
-        """Mean catchment elevation from the model-ready DEM (fallback 500 m)."""
-        try:
-            import rasterio
-            dd = self.project_dir / 'attributes' / 'elevation' / 'dem'
-            dems = sorted(dd.glob('*_elv.tif')) if dd.exists() else []
-            if dems:
-                with rasterio.open(dems[0]) as src:
-                    a = src.read(1).astype('float64')
-                    nd = src.nodata
-                m = np.isfinite(a) & (a > -100.0)
-                if nd is not None:
-                    m &= a != nd
-                if m.any():
-                    return float(a[m].mean())
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"Could not read DEM elevation: {e}", exc_info=True)
-        return 500.0
-
-    def _mean_dem_slope(self) -> float:
-        """Mean catchment slope (m/m) from the DEM (fallback 0.05)."""
-        try:
-            import rasterio
-            dd = self.project_dir / 'attributes' / 'elevation' / 'dem'
-            dems = sorted(dd.glob('*_elv.tif')) if dd.exists() else []
-            if dems:
-                with rasterio.open(dems[0]) as src:
-                    a = src.read(1).astype('float64')
-                    nd = src.nodata
-                    xr_, yr_ = src.res
-                    geo = src.crs is not None and src.crs.is_geographic
-                    bnds = src.bounds
-                m = np.isfinite(a) & (a > -100.0)
-                if nd is not None:
-                    m &= a != nd
-                if m.sum() > 4:
-                    if geo:
-                        lat0 = np.radians((bnds.bottom + bnds.top) / 2.0)
-                        xm = abs(xr_) * 111320.0 * max(np.cos(lat0), 0.1)
-                        ym = abs(yr_) * 111320.0
-                    else:
-                        xm, ym = abs(xr_), abs(yr_)
-                    z = np.where(m, a, np.nan)
-                    dy, dx = np.gradient(z, ym, xm)
-                    slope = np.hypot(dx, dy)
-                    return float(np.clip(np.nanmean(slope[m]), 0.001, 1.0))
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"Could not read DEM slope: {e}", exc_info=True)
-        return 0.05
+        return self._catch_props
 
     def _dominant_classes(self) -> dict:
         """Dominant land-use (SWAT 4-char LULC) and soil hydrologic group from
@@ -336,10 +282,8 @@ class SWATPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
         # A legacy untokened store can still mix remaps (a 1-HRU lumped basin
         # average beside a 12-band elevation split). open_canonical_forcing
-        # refuses to merge mixed spatial shapes and raises ("hru {1, 12}"), which
-        # the forcing generator would otherwise swallow and replace with
-        # FABRICATED synthetic weather. Pick one spatially-compatible remap
-        # (mirrors mHM/RHESSys #376).
+        # refuses to merge mixed spatial shapes and raises ("hru {1, 12}").
+        # Pick one spatially-compatible remap (mirrors mHM/RHESSys #376).
         forcing_files = self._select_forcing_files(forcing_files)
 
         logger.info(f"Loading forcing from {len(forcing_files)} files")

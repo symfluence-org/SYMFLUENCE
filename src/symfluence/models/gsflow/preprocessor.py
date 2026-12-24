@@ -307,30 +307,14 @@ class GSFLOWPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
                 raise FileOperationError(f'Catchment geometry not found: {cp}')
         except (OSError, RuntimeError, ValueError, KeyError, SYMFLUENCEError) as e:
             raise ConfigurationError('GSFLOW requires readable catchment geometry; refusing default basin area/location') from e
-        try:
-            import rasterio
-            dd = self.project_attributes_dir / 'elevation' / 'dem'
-            dems = sorted(dd.glob('*_elv.tif')) if dd.exists() else []
-            if dems:
-                with rasterio.open(dems[0]) as src:
-                    z = src.read(1).astype('float64'); nd = src.nodata
-                    xres, yres = src.res; geo = src.crs is not None and src.crs.is_geographic
-                    bnds = src.bounds
-                m = np.isfinite(z) & (z > -100.0)
-                if nd is not None:
-                    m &= z != nd
-                if m.any():
-                    props['elev'] = float(z[m].mean())
-                    if geo:
-                        lat0 = np.radians((bnds.bottom + bnds.top) / 2.0)
-                        xm = abs(xres) * 111320.0 * max(np.cos(lat0), 0.1); ym = abs(yres) * 111320.0
-                    else:
-                        xm, ym = abs(xres), abs(yres)
-                    dy, dx = np.gradient(np.where(m, z, np.nan), ym, xm)
-                    props['slope'] = float(np.nanmean(np.degrees(np.arctan(np.hypot(dx, dy)))[m]))
-                    props['relief'] = float(np.nanpercentile(z[m], 95) - np.nanpercentile(z[m], 5))
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"Could not read DEM attributes: {e}; defaults", exc_info=True)
+        terrain = self._basin_terrain(gdf)
+        if terrain is None:
+            logger.warning("GSFLOW: no usable DEM; using nominal elevation 500 m, slope 5 deg and relief 200 m")
+        else:
+            z = terrain.elevation
+            props['elev'] = terrain.mean_elevation
+            props['slope'] = terrain.mean_slope_degrees or props['slope']
+            props['relief'] = float(np.percentile(z, 95) - np.percentile(z, 5))
         props.setdefault('relief', 200.0)
         return props
 

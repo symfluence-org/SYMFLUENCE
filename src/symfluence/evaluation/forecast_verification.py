@@ -165,7 +165,7 @@ def _markdown(df: pd.DataFrame) -> str:
 
 
 def _step_of(index: Iterable[pd.Timestamp]) -> pd.Timedelta:
-    t = pd.DatetimeIndex(sorted(set(index)))
+    t = pd.DatetimeIndex(sorted(set(index))).as_unit('ns')  # pandas 3 may use us or s
     if len(t) < 2:
         raise EvaluationError('cannot infer a time step from fewer than two stamps; pass it explicitly')
     return pd.Timedelta(int(np.median(np.diff(t.asi8))), unit='ns')

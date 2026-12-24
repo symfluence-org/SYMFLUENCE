@@ -41,7 +41,7 @@ jobs:
       allowed: ${{ steps.verify.outputs.allowed }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Verify release branch
@@ -122,7 +122,7 @@ jobs:
           git config --global --add safe.directory '*'
 
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           fetch-depth: 0
@@ -144,7 +144,7 @@ jobs:
       # (setup-python's binary needs a newer glibc than the container has).
       - name: Set up Python
         if: matrix.container == ''
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -435,8 +435,13 @@ jobs:
 
           echo "Default tools build completed"
 
-          # Install experimental models for release
-          RELEASE_EXTRAS="vic swat prms mhm crhm wrfhydro watflood modflow parflow clmparflow pihm gsflow clm rhessys wmfire noahmp"
+          # Install additional open-source models for precompiled release.
+          # Excluded from precompiled tarballs for licensing compliance (still
+          # supported via `symfluence binary install <tool>` from source):
+          #   - rhessys, wmfire: RHESSys/RHESSys has no formal open-source license
+          #   - wrfhydro: UCAR license carries a non-commercial (no-fee) restriction
+          #     incompatible with redistributing in a GPL-3.0-compatible bundle
+          RELEASE_EXTRAS="vic swat prms mhm crhm watflood modflow parflow clmparflow pihm gsflow clm noahmp"
           for tool in $RELEASE_EXTRAS; do
             # CLM/CTSM is explicitly unsupported on Windows: its build pulls
             # external components via git-fleximod (which loops to a MemoryError
@@ -449,13 +454,8 @@ jobs:
               continue
             fi
             echo "::group::Installing $tool"
-            # RHESSys must ship patched. `--paper-repro` forces --patched
-            # because the paper's runs use the SYMFLUENCE subsurface-GW
-            # pathway, and binary_commands.py records why: "an unpatched
-            # binary silently caps calibration." This loop did not pass the
-            # flag, so released/npm RHESSys was NOT the paper's binary — it
-            # scores KGE ~0.15 against ~0.85, with nothing failing to say so.
-            # Keep this list in step with the --paper-repro behaviour.
+            # If any patched model is ever added back to RELEASE_EXTRAS (e.g.,
+            # once upstream adds an OSI license), ensure --patched is passed.
             EXTRA_INSTALL_FLAGS=""
             case "$tool" in
               rhessys) EXTRA_INSTALL_FLAGS="--patched" ;;
@@ -640,7 +640,7 @@ jobs:
       # (and keeps the backup workflow artifact) but uploads nothing.
       - name: Upload to Release
         if: steps.resolve-tag.outputs.tag != '' && (github.event_name != 'workflow_dispatch' || github.event.inputs.tag != '')
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ steps.resolve-tag.outputs.tag }}
           files: |
@@ -674,10 +674,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '20'
           registry-url: 'https://registry.npmjs.org'
@@ -779,10 +779,10 @@ jobs:
       # Needed for scripts/check_windows_dll_closure.sh below — this job
       # otherwise only consumes the published npm package.
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '20'
 
@@ -809,12 +809,22 @@ jobs:
 
           if [ -n "$TAG" ]; then
             VERSION="${TAG#v}"
-            echo "Installing symfluence@${VERSION} from npm..."
-            npm install -g "symfluence@${VERSION}"
+            PKG_SPEC="symfluence@${VERSION}"
           else
-            echo "Installing latest symfluence from npm..."
-            npm install -g symfluence
+            PKG_SPEC="symfluence"
           fi
+          # npm's CDN edge caches can lag 15-60s right after `npm publish`,
+          # returning ETARGET on the first install attempt; retry briefly.
+          for _try in 1 2 3 4 5; do
+            echo "Installing ${PKG_SPEC} from npm (attempt $_try)..."
+            if npm install -g "${PKG_SPEC}"; then break; fi
+            if [ "$_try" = 5 ]; then
+              echo "::error::npm install -g ${PKG_SPEC} failed after 5 attempts"
+              exit 1
+            fi
+            echo "Waiting 20s for npm CDN propagation..."
+            sleep 20
+          done
 
       - name: Test CLI commands
         run: |
@@ -862,7 +872,8 @@ jobs:
           # parflow-clm. `pitremove` stands in for TauDEM's 13 utilities (if the
           # TauDEM build fails, none exist). Keep this list in sync with what the
           # build actually stages, or a tool can silently stop shipping unnoticed.
-          OPTIONAL_BINS="fuse ngen vic swat prms mhm crhm wrfhydro watflood mf6 parflow parflow-clm pitremove pihm gsflow clm rhessys hype mesh noah_owp_modular"
+          # rhessys, wmfire, and wrfhydro are intentionally source-build-only.
+          OPTIONAL_BINS="fuse ngen vic swat prms mhm crhm watflood mf6 parflow parflow-clm pitremove pihm gsflow clm hype mesh noah_owp_modular"
 
           for binary in $REQUIRED_BINS; do
             if [ -f "$BIN_DIR/$binary" ] || [ -f "$BIN_DIR/$binary.exe" ]; then

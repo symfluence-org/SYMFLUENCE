@@ -25,6 +25,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+from symfluence.core.exceptions import ConfigurationError
 from symfluence.core.modeling.base.base_preprocessor import BaseModelPreProcessor
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,9 @@ class WATFLOODPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
 
             start, end = self._get_simulation_dates()
             logger.info(f"WATFLOOD preprocessing: {start:%Y-%m-%d} to {end:%Y-%m-%d}")
+
+            # Fail on unknown basin geometry before the slow forcing read.
+            self._get_catchment_properties()
 
             # Load ERA5 forcing
             hourly = self._load_era5_forcing(start, end)
@@ -104,57 +108,55 @@ class WATFLOODPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
     # Catchment geometry (from the model-ready datastore)
     # ------------------------------------------------------------------
     def _get_catchment_properties(self) -> dict:
-        """Area / centroid lat-lon / mean elevation / projected origin from the
-        catchment shapefile + DEM (replaces the Bow-at-Banff hardcoded values).
+        """Area, centroid, mean elevation and projected grid origin of the basin.
+
+        Every value is a fact about the basin, so each is derived or raises
+        ConfigurationError (this used to start from an invented 2210 km2 basin
+        at 65N 19W, 800 m). Area sets the drainage area in the shd file, the
+        latitude the evaporation radiation terms in the par file, the origin
+        and UTM zone the common grid of the shd, forcing and gauge files.
         Cached on first call."""
         if self._catch_props is not None:
             return self._catch_props
-        props = {'area_km2': 2210.0, 'lat': 65.0, 'lon': -19.0, 'elev': 800.0,
-                 'x_origin': 0.0, 'y_origin': 0.0, 'epsg': 32627}
-        try:
-            import geopandas as gpd
-            catch = self.get_catchment_path()
-            if catch and catch.exists():
-                gdf = gpd.read_file(catch)
-                if gdf.crs is None:
-                    gdf = gdf.set_crs(epsg=4326)
-                if gdf.crs.is_geographic:
-                    cpt = gdf.to_crs(epsg=3857).geometry.centroid.to_crs(epsg=4326).iloc[0]
-                else:
-                    cpt = gdf.geometry.centroid.to_crs(epsg=4326).iloc[0]
-                props['lon'], props['lat'] = float(cpt.x), float(cpt.y)
-                utm = int((props['lon'] + 180) / 6) + 1
-                props['epsg'] = (32600 if props['lat'] >= 0 else 32700) + utm
-                gproj = gdf.to_crs(epsg=props['epsg'])
-                props['area_km2'] = float(gproj.geometry.area.sum()) / 1e6
-                pc = gproj.geometry.centroid.iloc[0]
-                # 3x3 grid of 5 km cells centred on the catchment.
-                props['x_origin'] = float(pc.x) - 1.5 * 5000.0
-                props['y_origin'] = float(pc.y) - 1.5 * 5000.0
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"WATFLOOD catchment properties failed: {e}", exc_info=True)
-        props['elev'] = self._mean_dem_elev(props['elev'])
-        self._catch_props = props
-        return props
+        gdf = self._read_catchment_polygons()
+        planar = gdf.to_crs(epsg=3857) if gdf.crs.is_geographic else gdf
+        cpt = self._basin_centroid(planar.geometry).to_crs(epsg=4326).iloc[0]
+        lon, lat = float(cpt.x), float(cpt.y)
+        utm = int((lon + 180) / 6) + 1
+        epsg = (32600 if lat >= 0 else 32700) + utm
+        gproj = gdf.to_crs(epsg=epsg)
+        area_km2 = float(gproj.geometry.area.sum()) / 1e6
+        pc = self._basin_centroid(gproj.geometry).iloc[0]
+        terrain = self._basin_terrain(gdf)
+        self._catch_props = {
+            'area_km2': area_km2, 'lat': lat, 'lon': lon,
+            'elev': self._require_mean_elevation(gdf, terrain.mean_elevation if terrain else None),
+            # 3x3 grid of 5 km cells centred on the catchment.
+            'x_origin': float(pc.x) - 1.5 * 5000.0,
+            'y_origin': float(pc.y) - 1.5 * 5000.0,
+            'epsg': epsg,
+        }
+        return self._catch_props
 
-    def _mean_dem_elev(self, default: float) -> float:
-        """Mean catchment elevation (m) from the model-ready DEM."""
-        try:
-            import numpy as np
-            import rasterio
-            dd = self.project_dir / 'attributes' / 'elevation' / 'dem'
-            dems = sorted(dd.glob('*_elv.tif')) if dd.exists() else []
-            if dems:
-                with rasterio.open(dems[0]) as src:
-                    a = src.read(1).astype('float64'); nd = src.nodata
-                m = np.isfinite(a) & (a > -100.0)
-                if nd is not None:
-                    m &= a != nd
-                if m.any():
-                    return float(a[m].mean())
-        except Exception as e:  # noqa: BLE001 — model execution resilience
-            logger.warning(f"WATFLOOD DEM elevation failed: {e}", exc_info=True)
-        return default
+    @staticmethod
+    def _basin_centroid(geometry):
+        """Whole-basin centroid as a one-point GeoSeries (planar *geometry*).
+
+        The area-weighted mean of the feature centroids: the first feature's
+        alone is only one HRU of a discretised catchment."""
+        import geopandas as gpd
+
+        area = geometry.area
+        if not np.isfinite(area.sum()) or area.sum() <= 0:
+            raise ConfigurationError(
+                "WATFLOOD: the catchment shapefile has no polygon with a positive, finite area; "
+                "check its geometry and CRS.")
+        centroids = geometry.centroid
+        if len(geometry) == 1:
+            return centroids
+        return gpd.GeoSeries(gpd.points_from_xy(
+            [np.average(centroids.x, weights=area)], [np.average(centroids.y, weights=area)]),
+            crs=geometry.crs)
 
     # ------------------------------------------------------------------
     # ERA5 loading
@@ -946,8 +948,8 @@ class WATFLOODPreProcessor(BaseModelPreProcessor):  # type: ignore[misc]
     # ------------------------------------------------------------------
     def _generate_streamflow_tb0(self, start: datetime, end: datetime) -> None:
         """Generate streamflow .tb0 files from observations for each month."""
+        props = self._get_catchment_properties()
         try:
-            props = self._get_catchment_properties()
             # Gauge sits at the active (centre) cell of the 3x3 grid.
             gauge_x = int(round(props['x_origin'] + 1.5 * 5000.0))
             gauge_y = int(round(props['y_origin'] + 1.5 * 5000.0))

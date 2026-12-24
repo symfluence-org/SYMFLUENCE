@@ -7,6 +7,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+## [0.11.0] - 2026-12-24
+
+**Before you upgrade:** WATFLOOD, PRMS, SWAT, GSFLOW (generic grid mode) and CRHM setups need preprocessing again, and
+calibrated ones need recalibrating (see Fixed). External model plugins must be upgraded together with this release.
+
+### Added
+- **National SUMMA calibration round 2 (ADR 0017)**: `national_calibration.py` can split soil and aquifer parameters
+  by Holocene-lava class (`--param-set r2`), penalise errors in glacier mass balance (`--mb-weight`), start from an
+  earlier round's best (`--x0`) and stop a stalled evaluation (`--timeout-h`).
+- **Licence texts in the binary archives**: every `symfluence-tools` archive now has the licences of its tools and
+  libraries, `THIRD_PARTY_LICENSES.md` and `SOURCE_OFFER.md`.
+
+### Changed
+- **Benchmark scores change with hydrobm 1.1**: the `monthly_rainfall_runoff_ratio_*` benchmarks now predict (and
+  score) zero flow in months without rain or melt, which were skipped before, so they can score much lower in cold,
+  snowy basins. `annual_mean_flow` and `annual_median_flow` no longer get an evaluation score from a partial
+  boundary year. The other benchmarks are unchanged.
+- **National calibrations**: the HYPE, MODFLOW 6 and SUMMA calibrations share their scores in
+  `models/summa/national_scores.py` (same values). A standalone copy of `national_calibration.py` needs that file too.
+- **External model plugins must be upgraded together with this release**: the `jax` extra requires
+  `jhbv>=0.3.0`, `jhechms>=0.2.5`, `jsacsma>=0.2.6`, `jxaj>=0.2.5`, `jtopmodel>=0.2.5` and `jsnow17>=0.2.1`,
+  and the `droute` extra `droute>=0.7.0`.
+  Older plugin releases import the removed paths, so their models are missing from the registry.
+
+### Removed
+- **RHESSys, WMFire and WRF-Hydro are no longer in the prebuilt binaries or the npm package**, because their licences do
+  not allow it. Build them with `symfluence binary install rhessys` (or `wmfire`, `wrfhydro`).
+- **The remaining 21 back-compat shim modules** (ADR-0011): `symfluence.models.{adapters,base,execution,
+  mixins,spatial_modes,state,utilities}` and their submodules, `symfluence.optimization.optimizers`,
+  `symfluence.optimization.workers.{base_worker,inmemory_worker}`,
+  `symfluence.optimization.core.{base_parameter_manager,parameter_bounds_registry}`,
+  `symfluence.optimization.regionalization.strategies`, `symfluence.evaluation.metrics`,
+  `symfluence.data.utils.netcdf_utils` and `symfluence.geospatial.geometry_utils`. Import from the canonical
+  `symfluence.core.*` modules; ADR-0011 has the old-to-new table.
+
+### Fixed
+- **pandas 3 readiness**: time steps in forecast verification, KiWIS interval means, HYPE forcing and the ParFlow
+  Snow-17 cache no longer assume nanosecond time stamps, and `read_zrxp` no longer writes into a read-only array.
+  The `pandas<3` pin stays, because `copulae` requires it.
+- **No invented weather in SWAT, CRHM and mHM**: forcing that cannot be read, or that lacks a variable the model
+  needs, now stops preprocessing. SWAT and CRHM wrote random weather instead, and mHM wrote zero precipitation or a
+  sine-curve temperature. SWAT files made that way have `SYMFLUENCE synthetic` in the first line of `pcp1.pcp`.
+  CRHM now needs wind speed, and humidity (relative or specific), in the forcing.
+- **Basin elevation, slope and relief no longer include the DEM outside the basin** (changes generated files): WATFLOOD,
+  PRMS, SWAT, GSFLOW (generic grid mode) and the CRHM elevation bands used the whole bounding-box raster. The mean
+  moves by -311 to +291 m on 14 example domains (Bow at Banff +243 m). SWAT also finds the DEM under
+  `data/attributes/` for its slope (it used 0.05), and weights `elev_mean` by HRU area. Preprocess again and
+  recalibrate to use the new values.
+- **PRMS and CRHM aspect** (changes generated files): it is now the downslope direction clockwise from north; a
+  south-facing basin was given 90° (east) instead of 180°. In CRHM this affects `CRHM_TERRAIN_RADIATION` only.
+- **Agent approvals could lose the human's verdict**: `agent/approvals.py` wrote its request and reply files
+  in place, so the MCP server could read a reply mid-write and deny the action at once with "No approval
+  within 300s". Both files (and the job records the TUI polls) are now written atomically. A reply that is
+  unreadable is retried for 2 s and then denied with a message that says so; only a JSON `true` approves; and a
+  reply that lands during the last polling interval counts.
+- **No invented basin in WATFLOOD, PRMS, SWAT and GR preprocessing**: a missing or unreadable catchment
+  shapefile, a missing CRS with projected coordinates, or an unknown mean elevation now raises
+  `ConfigurationError` instead of silently using a made-up basin (WATFLOOD 2210 km² at 65°N 19°W, 800 m;
+  PRMS and SWAT 100 km², 500 m). When only the run's HRU shapefile is missing, another catchment or
+  river-basin outline of the same domain is used, with a warning. GR takes its PET latitude from the
+  river-basin shapefile in that case, not 45°N.
+- **WATFLOOD mean elevation and centroid** (changes generated files): the DEM is now found under
+  `data/attributes/`, where it was missed and 800 m was written to the shd file; for catchments with
+  several HRUs the latitude and grid origin are those of the whole basin, not the first HRU.
+- **National SUMMA calibration (ADR 0017)**: `national_calibration.py calibrate` no longer resumes a history made with
+  other parameters, bounds, mass-balance weight, window or input files (it returned the old best or compared scores of
+  different objectives); it stops with an error naming the differences. `--timeout-h` no longer counts time in which
+  SUMMA is stopped for a forecast cycle, and leaves no child process running. `--mb-weight` without overlapping
+  glacier mass-balance observations is an error instead of failing every evaluation.
+- **National modules**: `symfluence.models.summa.national_run` imports as a package module, and importing the national
+  modules no longer changes `sys.path`.
+
+---
+
 ## [0.10.2] - 2026-12-18
 
 ### Fixed

@@ -220,7 +220,7 @@ To make a model calibratable, provide a **worker** and a **parameter manager**
 (pass via `model_manifest(worker=..., parameter_manager=...)`), and one or more
 **calibration targets**.
 
-**Worker** — `BaseWorker` (`optimization/workers/base_worker.py`). Implement:
+**Worker** — `BaseWorker` (`core/calibration/workers/base_worker.py`). Implement:
 - `apply_parameters(params, settings_dir, **kw) -> bool` — write trial params to
   model files.
 - `run_model(config, settings_dir, output_dir, **kw) -> bool` — execute the model.
@@ -232,7 +232,7 @@ carries `params` (normalized [0,1]), `settings_dir`, `output_dir`, `sim_dir`,
 `proc_id`, `iteration`.
 
 **Parameter manager** — `BaseParameterManager`
-(`optimization/core/base_parameter_manager.py`). Implement `_get_parameter_names`,
+(`core/calibration/parameters/base_parameter_manager.py`). Implement `_get_parameter_names`,
 `_load_parameter_bounds` (`{name: {'min','max','transform':'log'|'linear'}}`),
 `update_model_files(params)`, `get_initial_parameters`. Base provides
 `normalize_parameters` / `denormalize_parameters` (handles log-space) and
@@ -253,7 +253,7 @@ Workers run in `process_N/` dirs created by
 `process_{id}/settings/{model}/` and `process_{id}/simulations/{exp}/{model}/`.
 
 **Regionalization** (spatially-varying params from attributes):
-`optimization/regionalization/strategies.py` — transfer function
+`core/calibration/regionalization/strategies.py` — transfer function
 `param = a + b * attribute_norm` (`TransferFunctionRegionalization`). A model
 supplies its attribute→param map, e.g.
 `models/hype/calibration/hype_regionalization.py` (`HYPE_LU_PARAM_CONFIG`,
@@ -310,11 +310,11 @@ xarray) inside methods. Line length 120, Python 3.11+.
 | Runner template (combined) | `core/modeling/templates/model_template.py` (`UnifiedModelRunner`) |
 | Preprocessor base | `core/modeling/base/base_preprocessor.py` |
 | Postprocessor base / standard | `core/modeling/base/base_postprocessor.py`, `standard_postprocessor.py` |
-| Calibration worker base | `optimization/workers/base_worker.py` (`BaseWorker`, `WorkerTask`) |
-| Parameter manager base | `optimization/core/base_parameter_manager.py` |
+| Calibration worker base | `core/calibration/workers/base_worker.py` (`BaseWorker`, `WorkerTask`) |
+| Parameter manager base | `core/calibration/parameters/base_parameter_manager.py` |
 | Optimizer algorithms | `core/calibration/optimizers/algorithms/{dds,pso,sce_ua,de}.py` |
 | Worker process dirs | `core/calibration/mixins/parallel/directory_manager.py` |
-| Regionalization | `optimization/regionalization/strategies.py` |
+| Regionalization | `core/calibration/regionalization/strategies.py` |
 | Calibration targets | `optimization/calibration_targets/`, `models/<m>/calibration/targets.py` |
 | Flagship exemplar | `models/summa/` |
 | Simple / routing exemplars | `models/gr/`, `models/mizuroute/` |
