@@ -110,7 +110,7 @@ jobs:
         # deliver the download however the step is retried, so keep the .debs in
         # actions/cache, keyed on the runner image whose package versions they
         # must match. A new image falls back to the previous cache.
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/apt-debs
           key: apt-debs-v1-${{ runner.os }}-minimal-gdal-cdo-${{ steps.aptkey.outputs.image }}
@@ -318,7 +318,7 @@ jobs:
         # deliver the download however the step is retried, so keep the .debs in
         # actions/cache, keyed on the runner image whose package versions they
         # must match. A new image falls back to the previous cache.
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/apt-debs
           key: apt-debs-v1-${{ runner.os }}-full-toolchain-${{ steps.aptkey.outputs.image }}
@@ -420,7 +420,7 @@ jobs:
 
       - name: Cache external tools
         id: cache-tools
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.SYMFLUENCE_DATA }}/installs
           key: symfluence-tools-${{ runner.os }}-${{ runner.arch }}-v5
@@ -713,7 +713,7 @@ jobs:
         # deliver the download however the step is retried, so keep the .debs in
         # actions/cache, keyed on the runner image whose package versions they
         # must match. A new image falls back to the previous cache.
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/apt-debs
           key: apt-debs-v1-${{ runner.os }}-full-toolchain-${{ steps.aptkey.outputs.image }}
@@ -815,13 +815,13 @@ jobs:
 
       - name: Cache external tools
         id: cache-tools
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.SYMFLUENCE_DATA }}/installs
           key: symfluence-tools-${{ runner.os }}-${{ runner.arch }}-v5
 
       - name: Cache raw forcing data
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.SYMFLUENCE_DATA }}/cache/raw_forcing
           key: raw-forcing-v1-${{ hashFiles('tests/configs/*.yaml', 'tests/integration/data/*.py') }}
