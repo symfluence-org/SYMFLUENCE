@@ -9,8 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
----
-
 ## [0.11.0] - 2026-12-24
 
 **Before you upgrade:** WATFLOOD, PRMS, SWAT, GSFLOW (generic grid mode) and CRHM setups need preprocessing again, and
