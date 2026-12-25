@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The Contributor License Agreement is optional**: contributions without one are licensed under GPL-3.0-or-later
+  only. The CLA check, which had stopped running, is removed.
+
 ## [0.11.0] - 2026-12-24
 
 **Before you upgrade:** WATFLOOD, PRMS, SWAT, GSFLOW (generic grid mode) and CRHM setups need preprocessing again, and
