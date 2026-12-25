@@ -103,8 +103,10 @@ COEFFS: dict[str, Coef] = {
     # --- glacier, per ice cap
     **{f'gtr_{c}': Coef(2.374, 0.0, 4.0, why='glacierTempReduction [K] on the ice cap (katabatic cooling)')
        for c in CAPS},
-    **{f'gpm_{c}': Coef(1.0, 0.5, 1.5, why='snowfall factor on the ice cap relative to fpm (CARRA precipitation '
-                                           'over the cap): separates accumulation from melt')
+    **{f'gpm_{c}': Coef(1.0, 0.5, 2.0, why='snowfall factor on the ice cap relative to fpm (CARRA precipitation '
+                                           'over the cap): separates accumulation from melt. Upper bound 2.0 '
+                                           '(was 1.5; ledger it02): reanalysis precipitation on the southern '
+                                           'Vatnajokull outlets is known to be too low, and fpm0 now carries less')
        for c in CAPS},
     # --- routing
     'routingGammaShape': Coef(4.617, 2.0, 5.0, why='hillslope routing gamma shape'),
