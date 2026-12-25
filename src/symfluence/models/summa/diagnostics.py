@@ -141,7 +141,7 @@ def domain_series(out: Path, var: str, upland: bool, hru_area: pd.Series) -> tup
                     if not upland:
                         continue
                     a = np.broadcast_to(hru_area.reindex(hid).to_numpy(float)[None, :, None], v.shape).copy()
-                a = np.where(np.isfinite(v) & (np.abs(v) < 1e8), a, 0.0)
+                a = np.where(np.isfinite(v) & (v > -999) & (v < 1e8), a, 0.0)     # -9999: fill (e.g. no snow albedo)
                 w = a.sum(2)
                 with np.errstate(invalid='ignore', divide='ignore'):
                     vals.append(pd.DataFrame(np.where(w > 0, (np.nan_to_num(v) * a).sum(2) / w, np.nan), t, hid))
