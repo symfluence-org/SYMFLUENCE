@@ -8,8 +8,11 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 const crypto = require('crypto');
-const { execSync } = require('child_process');
+const { execSync, spawnSync } = require('child_process');
 const { getPlatform, getPlatformName } = require('./lib/platform');
+const {
+  PYTHON_RANGE, installIntoPrivateEnv, privatePython, pythonCandidates, removePrivateEnv,
+} = require('./lib/python-env');
 
 const PACKAGE_VERSION = require('./package.json').version;
 const GITHUB_REPO = 'symfluence-org/SYMFLUENCE';
@@ -417,7 +420,10 @@ const RUNTIME_DEPS = [
   {
     name: 'OpenBLAS',
     detect: ['dpkg -s libopenblas0 2>/dev/null | grep "Status: install ok"',
-             'ldconfig -p 2>/dev/null | grep libopenblas'],
+             'ldconfig -p 2>/dev/null | grep libopenblas',
+             // macOS has neither of the above
+             'brew list --versions openblas',
+             'ls "$CONDA_PREFIX"/lib/libopenblas.*'],
     brew: 'openblas',
     apt: 'libopenblas0',
     dnf: 'openblas',
@@ -569,14 +575,62 @@ function tryInstallSystemDeps() {
   }
 }
 
+/** Errors that mean "not into this Python", as opposed to a broken install. */
+const BLOCKED_PYTHON = /externally-managed-environment|No virtual environment found/;
+
+/**
+ * Install `spec` into the Python that is active on this machine.
+ *
+ * Tries uv, pip3, pip in order.
+ * @param {string} spec
+ * @returns {boolean} true if one of them succeeded
+ */
+function installIntoAmbientPython(spec) {
+  const strategies = [
+    { check: 'uv --version', install: 'uv pip install --upgrade', label: 'uv' },
+    { check: 'pip3 --version', install: 'pip3 install --upgrade', label: 'pip3' },
+    { check: 'pip --version', install: 'pip install --upgrade', label: 'pip' },
+  ];
+
+  for (const { check, install, label } of strategies) {
+    if (!commandExists(check)) continue;
+
+    console.log(`   Using ${label} (${spec})...`);
+    // 10 min: heavy scientific stack (torch, geopandas, etc.) can exceed
+    // the previous 120 s budget on slow networks or under emulation.
+    const result = spawnSync(`${install} "${spec}"`, {
+      shell: true,
+      encoding: 'utf8',
+      stdio: ['inherit', 'inherit', 'pipe'],
+      timeout: 600000,
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    const stderr = result.stderr || '';
+    if (result.status === 0) {
+      if (stderr) process.stderr.write(stderr);
+      console.log(`\n✅ Python package installed via ${label}`);
+      return true;
+    }
+    if (BLOCKED_PYTHON.test(stderr)) {
+      console.log(`   ${label} cannot install into this Python (no virtual environment is active).`);
+    } else {
+      if (stderr) process.stderr.write(stderr);
+      const reason = result.error ? result.error.message : `exit code ${result.status}`;
+      console.warn(`\n⚠️  ${label} install of ${spec} failed: ${reason}`);
+    }
+  }
+  return false;
+}
+
 /**
  * Install the SYMFLUENCE Python package.
  *
- * Tries uv, pip3, pip in order. Fails the postinstall (exit 1) if none
- * succeed — the npm package is a wrapper around the Python CLI, so a missing
- * Python install means everything except the built-in commands is broken,
- * and silently warning at install time produces a confusing error at first
- * forwarded-command run.
+ * Uses the active Python if it accepts the package, and otherwise a private
+ * environment inside this npm package (see lib/python-env.js). Fails the
+ * postinstall (exit 1) if neither works — the npm package is a wrapper around
+ * the Python CLI, so a missing Python install means everything except the
+ * built-in commands is broken, and silently warning at install time produces a
+ * confusing error at first forwarded-command run.
  *
  * Set SYMFLUENCE_OPTIONAL_PYTHON=1 to opt out (e.g. when only the built-in
  * commands `version`, `path`, `help`, `info` are needed).
@@ -587,33 +641,19 @@ function tryInstallPython() {
   // Pinned first so the Python package matches this npm release; fall back to
   // latest if the pinned version is not yet on PyPI (npm and PyPI publish from
   // the same tag but land asynchronously).
-  const specs = [`symfluence==${PACKAGE_VERSION}`, 'symfluence'];
-
-  const strategies = [
-    { check: 'uv --version', install: 'uv pip install --upgrade', label: 'uv' },
-    { check: 'pip3 --version', install: 'pip3 install --upgrade', label: 'pip3' },
-    { check: 'pip --version', install: 'pip install --upgrade', label: 'pip' },
-  ];
-
-  for (const { check, install, label } of strategies) {
-    try {
-      execSync(check, { stdio: 'ignore', timeout: 10000 });
-    } catch {
-      continue; // tool not available
+  for (const spec of [`symfluence==${PACKAGE_VERSION}`, 'symfluence']) {
+    if (installIntoAmbientPython(spec)) {
+      // Left over from an earlier run, it would hide the package just installed.
+      removePrivateEnv();
+      return;
     }
-
-    for (const spec of specs) {
-      try {
-        console.log(`   Using ${label} (${spec})...`);
-        // 10 min: heavy scientific stack (torch, geopandas, etc.) can exceed
-        // the previous 120 s budget on slow networks or under emulation.
-        execSync(`${install} "${spec}"`, { stdio: 'inherit', timeout: 600000 });
-        console.log(`\n✅ Python package installed via ${label}`);
-        return;
-      } catch (err) {
-        console.warn(`\n⚠️  ${label} install of ${spec} failed: ${err.message}`);
-        // try next spec, then next strategy
-      }
+    try {
+      console.log(`\n   Creating a private Python environment for ${spec}...`);
+      const python = installIntoPrivateEnv(spec);
+      console.log(`\n✅ Python package installed in a private environment: ${python}`);
+      return;
+    } catch (err) {
+      console.warn(`\n⚠️  Private environment for ${spec} failed: ${err.message}`);
     }
   }
 
@@ -621,7 +661,7 @@ function tryInstallPython() {
     '\n❌ Could not auto-install the SYMFLUENCE Python package.\n\n' +
     '   The npm package is a wrapper around the Python CLI; without it,\n' +
     '   only the built-in commands (version, path, help, info) will work.\n\n' +
-    '   Install Python 3 and one of: uv, pip3, pip — then re-run:\n' +
+    `   Install uv, or Python ${PYTHON_RANGE} with pip — then re-run:\n` +
     '     npm install -g symfluence\n\n' +
     '   To install the npm shim alone (built-ins only), set:\n' +
     '     SYMFLUENCE_OPTIONAL_PYTHON=1\n';
@@ -642,14 +682,14 @@ function tryInstallPython() {
  * still landing, and the runtime wrapper warns on every skewed invocation.
  */
 function verifyPythonVersion(distDir) {
-  const candidates = ['python3', 'python'];
+  const own = privatePython();
 
-  for (const py of candidates) {
+  for (const py of pythonCandidates()) {
     let out;
     try {
       // stdio array keeps probe stderr (tracebacks, import warnings) out of the install log
       // 60 s: a cold first import of the scientific stack routinely exceeds 15 s
-      out = execSync(`${py} -m symfluence --version`,
+      out = execSync(`"${py}" -m symfluence --version`,
         { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'] });
     } catch {
       continue; // try next interpreter
@@ -662,7 +702,7 @@ function verifyPythonVersion(distDir) {
     } else {
       console.warn(
         `\n⚠️  Python package reports ${version || 'an unknown version'}, npm package is ${PACKAGE_VERSION}.\n` +
-        `   Sync manually with: pip install --upgrade "symfluence==${PACKAGE_VERSION}"`
+        `   Sync manually with: ${py === own ? `"${own}" -m ` : ''}pip install --upgrade "symfluence==${PACKAGE_VERSION}"`
       );
     }
     return;
@@ -732,7 +772,7 @@ async function install() {
     // Surface distro-portability issues (soname / glibc) now, not at first run.
     verifyBundledBinaries(distDir);
 
-    // Install system libraries and the Python package (uv/pip3/pip)
+    // Install system libraries and the Python package (uv/pip3/pip, or a private environment)
     tryInstallSystemDeps();
     tryInstallPython();
 
@@ -799,6 +839,9 @@ if (require.main === module) {
 // this module does not run install() — that only happens when run directly.
 module.exports = {
   assertInstallTooling,
+  checkDep,
+  RUNTIME_DEPS,
+  tryInstallPython,
   parseVersionPair,
   cmpVersion,
   hostGlibcVersion,

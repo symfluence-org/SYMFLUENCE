@@ -15,6 +15,7 @@
 const { execFileSync, execSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
+const { privatePython, pythonCandidates } = require('../lib/python-env');
 
 const pkgRoot = path.join(__dirname, '..');
 const distDir = path.join(pkgRoot, 'dist');
@@ -121,18 +122,19 @@ function parseCliVersion(output) {
 
 /**
  * Locate the Python symfluence entry-point.
- * Tries, in order: python3/python -m symfluence, then a bare `symfluence`
- * on PATH (skipping *this* script to avoid infinite recursion).
+ * Tries, in order: python -m symfluence with an activated environment, the
+ * private environment made by install.js and python3/python on PATH (see
+ * lib/python-env.js), then a bare `symfluence` on PATH (skipping *this* script to avoid infinite recursion).
  * @returns {{ exe: string, args: string[], version: string|null } | null}
  */
 function findPythonCli() {
-  // 1. Try `python -m symfluence` and `python3 -m symfluence`
-  for (const py of ['python3', 'python']) {
+  // 1. Try `<python> -m symfluence`
+  for (const py of pythonCandidates()) {
     try {
       // 60 s: a cold first import of the scientific stack (JAX, geopandas,
       // netCDF4) routinely exceeds 10 s; a short timeout here made `info`
       // silently drop the version check on freshly installed environments.
-      const out = execSync(`${py} -m symfluence --version`,
+      const out = execSync(`"${py}" -m symfluence --version`,
         { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'] });
       return { exe: py, args: ['-m', 'symfluence'], version: parseCliVersion(out) };
     } catch {
@@ -185,9 +187,11 @@ function main() {
   // npm and PyPI publish in lockstep, so a mismatch usually means an old pip
   // install survived an npm upgrade.
   if (cli.version && cli.version !== pkgJson.version) {
+    const own = privatePython();
+    const pip = cli.exe === own ? `"${own}" -m pip` : 'pip';
     console.error(
       `Warning: npm wrapper ${pkgJson.version} is forwarding to Python CLI ${cli.version}.\n` +
-      `         Sync with: pip install --upgrade "symfluence==${pkgJson.version}"`
+      `         Sync with: ${pip} install --upgrade "symfluence==${pkgJson.version}"`
     );
   }
 
