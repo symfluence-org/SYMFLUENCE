@@ -7,7 +7,6 @@
 # Job graph:
 #   build (version check + python -m build + twine check)
 #     ├── paper-acceptance → [tag push] publish-pypi → verify-pypi
-#     ├── [tag push] publish-testpypi (best-effort staging)
 #     └── [dispatch] dry-run (acceptance also runs; no publication)
 #
 # ============================================================================
@@ -17,12 +16,7 @@
 #    https://pypi.org/manage/project/symfluence/settings/publishing/
 #    - Owner: symfluence-org, Repo: SYMFLUENCE, Workflow: publish-pypi.yml, Environment: pypi
 #
-# 2. TestPyPI Trusted Publisher:
-#    https://test.pypi.org/manage/project/symfluence/settings/publishing/
-#    - Owner: symfluence-org, Repo: SYMFLUENCE, Workflow: publish-pypi.yml, Environment: testpypi
-#
-# 3. GitHub Environments (repo Settings → Environments):
-#    - "testpypi" — no protection rules needed
+# 2. GitHub Environments (repo Settings → Environments):
 #    - "pypi" — optionally enable "Required reviewers" for production safety
 #
 # No secrets needed — OIDC tokens are generated at runtime.
@@ -192,36 +186,6 @@ jobs:
           pytest --timeout=300 -q -c /dev/null --rootdir="$GITHUB_WORKSPACE" \
             -o "markers=paper_release: paper release acceptance" \
             -m paper_release "$GITHUB_WORKSPACE/tests/release/test_paper_release_acceptance.py"
-
-  # ===========================================================================
-  # Publish to TestPyPI
-  # ===========================================================================
-  publish-testpypi:
-    name: Publish to TestPyPI
-    needs: build
-    if: github.event_name == 'push'
-    # TestPyPI is best-effort staging; don't block production PyPI
-    continue-on-error: true
-    runs-on: ubuntu-22.04
-    timeout-minutes: 10
-    environment: testpypi
-    permissions:
-      id-token: write
-
-    steps:
-      - name: Download build artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dist
-          path: dist/
-
-      - name: Publish to TestPyPI
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-        with:
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
-          attestations: false
-          # verbose: true  # uncomment to debug upload failures
 
   # ===========================================================================
   # Publish to Production PyPI
