@@ -1,9 +1,11 @@
 name: Cross-Platform Testing
 
 on:
-  # Tiered: the full OS matrix runs after merge to develop/main, nightly, and on
-  # demand — NOT on every PR. The fast unit gate lives in ci.yml, which also
-  # carries a lean windows-latest unit leg (uv, no conda/GDAL) so that
+  # Tiered: Linux and Windows run after merge to develop/main; macOS joins them
+  # nightly and on demand — NOT on every PR. GitHub is often short of macOS
+  # runners and drops jobs that wait 15 minutes, which turned pushes red without
+  # testing anything (2026-12-23 and 2026-12-24, despite two retries).
+  # The fast unit gate lives in ci.yml, which also carries a lean windows-latest unit leg (uv, no conda/GDAL) so that
   # platform-conditional Python fails a PR check rather than surfacing here
   # after merge — the gap that left develop red on a POSIX-only signal.SIGKILL.
   # What remains exclusive to this workflow is the fidelity that leg drops:
@@ -11,7 +13,7 @@ on:
   push:
     branches: [ main, develop ]
   schedule:
-    - cron: '0 3 * * *'  # nightly full cross-platform matrix
+    - cron: '0 3 * * *'  # nightly full matrix on main; see nightly-develop below
   workflow_dispatch:
 
 permissions:
@@ -22,10 +24,35 @@ defaults:
     shell: bash
 
 concurrency:
-  group: cross-platform-${{ github.head_ref || github.ref_name }}
+  # Per event, so that a push does not cancel a nightly run with its macOS jobs.
+  group: cross-platform-${{ github.ref_name }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
+  # ===========================================================================
+  # Schedules only run on the default branch, but new work is on develop. Start
+  # the full matrix there too, unless it is the commit this run already tests.
+  # ===========================================================================
+  nightly-develop:
+    name: Start the nightly run on develop
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write  # start a workflow
+      contents: read
+    steps:
+      - name: Start Cross-Platform Testing on develop
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          develop=$(gh api "repos/$GITHUB_REPOSITORY/commits/develop" --jq .sha)
+          if [[ "$develop" == "$GITHUB_SHA" ]]; then
+            echo "develop is at $GITHUB_SHA, which this run tests."
+          else
+            gh workflow run cross-platform.yml --repo "$GITHUB_REPOSITORY" --ref develop
+          fi
+
   # ===========================================================================
   # MATRIX TEST: Unit tests across all OS/Python combinations
   # ===========================================================================
@@ -47,7 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]  # Linux, macOS, Windows
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-24.04", "windows-latest"]' || '["ubuntu-24.04", "macos-latest", "windows-latest"]') }}
         python-version: ['3.11']  # Focus on latest stable and supported version
 
     steps:
@@ -274,14 +301,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]  # Linux, macOS, Windows
-        include:
-          - os: ubuntu-24.04
-            python-version: '3.11'
-          - os: macos-latest  # ARM Mac (M1/M2)
-            python-version: '3.11'
-          - os: windows-latest
-            python-version: '3.11'
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-24.04", "windows-latest"]' || '["ubuntu-24.04", "macos-latest", "windows-latest"]') }}
+        python-version: ['3.11']
 
     env:
       SYMFLUENCE_CODE: ${{ github.workspace }}
@@ -669,16 +690,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Test on Linux with multiple Python versions
-          - os: ubuntu-24.04
-            python-version: '3.11'
-          # Test on macOS with latest Python
-          - os: macos-latest  # ARM Mac (M1/M2)
-            python-version: '3.11'
-          # Test on Windows with latest Python
-          - os: windows-latest
-            python-version: '3.11'
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-24.04", "windows-latest"]' || '["ubuntu-24.04", "macos-latest", "windows-latest"]') }}
+        python-version: ['3.11']
 
     env:
       SYMFLUENCE_CODE: ${{ github.workspace }}
