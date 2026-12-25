@@ -37,7 +37,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: install-methods-${{ github.head_ref || github.ref_name }}
+  # Per event, so that a push does not cancel a nightly run with its macOS jobs.
+  group: install-methods-${{ github.ref_name }}-${{ github.event_name }}
   cancel-in-progress: true
 
 defaults:
@@ -56,8 +57,7 @@ jobs:
       fail-fast: false
       # When GitHub is short of macOS runners it cancels a job it cannot place
       # ("The job was not acquired by Runner of type hosted"), and the more legs
-      # we queue at once the more are lost. Pushes therefore run Linux only:
-      # Cross-Platform Testing pip-installs on macOS for every push already.
+      # we queue at once the more are lost. Pushes therefore run Linux only.
       # Two legs at a time because, with four, the nightly run of 2026-12-21
       # still lost one although nothing else of ours was using macOS.
       max-parallel: 2
