@@ -4,8 +4,8 @@ on:
   # Tiered: Linux and Windows run after merge to develop/main; macOS joins them
   # nightly and on demand — NOT on every PR. GitHub is often short of macOS
   # runners and drops jobs that wait 15 minutes, which turned pushes red without
-  # testing anything (2026-12-23 and 2026-12-24, despite two retries). The fast unit gate lives in ci.yml, which also
-  # carries a lean windows-latest unit leg (uv, no conda/GDAL) so that
+  # testing anything (2026-12-23 and 2026-12-24, despite two retries).
+  # The fast unit gate lives in ci.yml, which also carries a lean windows-latest unit leg (uv, no conda/GDAL) so that
   # platform-conditional Python fails a PR check rather than surfacing here
   # after merge — the gap that left develop red on a POSIX-only signal.SIGKILL.
   # What remains exclusive to this workflow is the fidelity that leg drops:
