@@ -54,7 +54,7 @@ def blocks(hrus: pd.DataFrame, run: str, n: int) -> list:
 
 def run_chunk(domain: Path, run: str, tag: str, start: str, end: str, forcing: list, out: Path, init: str,
               procs: int, exe: Path = EXE, niceness: int = 0, restart: str = 'e', timeout_s: float | None = None,
-              n_blocks: int | None = None, prior_s: dict | None = None) -> list:
+              n_blocks: int | None = None, prior_s: dict | None = None, trial: str = 'trialParams.nc') -> list:
     """Run every GRU block of one run over [start, end] (SUMMA time strings, 3-h period ends) from `init`,
     writing restarts at SUMMA's -r frequency `restart` (e: the end; d: every day, for a state inside the run).
     `timeout_s`: kill a block running longer (a GRU can stall at 100 % CPU without advancing, ADR 0017) and fail.
@@ -65,7 +65,7 @@ def run_chunk(domain: Path, run: str, tag: str, start: str, end: str, forcing: l
     flist = domain / 'settings' / 'SUMMA' / run / f'forcing_{tag}.txt'
     flist.write_text(''.join(f'{f}\n' for f in forcing))
     out.mkdir(parents=True, exist_ok=True)
-    fm = N.write_filemanager(domain, run, start, end, flist.name, out, f'{run}_{tag}', init=init)
+    fm = N.write_filemanager(domain, run, start, end, flist.name, out, f'{run}_{tag}', init=init, trial=trial)
     jobs = blocks(hrus, run, max(n_blocks or procs, procs))
     if prior_s:
         jobs.sort(key=lambda j: -prior_s.get(j[0], prior_s.get(str(j[0]), 0.0)))
@@ -150,7 +150,8 @@ def route(fabric_dir: Path, runoff: pd.DataFrame, dt: float = 3600.0, enable_gro
 
 def run_both(domain: Path, tag: str, start: str, end: str, forcing: dict, out: Path, init: dict, procs: dict,
              exe: Path = EXE, niceness: int = 0, restart: str = 'e', merge: bool = True,
-             timeout_s: float | None = None, n_blocks: dict | None = None, prior_s: dict | None = None) -> dict:
+             timeout_s: float | None = None, n_blocks: dict | None = None, prior_s: dict | None = None,
+             trial: str = 'trialParams.nc') -> dict:
     """Run the ice and land runs side by side over [start, end] and merge each run's block restarts into
     settings/SUMMA/<run>/restart_<run>_<tag>.nc; returns {run: {wall_s, slowest_s, blocks, restart}}.
     `n_blocks`, `prior_s`: per run, as run_chunk."""
@@ -158,7 +159,7 @@ def run_both(domain: Path, tag: str, start: str, end: str, forcing: dict, out: P
         t = time.time()
         res = run_chunk(domain, run, tag, start, end, forcing[run], out / run, init[run], procs[run], exe=exe,
                         niceness=niceness, restart=restart, timeout_s=timeout_s,
-                        n_blocks=(n_blocks or {}).get(run), prior_s=(prior_s or {}).get(run))
+                        n_blocks=(n_blocks or {}).get(run), prior_s=(prior_s or {}).get(run), trial=trial)
         name = merge_restarts(out / run, domain / 'settings' / 'SUMMA' / run, f'{run}_{tag}') if merge else None
         return run, dict(wall_s=round(time.time() - t), slowest_s=round(max(r[3] for r in res)), blocks=len(res),
                          restart=name)

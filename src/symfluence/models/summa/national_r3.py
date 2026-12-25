@@ -63,8 +63,8 @@ def prepare(sub: Path, national_attrs: Path) -> pd.DataFrame:
     return m
 
 
-def write_trial(sub: Path, g: dict) -> tuple[pd.DataFrame, list]:
-    """settings/SUMMA/<run>/trialParams.nc from the coefficients g (missing keys: defaults). Raises on a HARD check."""
+def write_trial(sub: Path, g: dict, name: str = 'trialParams.nc') -> tuple[pd.DataFrame, list]:
+    """settings/SUMMA/<run>/<name> from the coefficients g (missing keys: defaults). Raises on a HARD check."""
     import xarray as xr
     a = pd.read_csv(attrs_path(sub))
     p, gru = T.parameters(a, g)
@@ -84,9 +84,9 @@ def write_trial(sub: Path, g: dict) -> tuple[pd.DataFrame, list]:
         gsel = gru.set_index('gruId').loc[tp.gruId.values]
         for c in GRU_PARAMS:
             tp[c] = (('gru',), gsel[c].to_numpy(float))
-        tmp = d / 'trialParams.tmp.nc'
-        tp.to_netcdf(tmp)
-        tmp.rename(d / 'trialParams.nc')
+        tmp = d / f'{name}.tmp'
+        tp.to_netcdf(tmp, format='NETCDF4')
+        tmp.rename(d / name)
     return p, msgs
 
 
@@ -96,7 +96,8 @@ def run(fabric: Path, sub: Path, tag: str, g: dict, runs=RUNS, reuse: str | None
     """One round-3 run: write parameters, run `runs` (others from simulations/<reuse>), route, score.
     Returns the record for the ledger (scores DataFrame under 'scores', not JSON)."""
     t0 = time.time()
-    _, msgs = write_trial(sub, g)
+    trial = f'trialParams_{tag}.nc'            # one file per run: runs can go side by side
+    _, msgs = write_trial(sub, g, trial)
     out = sub / 'simulations' / tag
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
@@ -111,13 +112,13 @@ def run(fabric: Path, sub: Path, tag: str, g: dict, runs=RUNS, reuse: str | None
     split = NC.procs_split(h, procs) if len(runs) == 2 else {runs[0]: procs}
     prior = {}
     for r in runs:
-        f = next(iter(sorted((sub / 'simulations').glob(f'*/{r}/blocks_{r}_cal.json'))), None)
+        f = next(iter(sorted((sub / 'simulations').glob(f'*/{r}/blocks_{r}_*.json'))), None)
         if f is not None:
             prior[r] = json.loads(f.read_text())
     res = dict(tag=tag, coeffs={**T.defaults(), **g}, runs=list(runs), reuse=reuse, soft=msgs)
-    run_info = NR.run_both(sub, 'cal', f'{wy0 - 1}-10-01 03:00', f'{wy1}-10-01 00:00', forcing, out,
+    run_info = NR.run_both(sub, tag, f'{wy0 - 1}-10-01 03:00', f'{wy1}-10-01 00:00', forcing, out,
                            {r: 'init.nc' for r in runs}, split, exe=exe, niceness=niceness, merge=False,
-                           timeout_s=timeout_s, n_blocks=n_blocks, prior_s=prior)
+                           timeout_s=timeout_s, n_blocks=n_blocks, prior_s=prior, trial=trial)
     res['run'] = {r: {k: v for k, v in d.items() if k != 'restart'} for r, d in run_info.items()}
     ro = pd.concat([NR.gru_runoff(out / r) for r in RUNS], axis=1)
     ro.index = ro.index - pd.Timedelta(days=1)

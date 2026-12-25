@@ -437,7 +437,7 @@ def write_settings(nat: NationalSUMMA, fabric_dir: Path, domain_dir: Path, templ
 
 
 def write_filemanager(domain_dir: Path, run: str, start: str, end: str, forcing_list: str, out_dir: Path,
-                      prefix: str, init: str = 'coldState.nc') -> Path:
+                      prefix: str, init: str = 'coldState.nc', trial: str = 'trialParams.nc') -> Path:
     d = Path(domain_dir) / 'settings' / 'SUMMA' / run
     fm = d / f'fileManager_{prefix}.txt'
     fm.write_text(f"""controlVersion       'SUMMA_FILE_MANAGER_V3.0.0'
@@ -450,7 +450,7 @@ forcingPath          '{Path(domain_dir) / "forcing" / "SUMMA"}/'
 outputPath           '{out_dir}/'
 initConditionFile    '{init}'
 attributeFile        'attributes.nc'
-trialParamFile       'trialParams.nc'
+trialParamFile       '{trial}'
 forcingListFile      '{forcing_list}'
 decisionsFile        'modelDecisions.txt'
 outputControlFile    'outputControl.txt'
