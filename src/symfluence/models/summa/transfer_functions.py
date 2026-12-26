@@ -97,6 +97,10 @@ COEFFS: dict[str, Coef] = {
     'aqscale_subglac': Coef(0.92, 0.1, 3.0, why='aquiferScaleFactor [m] under ice/water'),
     'aqexp_subglac': Coef(2.474, 1.0, 5.0, why='aquiferBaseflowExp under ice/water'),
     'qs_subglac': Coef(np.log10(1.243), 0.0, 2.0, why='log10 qSurfScale under ice/water'),
+    # --- regolith covariate on dense bedrock (ledger it04): on Plio-Pleistocene and Tertiary basalt the "aquifer"
+    # is mostly the soil/regolith interflow store; sandy tephra-rich andosols drain it faster.
+    'aqscale_sand': Coef(0.0, -0.5, 0.5, why='log10 change of aquiferScaleFactor per +10 % topsoil sand above 55 %, '
+                                             'weighted by the dense-bedrock (Plio-Pleistocene + Tertiary) fraction'),
     'qs_wet': Coef(0.0, 0.0, 1.5, why='saturated wetlands generate saturation-excess runoff: reduces qSurfScale'),
     'qs_imp': Coef(1.0, 0.0, 2.0, why='impervious fraction: reduces qSurfScale (per unit fraction, log10)'),
     # --- snow
@@ -200,7 +204,11 @@ def parameters(a: pd.DataFrame, g: dict | None = None) -> tuple[pd.DataFrame, pd
     g = {**defaults(), **(g or {})}
     out = soil(a, g)
     out['aquiferBaseflowRate'] = np.clip(10 ** rock_mix(a, g, 'aqrate'), *BOUNDS['aquiferBaseflowRate'])
-    out['aquiferScaleFactor'] = np.clip(rock_mix(a, g, 'aqscale'), *BOUNDS['aquiferScaleFactor'])
+    dense = (a.get('geo_plio_pleist', 0) * 1.0 + a.get('geo_tertiary', 0) * 1.0)
+    dense = pd.Series(dense, index=a.index).fillna(0).to_numpy()
+    sand = pd.Series(a['sand_top'] if 'sand_top' in a else np.nan, index=a.index).fillna(55.0).to_numpy()
+    out['aquiferScaleFactor'] = np.clip(rock_mix(a, g, 'aqscale') * 10 ** (g['aqscale_sand'] * dense * (sand - 55) / 10),
+                                        *BOUNDS['aquiferScaleFactor'])
     out['aquiferBaseflowExp'] = rock_mix(a, g, 'aqexp')
     lqs = rock_mix(a, g, 'qs') - g['qs_wet'] * a.wet_frac.fillna(0).to_numpy() \
         - g['qs_imp'] * a.imperv.fillna(0).to_numpy() / 100
