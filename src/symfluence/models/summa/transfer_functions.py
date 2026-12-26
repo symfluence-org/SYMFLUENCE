@@ -103,8 +103,11 @@ COEFFS: dict[str, Coef] = {
                                              'weighted by the dense-bedrock (Plio-Pleistocene + Tertiary) fraction'),
     'qs_wet': Coef(0.0, 0.0, 1.5, why='saturated wetlands generate saturation-excess runoff: reduces qSurfScale'),
     'qs_imp': Coef(1.0, 0.0, 2.0, why='impervious fraction: reduces qSurfScale (per unit fraction, log10)'),
-    'f_impede': Coef(2.0, 1.0, 10.0, why='soil ice impedance: K x 10^(-f_impede theta_ice) (SUMMA default 2); andosols '
-                                         'freeze as porous frost (ledger it04)'),
+    'f_impede': Coef(2.0, 0.0, 10.0, why='soil ice impedance: K x 10^(-f_impede theta_ice) on internal and bottom '
+                                         'drainage (SUMMA default 2; 0 = no impedance, not range-checked by SUMMA); '
+                                         'andosols freeze as porous frost (ledger it04). The frozen-area surface runoff '
+                                         'path (soilIceScale/soilIceCV) is disabled in this build: scalarFrozenArea = 0 '
+                                         '(soilLiqFlux.f90), so f_impede is the only frozen-soil lever'),
     # --- snow
     'albedoMax': Coef(0.7127, 0.70, 0.90, why='fresh snow albedo; MODIS checks'),
     'albedoMinSpring': Coef(0.4065, 0.30, 0.70, why='minimum melt-season snow albedo; MODIS checks'),
