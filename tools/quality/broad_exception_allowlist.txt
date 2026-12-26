@@ -938,7 +938,6 @@ src/symfluence/models/prms/calibration/worker.py:PRMSWorker.apply_parameters:exc
 src/symfluence/models/prms/calibration/worker.py:PRMSWorker.run_model:except Exception as e:  # noqa: BLE001 — calibration resilience
 src/symfluence/models/prms/postprocessor.py:PRMSPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/prms/preprocessor.py:PRMSPreProcessor._get_catchment_properties:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/prms/preprocessor.py:PRMSPreProcessor._get_catchment_properties:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/prms/preprocessor.py:PRMSPreProcessor._get_dominant_classes:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/prms/preprocessor.py:PRMSPreProcessor.run_preprocessing:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/rhessys/calibration/optimizer.py:RHESSysModelOptimizer._apply_best_parameters_for_final:except Exception as e:  # noqa: BLE001 — calibration resilience
@@ -1038,7 +1037,6 @@ src/symfluence/models/swat/forcing_generator.py:SWATForcingGenerator.generate_fo
 src/symfluence/models/swat/postprocessor.py:SWATPostProcessor._parse_output_rch:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/swat/postprocessor.py:SWATPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/swat/preprocessor.py:SWATPreProcessor._dominant_classes:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/swat/preprocessor.py:SWATPreProcessor._get_catchment_properties:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/swat/preprocessor.py:SWATPreProcessor._mean_dem_elev:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/swat/preprocessor.py:SWATPreProcessor._mean_dem_slope:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/swat/preprocessor.py:SWATPreProcessor.run_preprocessing:except Exception as e:  # noqa: BLE001 — model execution resilience
@@ -1074,7 +1072,6 @@ src/symfluence/models/watflood/postprocessor.py:WATFLOODPostProcessor._extract_f
 src/symfluence/models/watflood/postprocessor.py:WATFLOODPostProcessor._parse_tb0:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/watflood/postprocessor.py:WATFLOODPostProcessor.extract_streamflow:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/watflood/preprocessor.py:WATFLOODPreProcessor._generate_streamflow_tb0:except Exception as e:  # noqa: BLE001 — model execution resilience
-src/symfluence/models/watflood/preprocessor.py:WATFLOODPreProcessor._get_catchment_properties:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/watflood/preprocessor.py:WATFLOODPreProcessor._mean_dem_elev:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/watflood/preprocessor.py:WATFLOODPreProcessor.run_preprocessing:except Exception as e:  # noqa: BLE001 — model execution resilience
 src/symfluence/models/watflood/runner.py:WATFLOODRunner.run:except Exception as e:  # noqa: BLE001 — model execution resilience

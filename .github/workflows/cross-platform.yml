@@ -1,9 +1,11 @@
 name: Cross-Platform Testing
 
 on:
-  # Tiered: the full OS matrix runs after merge to develop/main, nightly, and on
-  # demand — NOT on every PR. The fast unit gate lives in ci.yml, which also
-  # carries a lean windows-latest unit leg (uv, no conda/GDAL) so that
+  # Tiered: Linux and Windows run after merge to develop/main; macOS joins them
+  # nightly and on demand — NOT on every PR. GitHub is often short of macOS
+  # runners and drops jobs that wait 15 minutes, which turned pushes red without
+  # testing anything (2026-12-23 and 2026-12-24, despite two retries).
+  # The fast unit gate lives in ci.yml, which also carries a lean windows-latest unit leg (uv, no conda/GDAL) so that
   # platform-conditional Python fails a PR check rather than surfacing here
   # after merge — the gap that left develop red on a POSIX-only signal.SIGKILL.
   # What remains exclusive to this workflow is the fidelity that leg drops:
@@ -11,7 +13,7 @@ on:
   push:
     branches: [ main, develop ]
   schedule:
-    - cron: '0 3 * * *'  # nightly full cross-platform matrix
+    - cron: '0 3 * * *'  # nightly full matrix on main; see nightly-develop below
   workflow_dispatch:
 
 permissions:
@@ -22,10 +24,35 @@ defaults:
     shell: bash
 
 concurrency:
-  group: cross-platform-${{ github.head_ref || github.ref_name }}
+  # Per event, so that a push does not cancel a nightly run with its macOS jobs.
+  group: cross-platform-${{ github.ref_name }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
+  # ===========================================================================
+  # Schedules only run on the default branch, but new work is on develop. Start
+  # the full matrix there too, unless it is the commit this run already tests.
+  # ===========================================================================
+  nightly-develop:
+    name: Start the nightly run on develop
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write  # start a workflow
+      contents: read
+    steps:
+      - name: Start Cross-Platform Testing on develop
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          develop=$(gh api "repos/$GITHUB_REPOSITORY/commits/develop" --jq .sha)
+          if [[ "$develop" == "$GITHUB_SHA" ]]; then
+            echo "develop is at $GITHUB_SHA, which this run tests."
+          else
+            gh workflow run cross-platform.yml --repo "$GITHUB_REPOSITORY" --ref develop
+          fi
+
   # ===========================================================================
   # MATRIX TEST: Unit tests across all OS/Python combinations
   # ===========================================================================
@@ -47,7 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]  # Linux, macOS, Windows
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-24.04", "windows-latest"]' || '["ubuntu-24.04", "macos-latest", "windows-latest"]') }}
         python-version: ['3.11']  # Focus on latest stable and supported version
 
     steps:
@@ -64,18 +91,18 @@ jobs:
           df -h
 
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python ${{ matrix.python-version }}
         if: matrix.os != 'windows-latest'
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           cache: 'pip'
 
       - name: Setup conda (Windows)
         if: matrix.os == 'windows-latest'
-        uses: conda-incubator/setup-miniconda@fc2d68f6413eb2d87b895e92f8584b5b94a10167 # v3
+        uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
         with:
           python-version: ${{ matrix.python-version }}
           auto-activate-base: true
@@ -110,7 +137,7 @@ jobs:
         # deliver the download however the step is retried, so keep the .debs in
         # actions/cache, keyed on the runner image whose package versions they
         # must match. A new image falls back to the previous cache.
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/apt-debs
           key: apt-debs-v1-${{ runner.os }}-minimal-gdal-cdo-${{ steps.aptkey.outputs.image }}
@@ -230,7 +257,7 @@ jobs:
 
       - name: Upload coverage artifact
         if: matrix.os == 'ubuntu-24.04' && always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-report
           path: coverage.xml
@@ -262,20 +289,20 @@ jobs:
   # ===========================================================================
   binary-validation-matrix:
     name: Binary Validation (${{ matrix.os }})
+    # The three matrices run one after another so that this workflow asks for one
+    # macOS runner at a time. GitHub drops a job that has waited 15 minutes for a
+    # runner, and queued side by side the macOS legs waited for each other
+    # (2026-12-18, 2026-12-21). `!cancelled()`: a failure must not skip the rest.
+    needs: unit-tests-matrix
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
 
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]  # Linux, macOS, Windows
-        include:
-          - os: ubuntu-24.04
-            python-version: '3.11'
-          - os: macos-latest  # ARM Mac (M1/M2)
-            python-version: '3.11'
-          - os: windows-latest
-            python-version: '3.11'
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-24.04", "windows-latest"]' || '["ubuntu-24.04", "macos-latest", "windows-latest"]') }}
+        python-version: ['3.11']
 
     env:
       SYMFLUENCE_CODE: ${{ github.workspace }}
@@ -295,13 +322,13 @@ jobs:
           df -h
 
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
 
       - name: Set up Python
         if: runner.os != 'Windows'
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -318,7 +345,7 @@ jobs:
         # deliver the download however the step is retried, so keep the .debs in
         # actions/cache, keyed on the runner image whose package versions they
         # must match. A new image falls back to the previous cache.
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/apt-debs
           key: apt-debs-v1-${{ runner.os }}-full-toolchain-${{ steps.aptkey.outputs.image }}
@@ -383,7 +410,7 @@ jobs:
 
       - name: Setup conda (Windows)
         if: runner.os == 'Windows'
-        uses: conda-incubator/setup-miniconda@fc2d68f6413eb2d87b895e92f8584b5b94a10167 # v3
+        uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
         with:
           python-version: ${{ matrix.python-version }}
           auto-activate-base: true
@@ -420,7 +447,7 @@ jobs:
 
       - name: Cache external tools
         id: cache-tools
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.SYMFLUENCE_DATA }}/installs
           key: symfluence-tools-${{ runner.os }}-${{ runner.arch }}-v5
@@ -642,7 +669,7 @@ jobs:
 
       - name: Upload release artifacts
         if: success() && runner.os == 'macOS'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: symfluence-tools-macos-arm64
           path: |
@@ -655,22 +682,16 @@ jobs:
   # ===========================================================================
   integration-tests-matrix:
     name: Integration Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    needs: binary-validation-matrix  # one macOS runner at a time, see above
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
 
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Test on Linux with multiple Python versions
-          - os: ubuntu-24.04
-            python-version: '3.11'
-          # Test on macOS with latest Python
-          - os: macos-latest  # ARM Mac (M1/M2)
-            python-version: '3.11'
-          # Test on Windows with latest Python
-          - os: windows-latest
-            python-version: '3.11'
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-24.04", "windows-latest"]' || '["ubuntu-24.04", "macos-latest", "windows-latest"]') }}
+        python-version: ['3.11']
 
     env:
       SYMFLUENCE_CODE: ${{ github.workspace }}
@@ -690,13 +711,13 @@ jobs:
           df -h
 
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
 
       - name: Set up Python
         if: matrix.os != 'windows-latest'
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -713,7 +734,7 @@ jobs:
         # deliver the download however the step is retried, so keep the .debs in
         # actions/cache, keyed on the runner image whose package versions they
         # must match. A new image falls back to the previous cache.
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/apt-debs
           key: apt-debs-v1-${{ runner.os }}-full-toolchain-${{ steps.aptkey.outputs.image }}
@@ -778,7 +799,7 @@ jobs:
 
       - name: Setup conda (Windows)
         if: runner.os == 'Windows'
-        uses: conda-incubator/setup-miniconda@fc2d68f6413eb2d87b895e92f8584b5b94a10167 # v3
+        uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
         with:
           python-version: ${{ matrix.python-version }}
           auto-activate-base: true
@@ -815,13 +836,13 @@ jobs:
 
       - name: Cache external tools
         id: cache-tools
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.SYMFLUENCE_DATA }}/installs
           key: symfluence-tools-${{ runner.os }}-${{ runner.arch }}-v5
 
       - name: Cache raw forcing data
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.SYMFLUENCE_DATA }}/cache/raw_forcing
           key: raw-forcing-v1-${{ hashFiles('tests/configs/*.yaml', 'tests/integration/data/*.py') }}
@@ -952,7 +973,7 @@ jobs:
 
       - name: Upload test outputs (on failure)
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: integration-outputs-${{ matrix.os }}-py${{ matrix.python-version }}
           path: |
@@ -1000,8 +1021,10 @@ jobs:
       # Everything else stays strict, and a 'cancelled' LEG still fails here.
       #
       # That distinction is load-bearing. With the workflow itself not cancelled, a
-      # cancelled matrix leg means it hit `timeout-minutes` and was killed — which
-      # IS a failure, and one this repository has actually had: the ubuntu unit leg
+      # cancelled matrix leg means one of two things, and neither is a pass. Either
+      # GitHub never found it a runner, so nothing was tested (macOS, 2026-12-18);
+      # or it hit `timeout-minutes` and was killed, which this repository has also
+      # had: the ubuntu unit leg
       # was killed twice at 20m16s against a 20-minute limit while every test in it
       # was passing (fixed by raising the headroom to 30). Treating 'cancelled' as
       # benign across the board would have hidden that.
@@ -1021,8 +1044,9 @@ jobs:
              [[ "${{ needs.integration-tests-matrix.result }}" != "success" ]]; then
             echo "❌ Some tests failed"
             echo ""
-            echo "A 'cancelled' leg above means that leg exceeded its"
-            echo "timeout-minutes and was killed — the workflow itself was not"
+            echo "A 'cancelled' leg above either exceeded its timeout-minutes and"
+            echo "was killed, or never got a runner (no steps, and an annotation"
+            echo "saying it 'was not acquired'). The workflow itself was not"
             echo "cancelled, or this step would not have run."
             exit 1
           else

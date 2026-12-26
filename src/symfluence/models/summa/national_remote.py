@@ -19,6 +19,9 @@ starting it again.
 The host is reached as ``ssh <host> "wsl -d <distro> -- bash -lc '<cmd>'"`` when --wsl is given (a Windows host
 with a PowerShell login), else ``ssh <host> <cmd>``; files go by scp to --stage (a Windows path the WSL side sees
 under /mnt/c) or straight to the remote domain.
+
+--remote-code holds copies of ``national.py`` and ``national_run.py``, put there by hand (this script does not copy
+code); the host needs no symfluence. ``national_calibration.py`` there also needs ``national_scores.py``.
 """
 from __future__ import annotations
 
@@ -37,8 +40,11 @@ try:
 except ImportError:  # standalone remote-host execution
     ModelExecutionError = RuntimeError  # type: ignore[misc,assignment]
 
-sys.path.insert(0, str(Path(__file__).parent))
-import national as N  # noqa: E402
+if __package__:
+    from . import national as N
+else:  # run as a script
+    sys.path.insert(0, str(Path(__file__).parent))
+    import national as N  # type: ignore[no-redef]
 
 logger = logging.getLogger(__name__)
 

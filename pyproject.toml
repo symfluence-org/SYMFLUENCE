@@ -74,7 +74,7 @@ dependencies = [
   "bottleneck>=1.3.0,<2.0.0",
   "networkx>=3.0.0,<4.0.0",
   # CLI
-  "rich>=13.0.0,<14.0.0",
+  "rich>=13.0.0,<16.0.0",
   # Configuration models
   "pydantic>=2.0.0,<3.0.0",
 ]
@@ -103,24 +103,24 @@ ml = [
 # JAX-based model plugins (Snow-17, SAC-SMA, Xinanjiang, HBV, HEC-HMS, TOPMODEL).
 # Optional: only needed to run those models, discovered via entry points at runtime.
 #   pip install "symfluence[jax]"
-# Floors require the *PostProcessor-spelling plugin releases (the old
-# *Postprocessor base-class aliases were removed pre-1.0, RTI item 23).
+# Floors require the plugin releases that import the canonical symfluence.core
+# paths: the back-compat shims older releases import are gone (ADR-0011).
 jax = [
   # jax itself: the plugin packages keep it optional (NumPy fallback), but the
   # differentiable-calibration experiments (ADAM/L-BFGS, autodiff) require it.
   "jax>=0.4.26",
-  "jsnow17>=0.1.0",
-  "jsacsma>=0.2.4",
-  "jxaj>=0.2.3",
-  "jhbv>=0.2.4",
-  "jhechms>=0.2.3",
-  "jtopmodel>=0.2.3",
+  "jsnow17>=0.2.1",
+  "jsacsma>=0.2.6",
+  "jxaj>=0.2.5",
+  "jhbv>=0.3.0",
+  "jhechms>=0.2.5",
+  "jtopmodel>=0.2.5",
 ]
 # dRoute differentiable river routing plugin (C++ engine + SYMFLUENCE integration).
 # Optional: only needed to run dRoute routing/calibration, discovered via entry points at runtime.
 #   pip install "symfluence[droute]"
 droute = [
-  "droute>=0.6.1",
+  "droute>=0.7.0",
 ]
 # GDAL Python bindings - optional, system GDAL installs are auto-detected.
 # Only needed for DEM slope/aspect generation and GeoTIFF metadata reading.
@@ -209,7 +209,7 @@ docs = [
 # Interactive development
 notebook = [
   "jupyterlab>=4.0.0,<5.0.0",
-  "ipykernel>=6.20.0,<7.0.0",
+  "ipykernel>=6.20.0,<8.0.0",
 ]
 # Panel-based web GUI
 gui = [

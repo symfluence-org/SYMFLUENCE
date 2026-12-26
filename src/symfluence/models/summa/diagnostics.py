@@ -28,8 +28,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, str(Path(__file__).parent))
-import national_calibration as NC  # noqa: E402
+if __package__:
+    from . import national_calibration as NC
+else:  # run as a script: the files lie side by side
+    sys.path.insert(0, str(Path(__file__).parent))
+    import national_calibration as NC  # type: ignore[no-redef]
 
 SEASONS = {'DJF': (12, 1, 2), 'MAM': (3, 4, 5), 'JJA': (6, 7, 8), 'SON': (9, 10, 11)}
 SWE_SNOW = 10.0             # kg m-2: snow-covered

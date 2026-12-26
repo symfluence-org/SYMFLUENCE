@@ -165,5 +165,14 @@ the firn accumulation above. Round 2 adds the mass balance to the objective.
 - **Start:** round 1's best (class parameters from their uniform value). Initial state: `summa_cal1` on
   1 Oct 2006 (`restart_*_WY2002-2006.nc`), not `summa_v1`.
 - **Robustness:** `--timeout-h` kills a SUMMA block that runs longer and scores the evaluation as failed, instead
-  of hanging the search on a stalled GRU (`national_run.run_chunk(timeout_s=)`).
-
+  of hanging the search on a stalled GRU (`national_run.run_chunk(timeout_s=)`). Time in which the blocks are
+  stopped for a forecast cycle does not count.
+- **Resuming:** `calibrate` continues `<sub_domain>/calib/history.jsonl` only if it is the same search. Parameters,
+  bounds, `--mb-weight`, window and the checksums of the input files are kept in `calib/setup.json`; a difference
+  is an error that names it. `--n-iter`, `--seed` and `--x0` may change. Move round 1's `calib/` away (e.g. to
+  `calib_r1/`) before starting round 2 in the same sub-domain. A history without `setup.json` is checked by what
+  its entries show, with a warning about the rest.
+- `--mb-weight` without a VÍ balance for any ice cap and scored year of the sub-model is an error at the start.
+- **Code on the server:** `national.py`, `national_run.py`, `national_calibration.py` and `national_scores.py` (new: KGE,
+  log-KGE, LamaH-Ice reader and upstream sets, shared with the HYPE and MODFLOW 6 calibrations) in one directory;
+  symfluence is not needed there. In the package they import as `symfluence.models.summa.national*`.

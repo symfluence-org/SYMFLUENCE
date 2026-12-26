@@ -18,15 +18,6 @@ def test_core_metrics_facade_exports_promoted_classes():
     assert StreamflowMetrics is CanonicalStreamflowMetrics
 
 
-def test_netcdf_utility_compatibility_path_preserves_identity():
-    from symfluence.core.modeling.netcdf_utils import create_minimal_encoding as canonical_minimal
-    from symfluence.core.modeling.netcdf_utils import create_netcdf_encoding as canonical_encoding
-    from symfluence.data.utils.netcdf_utils import create_minimal_encoding, create_netcdf_encoding
-
-    assert create_minimal_encoding is canonical_minimal
-    assert create_netcdf_encoding is canonical_encoding
-
-
 def test_model_ready_attribute_compatibility_paths_preserve_identity():
     from symfluence.core.modeling.model_ready import AttributesReader as CanonicalReader
     from symfluence.core.modeling.model_ready import open_canonical_attributes as canonical_open

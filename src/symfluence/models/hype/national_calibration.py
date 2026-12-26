@@ -30,12 +30,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
 from symfluence.core.exceptions import ValidationError
+from symfluence.models.summa.national_scores import kge, kge_log, read_lamah, upstream_sets
 
 logger = logging.getLogger(__name__)
 
@@ -84,22 +85,6 @@ def cap_penalty(sim: dict, obs: dict, sigma: dict = CAP_SIGMA) -> tuple[float, d
 
 
 # ---------------------------------------------------------------- gauges
-def upstream_sets(ids: np.ndarray, toid: np.ndarray) -> Callable[[int], set[int]]:
-    up: dict[int, list] = {}
-    for a, t in zip(ids.astype(int), toid.astype(int)):
-        up.setdefault(t, []).append(a)
-
-    def ups(u: int) -> set:
-        out, stack = set(), [int(u)]
-        while stack:
-            x = stack.pop()
-            if x not in out:
-                out.add(x)
-                stack += up.get(x, [])
-        return out
-    return ups
-
-
 def select_gauges(link: pd.DataFrame, divides: pd.DataFrame, transfers: pd.DataFrame,
                   lakes: pd.DataFrame) -> pd.DataFrame:
     """Unregulated LamaH river gauges with a matching catchment; column `set` is 'cal' or 'val'."""
@@ -118,12 +103,6 @@ def select_gauges(link: pd.DataFrame, divides: pd.DataFrame, transfers: pd.DataF
     # not show. Dropped after the split so the other gauges keep their cal/val sets.
     g.loc[noted.reindex(g.index, fill_value=False).to_numpy(), 'regulated'] = True
     return g[~g.regulated].reset_index(drop=True)
-
-
-def read_lamah(root: Path, path: str) -> pd.Series:
-    d = pd.read_csv(Path(root) / 'D_gauges' / path.split('D_gauges/')[-1], sep=';')
-    q = pd.Series(d.qobs.to_numpy(float), pd.to_datetime(dict(year=d.YYYY, month=d.MM, day=d.DD)))
-    return q.where(q >= 0)
 
 
 # ---------------------------------------------------------------- sub-model
@@ -272,21 +251,6 @@ def write_par(lines: list, params: list, x: np.ndarray, out: Path) -> None:
 
 
 # ---------------------------------------------------------------- objective
-def kge_log(sim: np.ndarray, obs: np.ndarray) -> float:
-    """KGE of log flows (offset 1 % of the mean observed flow): weights low flows and baseflow."""
-    eps = 0.01 * np.nanmean(obs)
-    return kge(np.log(np.asarray(sim, float) + eps), np.log(np.asarray(obs, float) + eps))
-
-
-def kge(sim: np.ndarray, obs: np.ndarray) -> float:
-    m = np.isfinite(sim) & np.isfinite(obs)
-    if m.sum() < 365:
-        return np.nan
-    s, o = sim[m], obs[m]
-    r = np.corrcoef(s, o)[0, 1]
-    return 1 - np.sqrt((r - 1) ** 2 + (s.std() / o.std() - 1) ** 2 + (s.mean() / o.mean() - 1) ** 2)
-
-
 def read_cout(path: Path) -> pd.DataFrame:
     d = pd.read_csv(path, sep='\t', skiprows=1, index_col=0, parse_dates=True)
     d.columns = [int(float(c)) for c in d.columns]

@@ -1,6 +1,6 @@
 # ADR-0011: Unused back-compat shim modules are deleted; plugin-used ones warn and go before 1.0
 
-- **Status:** Accepted
+- **Status:** Accepted; removal (decision 3) carried out 2026-12-21
 - **Date:** 2026-11-01
 - **Related:** ADR-0001, GOVERNANCE.md §4, CHANGELOG "Deprecated"
 
@@ -44,7 +44,19 @@ plugin authors got no signal to migrate.
    (no installed plugin dropped during discovery) is the gate for that
    deletion. This supersedes the "removed at 2.0" wording in the CHANGELOG.
 
-### Shims kept, and why
+### Update 2026-12-21: the remaining shims are deleted
+
+The plugins now import the canonical paths directly and require
+`symfluence>=0.10.0`, the first release that has them: jhbv from 0.3.0, jhechms
+0.2.5, jsacsma 0.2.6, jxaj 0.2.5, jtopmodel 0.2.5, jsnow17 0.2.1 and droute
+0.7.0. The `jax` and `droute` extras require those versions. The 21 modules in the table below are
+deleted, together with the then-empty `models/{adapters,base,execution,mixins,
+state,utilities}` and `optimization/optimizers` packages and the autodiscovery
+code that skipped them. The table stays as the old-to-new map for downstream
+code. Older plugin releases no longer register against this version of
+SYMFLUENCE; plugin discovery logs them as incompatible.
+
+### Shims kept until then, and why
 
 | Shim module | Canonical module | Imported by |
 |---|---|---|
@@ -70,7 +82,7 @@ plugin authors got no signal to migrate.
 | `symfluence.optimization.workers.base_worker` | `symfluence.core.calibration.workers.base_worker` | droute, jhbv, jhechms, jsacsma, jtopmodel, jxaj |
 | `symfluence.optimization.workers.inmemory_worker` | `symfluence.core.calibration.workers.inmemory_worker` | jhbv, jhechms, jsacsma, jtopmodel, jxaj |
 
-The `symfluence.optimization.optimizers` package itself stays only as the
+The `symfluence.optimization.optimizers` package itself stayed only as the
 parent of `base_model_optimizer`. Its re-exports had no importer and were
 removed.
 
@@ -88,8 +100,8 @@ imported in-tree by `optimization_manager` to seed discovery), the
   `evaluation.metric*` → `core.metrics.*`). Pre-1.0 SemVer allows this
   without a deprecation cycle (GOVERNANCE.md §4.2). No installed plugin is
   affected.
-- Plugin authors now see a `DeprecationWarning` (under pytest, or with
-  `-W default`) that tells them exactly what to rewrite.
+- Until the removal, plugin authors saw a `DeprecationWarning` (under pytest,
+  or with `-W default`) that told them exactly what to rewrite.
 - `tests/unit/core/test_no_shim_imports_in_tree.py` now resolves relative
   imports, so a package `__init__` can no longer route through a shim with
   `from .shim import ...`.
@@ -98,4 +110,5 @@ imported in-tree by `optimization_manager` to seed discovery), the
 
 - ADR-0001: legacy registry shims are removed before 1.0
 - `tests/unit/core/test_external_plugin_compat.py`: plugin registration gate
-- `tests/unit/core/test_no_shim_imports_in_tree.py`: in-tree guard
+- `tests/unit/core/test_no_shim_imports_in_tree.py`: in-tree guard; also
+  checks that the retired modules stay deleted

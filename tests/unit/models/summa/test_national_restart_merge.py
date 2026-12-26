@@ -1,17 +1,12 @@
 """merge_restarts must use only the newest restart time (SUMMA writes one per water year)."""
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
 import numpy as np
 import pytest
 import xarray as xr
 
 from symfluence.core.exceptions import ValidationError
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / 'src' / 'symfluence' / 'models' / 'summa'))
-national_run = pytest.importorskip('national_run')
+from symfluence.models.summa import national_run
 
 
 def block(path, ids, val):

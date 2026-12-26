@@ -12,19 +12,21 @@ pipeline builds and stages:
 - **FUSE** - Framework for Understanding Structural Errors
 - **NGEN** - NOAA Next Generation Water Resources Modeling Framework
 - **TauDEM** - Terrain Analysis Using Digital Elevation Models
-- **HYPE**, **MESH**, **CRHM**, **mHM**, **PRMS**, **SWAT**, **GSFLOW**,
-  **RHESSys** - the remaining paper-reproduction models
-- **VIC**, **WRF-Hydro**, **WATFLOOD**, **MODFLOW 6**, **ParFlow**,
-  **CLM-ParFlow**, **PIHM**, **CLM**, **NoahMP**, **WMFire**
+- **HYPE**, **MESH**, **CRHM**, **mHM**, **PRMS**, **SWAT**, **GSFLOW** -
+  additional open-source & public-domain models
+- **VIC**, **WATFLOOD**, **MODFLOW 6**, **ParFlow**, **CLM-ParFlow**,
+  **PIHM**, **CLM**, **NoahMP**
 
 Not every model builds on every platform. The bundle's `toolchain.json` and the
 staging summary in the release logs record exactly what shipped; `symfluence
 binary info` reports what is present locally.
 
-> **RHESSys note:** the bundled RHESSys is the upstream build. The paper's
-> subsurface-groundwater patch is applied only by
-> `symfluence binary install rhessys --patched` (or `--paper-repro`), so
-> reproducing the paper's RHESSys results still requires a source build.
+> **Source-build-only models (excluded for licensing compliance):**
+> **RHESSys**, **WMFire**, and **WRF-Hydro** are not bundled in pre-compiled
+> binary tarballs (`RHESSys/RHESSys` lacks a formal open-source license file;
+> `WRF-Hydro` carries a UCAR non-commercial restriction). All three remain
+> supported from source via `symfluence binary install rhessys --patched`,
+> `symfluence binary install wmfire`, and `symfluence binary install wrfhydro`.
 
 ## Installation
 
@@ -39,12 +41,23 @@ This will:
 2. Extract them to your global npm directory
 3. Make the `symfluence` command available
 4. Install the SYMFLUENCE Python package automatically, pinned to the same
-   version as the npm package (via `uv`, `pip3`, or `pip` — whichever is found)
+   version as the npm package (via `uv`, `pip3`, or `pip` — whichever is found).
+   If your Python does not accept it (Homebrew's, for example, or an unsupported
+   version), it goes into a private environment inside the npm package (about 1 GB)
 5. Verify the installed Python CLI version matches the npm package
 
 No separate `pip install symfluence` is needed. For the PyTorch-based
 features (LSTM/GNN models, differentiable coupling), add the ML extra
-afterwards: `pip install "symfluence[ml]"`.
+afterwards: `pip install "symfluence[ml]"`. `symfluence info` shows which Python
+is used. If that is the private environment (its path contains `python-env`),
+install extras and model plugins with that Python, and again after each upgrade:
+
+```bash
+"$(npm root -g)/symfluence/python-env/bin/python" -m pip install "symfluence[ml]"
+```
+
+An activated virtual or conda environment that has SYMFLUENCE in it is used
+instead of the private one.
 
 Opt-out environment variables:
 
@@ -174,7 +187,8 @@ npm update -g symfluence
 ```
 
 This re-runs the installer: binaries are replaced with the new release and
-the Python package is upgraded in place to the matching pinned version.
+the Python package is upgraded to the matching pinned version. A private
+environment is created anew.
 
 ## Uninstalling
 
@@ -182,7 +196,8 @@ the Python package is upgraded in place to the matching pinned version.
 npm uninstall -g symfluence
 ```
 
-This removes the binaries and the tool shims. The Python package installed
+This removes the binaries, the tool shims and the private Python environment, if
+there is one. A Python package installed
 with system pip/uv is not removed — remove it separately; the uninstaller
 prints a reminder when it detects one:
 
@@ -252,9 +267,17 @@ npm publish
 - **System Requirements**: [docs/SYSTEM_REQUIREMENTS.md](https://github.com/symfluence-org/SYMFLUENCE/blob/main/docs/SYSTEM_REQUIREMENTS.md)
 - **Issues**: https://github.com/symfluence-org/SYMFLUENCE/issues
 
-## License
+## License & Third-Party Notices
 
-GPL-3.0 - See repository for details.
+The SYMFLUENCE npm wrapper and Python framework are licensed under **GPL-3.0-or-later**.
+The downloaded `symfluence-tools` archive is an **aggregate** (GPLv3 §5) of independent
+hydrological modeling executables and runtime libraries, each governed by its own
+upstream license (GPL-3.0, LGPL-2.1/3.0, Apache-2.0, MIT, OGL-Canada-2.0, UCAR, or
+U.S. Public Domain / CC0-1.0).
+
+- See [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md) and the archive's `LICENSES/`
+  directory for full license texts, attributions, and disclaimers.
+- See [SOURCE_OFFER.md](./SOURCE_OFFER.md) for our GPL/LGPL Corresponding Source offer.
 
 ## Contributing
 

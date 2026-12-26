@@ -60,8 +60,8 @@ Maintainers are expected to:
 
 ### 2.3 Contributors
 
-Anyone who has signed the [CLA](CLA.md) and had a contribution merged is a
-recognized contributor. Contributors do not have commit access but participate
+Anyone who has had a contribution merged is a recognized contributor. Signing
+the [CLA](CLA.md) is optional. Contributors do not have commit access but participate
 through pull requests, issues, and discussions.
 
 ---
@@ -360,3 +360,4 @@ series:
 | 1.0     | 2026-03-13 | Darri Eythorsson | Initial governance document                                             |
 | 1.1     | 2026-04-20 | Darri Eythorsson | Cross-reference [LICENSING.md](LICENSING.md) (initial licensing policy) |
 | 1.2     | 2026-06-10 | Darri Eythorsson | Add §4.5 (Architecture Decision Records); link ADR-0001/0002 from §3.1 and §4.5 |
+| 1.3     | 2026-12-24 | Darri Eythorsson | The CLA is optional (§2.3)                                              |

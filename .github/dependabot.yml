@@ -1,7 +1,12 @@
+# GitHub reads this file from the default branch (main) only, so changes made on
+# develop take effect at the next merge to main. The PRs themselves go to
+# develop, where work is integrated (CONTRIBUTING.md, "Branching Strategy").
+# Security updates ignore target-branch and always target the default branch.
 version: 2
 updates:
   - package-ecosystem: uv
     directory: /
+    target-branch: develop
     schedule:
       interval: weekly
     labels:
@@ -9,9 +14,36 @@ updates:
       - python
     commit-message:
       prefix: deps
+    groups:
+      # One weekly PR for routine bumps. Major versions still arrive one by one.
+      python-minor-patch:
+        patterns:
+          - "*"
+        exclude-patterns:
+          # Kept separate: the CPU wheel is also pinned by hand in
+          # cross-platform.yml and publish-pypi.yml and must move with uv.lock.
+          - torch
+        update-types:
+          - minor
+          - patch
+    ignore:
+      # Deliberate HDF5 caps, the same as ARM_HDF5_POLICY in
+      # scripts/check_ci_dependency_policy.py. Lift them together.
+      - dependency-name: netcdf4
+        versions:
+          - ">=1.7.5"
+      - dependency-name: h5py
+        versions:
+          - ">=3.16"
+      # copulae 0.8.0 requires pandas<3, so a pandas 3 update only resolves by
+      # downgrading copulae. Lift this when copulae supports pandas 3.
+      - dependency-name: pandas
+        versions:
+          - ">=3"
 
   - package-ecosystem: github-actions
     directory: /
+    target-branch: develop
     schedule:
       interval: weekly
     labels:
@@ -19,3 +51,7 @@ updates:
       - github-actions
     commit-message:
       prefix: ci
+    groups:
+      github-actions:
+        patterns:
+          - "*"

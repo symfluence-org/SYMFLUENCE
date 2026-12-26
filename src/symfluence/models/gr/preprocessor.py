@@ -373,8 +373,12 @@ class GRPreProcessor(BaseModelPreProcessor, PETCalculatorMixin, GeospatialUtilsM
         if catchment_path.exists():
             catchment = gpd.read_file(catchment_path)
             mean_lon, mean_lat = self.calculate_catchment_centroid(catchment)
+        elif basin_path.exists():
+            self.logger.warning(f"Catchment shapefile not found at {catchment_path}; using the centroid of {basin_path}")
+            mean_lon, mean_lat = self.calculate_catchment_centroid(basin_gdf)
         else:
-            self.logger.warning(f"Catchment shapefile not found at {catchment_path}, using default latitude")
+            # Only reachable with GR_ALLOW_DEFAULT_AREA=True (raises above).
+            self.logger.warning("No basin geometry; using latitude 45 for PET (GR_ALLOW_DEFAULT_AREA=True)")
             mean_lat = 45.0
 
         # Calculate PET using GR variable name 'T' (mapped by VariableHandler)

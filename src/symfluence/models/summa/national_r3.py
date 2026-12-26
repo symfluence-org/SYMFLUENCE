@@ -26,10 +26,15 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, str(Path(__file__).parent))
-import national_calibration as NC  # noqa: E402
-import national_run as NR  # noqa: E402
-import transfer_functions as T  # noqa: E402
+if __package__:
+    from . import national_calibration as NC
+    from . import national_run as NR
+    from . import transfer_functions as T
+else:  # run as a script: the files lie side by side
+    sys.path.insert(0, str(Path(__file__).parent))
+    import national_calibration as NC  # type: ignore[no-redef]
+    import national_run as NR  # type: ignore[no-redef]
+    import transfer_functions as T  # type: ignore[no-redef]
 
 logger = logging.getLogger(__name__)
 RUNS = NC.RUNS

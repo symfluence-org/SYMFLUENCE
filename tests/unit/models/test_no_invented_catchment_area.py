@@ -14,7 +14,7 @@ from symfluence.models.wrfhydro.extractor import WRFHydroResultExtractor
 SRC = Path(symfluence.__file__).parent
 # 2210 as a value a read falls back to; prose and the worked examples in
 # comments ("~47 km for 2210 km2") are not fallbacks.
-FALLBACK = re.compile(r"(default\s*=\s*|,\s*|\bor\s+|return\s+)2210(\.0)?\b")
+FALLBACK = re.compile(r"(default\s*=\s*|[,:]\s*|\bor\s+|return\s+)2210(\.0)?\b")
 
 
 def test_no_code_path_falls_back_to_2210_km2():
@@ -22,7 +22,7 @@ def test_no_code_path_falls_back_to_2210_km2():
     for path in SRC.rglob('*.py'):
         for number, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
             code = line.split('#', 1)[0]
-            if FALLBACK.search(code) and "'area_km2': 2210.0" not in code:
+            if FALLBACK.search(code):
                 offenders.append(f"{path.relative_to(SRC)}:{number}: {line.strip()}")
     assert not offenders, "\n".join(offenders)
 
