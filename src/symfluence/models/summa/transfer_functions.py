@@ -103,11 +103,13 @@ COEFFS: dict[str, Coef] = {
                                              'weighted by the dense-bedrock (Plio-Pleistocene + Tertiary) fraction'),
     'qs_wet': Coef(0.0, 0.0, 1.5, why='saturated wetlands generate saturation-excess runoff: reduces qSurfScale'),
     'qs_imp': Coef(1.0, 0.0, 2.0, why='impervious fraction: reduces qSurfScale (per unit fraction, log10)'),
+    'f_impede': Coef(2.0, 1.0, 10.0, why='soil ice impedance: K x 10^(-f_impede theta_ice) (SUMMA default 2); andosols '
+                                         'freeze as porous frost (ledger it04)'),
     # --- snow
     'albedoMax': Coef(0.7127, 0.70, 0.90, why='fresh snow albedo; MODIS checks'),
     'albedoMinSpring': Coef(0.4065, 0.30, 0.70, why='minimum melt-season snow albedo; MODIS checks'),
     'albedoDecayRate': Coef(1.242e6, 1e5, 5e6, log=True, why='snow albedo decay [s]'),
-    'tempCritRain': Coef(272.2, 272.16, 274.16, why='rain/snow threshold [K]'),
+    'tempCritRain': Coef(272.2, 272.16, 274.16, why='rain/snow threshold on WET-BULB temperature [K], mixed over +-tempRangeTimestep/2; rain only above it, so HIGHER = MORE SNOW (derivforce.f90)'),
     'fpm0': Coef(1.342, 0.7, 1.8, why='frozenPrecipMultip at 500 m: CARRA snowfall undercatch/bias'),
     'fpm_z': Coef(0.0, -0.3, 0.5, why='frozenPrecipMultip gradient per km above 500 m (orographic error)'),
     # --- glacier, per ice cap
@@ -213,7 +215,7 @@ def parameters(a: pd.DataFrame, g: dict | None = None) -> tuple[pd.DataFrame, pd
     lqs = rock_mix(a, g, 'qs') - g['qs_wet'] * a.wet_frac.fillna(0).to_numpy() \
         - g['qs_imp'] * a.imperv.fillna(0).to_numpy() / 100
     out['qSurfScale'] = np.clip(10 ** lqs, *BOUNDS['qSurfScale'])
-    for k in ('albedoMax', 'albedoMinSpring', 'albedoDecayRate', 'tempCritRain'):
+    for k in ('albedoMax', 'albedoMinSpring', 'albedoDecayRate', 'tempCritRain', 'f_impede'):
         out[k] = g[k]
     cap = [ice_cap(la, lo) for la, lo in zip(a.latitude, a.longitude)]
     icef = (a.ice_km2 / a.area_km2).clip(0, 1).fillna(0).to_numpy()
