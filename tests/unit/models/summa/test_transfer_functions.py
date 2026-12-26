@@ -62,3 +62,14 @@ def test_ice_caps_get_their_own_coefficients():
 def test_coefficient_unit_roundtrip():
     for c in T.COEFFS.values():
         assert c.value(c.unit(c.default)) == pytest.approx(c.default, rel=1e-9)
+
+
+def test_rock_free_hrus_use_subglacial_class_not_neighbours():
+    a = attrs(4)
+    for c in T.ROCK:
+        a[f'geo_{c}'] = 0.0
+    a['gruId'] = 0
+    a['geo_tertiary'] = [1, 1, 0, 0]          # HRUs 2, 3: pure ice in a Tertiary GRU
+    a['wet_frac'], a['imperv'] = 0.0, 0.0
+    p, _ = T.parameters(a, {'aqscale_tertiary': 0.1, 'aqscale_subglac': 0.5})
+    assert p.aquiferScaleFactor.tolist() == pytest.approx([0.1, 0.1, 0.5, 0.5])

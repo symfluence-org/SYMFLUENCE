@@ -91,6 +91,12 @@ COEFFS: dict[str, Coef] = {
     # --- surface runoff (log10 qSurfScale = class value - wet * wet_frac - imp * imperv)
     **_rock('qs', {c: (np.log10(2.417) if c in R2_LAVA else np.log10(1.243)) for c in ROCK}, 0.0, 2.0,
             'log10 qSurfScale by rock class; larger = more infiltration (lavas high)'),
+    # --- HRUs without mapped rock (> 95 % glacier or water): own class, R2 'other' defaults. Before ledger it03
+    # they took the GRU mean of their neighbours (else Tertiary), so a rock-class change leaked into glacier beds.
+    'aqrate_subglac': Coef(np.log10(5.512e-9), -10.0, -5.0, why='log10 aquiferBaseflowRate under ice/water'),
+    'aqscale_subglac': Coef(0.92, 0.1, 3.0, why='aquiferScaleFactor [m] under ice/water'),
+    'aqexp_subglac': Coef(2.474, 1.0, 5.0, why='aquiferBaseflowExp under ice/water'),
+    'qs_subglac': Coef(np.log10(1.243), 0.0, 2.0, why='log10 qSurfScale under ice/water'),
     'qs_wet': Coef(0.0, 0.0, 1.5, why='saturated wetlands generate saturation-excess runoff: reduces qSurfScale'),
     'qs_imp': Coef(1.0, 0.0, 2.0, why='impervious fraction: reduces qSurfScale (per unit fraction, log10)'),
     # --- snow
@@ -178,15 +184,15 @@ def soil(a: pd.DataFrame, g: dict) -> pd.DataFrame:
 
 
 def rock_mix(a: pd.DataFrame, g: dict, prefix: str) -> np.ndarray:
-    """Rock-class-fraction weighted mean of the class coefficients; HRUs without rock (ice, water) take the
-    unit-wide mean, else tertiary."""
+    """Rock-class-fraction weighted mean of the class coefficients; HRUs without rock (> 95 % ice or water) take
+    the `<prefix>_subglac` coefficient (ledger it03; before: the GRU mean, which leaked rock changes into glacier
+    beds)."""
     f = a[[f'geo_{c}' for c in ROCK]].fillna(0).to_numpy()
     tot = f.sum(1)
     v = np.array([g[f'{prefix}_{c}'] for c in ROCK])
     mix = np.where(tot > 0.05, (f * v).sum(1) / np.where(tot > 0, tot, 1), np.nan)
     s = pd.Series(mix, index=a.index)
-    s = s.fillna(s.groupby(a.gruId).transform('mean')).fillna(g[f'{prefix}_tertiary'])
-    return s.to_numpy()
+    return s.fillna(g[f'{prefix}_subglac']).to_numpy()
 
 
 def parameters(a: pd.DataFrame, g: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
