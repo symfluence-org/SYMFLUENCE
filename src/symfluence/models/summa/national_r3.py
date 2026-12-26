@@ -26,6 +26,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+try:
+    from symfluence.core.exceptions import FileOperationError, ValidationError
+except ImportError:  # standalone remote-host execution
+    FileOperationError = FileNotFoundError  # type: ignore[misc,assignment]
+    ValidationError = ValueError  # type: ignore[misc,assignment]
+
 if __package__:
     from . import national_calibration as NC
     from . import national_run as NR
@@ -56,7 +62,7 @@ def prepare(sub: Path, national_attrs: Path) -> pd.DataFrame:
     a = pd.read_csv(national_attrs)
     m = h.merge(a, on='hruId', how='left', validate='one_to_one')
     if m.n_cells.isna().any():
-        raise ValueError(f'{int(m.n_cells.isna().sum())} sub-model HRUs missing from {national_attrs}')
+        raise ValidationError(f'{int(m.n_cells.isna().sum())} sub-model HRUs missing from {national_attrs}')
     m.to_csv(attrs_path(sub), index=False)
     for run in RUNS:
         oc = sub / 'settings' / 'SUMMA' / run / 'outputControl.txt'
@@ -76,14 +82,14 @@ def write_trial(sub: Path, g: dict, name: str = 'trialParams.nc') -> tuple[pd.Da
     msgs = T.check(p, g)
     hard = [m for m in msgs if m.startswith('HARD')]
     if hard:
-        raise ValueError('; '.join(hard))
+        raise ValidationError('; '.join(hard))
     cols = [c for c in p.columns if c != 'ice_cap']
     for run in RUNS:
         d = sub / 'settings' / 'SUMMA' / run
         tp = xr.load_dataset(d / 'trialParams_base.nc')
         sel = (a.run == run).to_numpy()
         if not (tp.hruId.values == a.hruId[sel].to_numpy()).all():
-            raise ValueError(f'{run}: trialParams HRU order differs from hrus.csv')
+            raise ValidationError(f'{run}: trialParams HRU order differs from hrus.csv')
         for c in cols:
             tp[c] = (('hru',), p.loc[sel, c].to_numpy(float))
         gsel = gru.set_index('gruId').loc[tp.gruId.values]
@@ -110,7 +116,7 @@ def run(fabric: Path, sub: Path, tag: str, g: dict, runs=RUNS, reuse: str | None
         if r not in runs:
             src = sub / 'simulations' / reuse / r
             if not src.exists():
-                raise FileNotFoundError(f'{r} output to reuse not found: {src}')
+                raise FileOperationError(f'{r} output to reuse not found: {src}')
             (out / r).symlink_to(src.resolve())
     h = pd.read_csv(sub / 'settings' / 'SUMMA' / 'hrus.csv')
     forcing = {r: [f'{r}_WY{wy}.nc' for wy in range(wy0, wy1 + 1)] for r in runs}
