@@ -75,3 +75,21 @@ def test_rock_free_hrus_use_subglacial_class_not_neighbours():
     a['wet_frac'], a['imperv'] = 0.0, 0.0
     p, _ = T.parameters(a, {'aqscale_tertiary': 0.1, 'aqscale_subglac': 0.5})
     assert p.aquiferScaleFactor.tolist() == pytest.approx([0.1, 0.1, 0.5, 0.5])
+
+
+def test_rain_mult_leaves_snowfall_unchanged(tmp_path):
+    xr = pytest.importorskip('xarray')
+    from symfluence.models.summa import national_r3 as R
+    a = attrs()
+    p0, _ = T.parameters(a, {})
+    p1, _ = T.parameters(a, {'rain_mult': 1.2})
+    # snowfall = (1 - fracrain) pptrate fpm: pptrate x 1.2 and fpm / 1.2 keep it; rainfall rises 20 %
+    assert np.allclose(p1.frozenPrecipMultip * 1.2, p0.frozenPrecipMultip)
+    d = tmp_path / 'forcing' / 'SUMMA'
+    d.mkdir(parents=True)
+    xr.Dataset({'pptrate': (('time', 'hru'), np.full((3, 2), 1e-4, np.float32))}).to_netcdf(d / 'land_WY2008.nc')
+    names = R.scaled_forcing(tmp_path, ['land_WY2008.nc'], 1.2)
+    assert names == ['land_WY2008_rm1.2.nc']
+    with xr.open_dataset(d / names[0]) as f:
+        assert np.allclose(f.pptrate.values, 1.2e-4)
+    assert R.scaled_forcing(tmp_path, ['land_WY2008.nc'], 1.0) == ['land_WY2008.nc']

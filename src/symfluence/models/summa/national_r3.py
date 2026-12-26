@@ -101,6 +101,27 @@ def write_trial(sub: Path, g: dict, name: str = 'trialParams.nc') -> tuple[pd.Da
     return p, msgs
 
 
+def scaled_forcing(sub: Path, names: list, factor: float) -> list:
+    """Copies of forcing files with pptrate x factor (the `rain_mult` coefficient); returns their names.
+    With frozenPrecipMultip divided by the same factor, only rainfall changes."""
+    import xarray as xr
+    if factor == 1.0:
+        return names
+    d = sub / 'forcing' / 'SUMMA'
+    out = []
+    for n in names:
+        new = n.replace('.nc', f'_rm{factor:g}.nc')
+        if not (d / new).exists():
+            with xr.open_dataset(d / n) as f:
+                f = f.load()
+            f['pptrate'] = f.pptrate * np.float32(factor)
+            tmp = d / f'{new}.tmp'
+            f.to_netcdf(tmp, format='NETCDF4', encoding={'pptrate': {'zlib': True, 'dtype': 'float32'}})
+            tmp.rename(d / new)
+        out.append(new)
+    return out
+
+
 def run(fabric: Path, sub: Path, tag: str, g: dict, runs=RUNS, reuse: str | None = None, procs: int = 9,
         n_blocks: dict | None = None, wy0: int = 2007, wy1: int = 2011, exe: Path = EXE, niceness: int = 10,
         timeout_s: float | None = 8 * 3600, mb_weight: float = 0.1, keep: bool = True) -> dict:
@@ -119,7 +140,8 @@ def run(fabric: Path, sub: Path, tag: str, g: dict, runs=RUNS, reuse: str | None
                 raise FileOperationError(f'{r} output to reuse not found: {src}')
             (out / r).symlink_to(src.resolve())
     h = pd.read_csv(sub / 'settings' / 'SUMMA' / 'hrus.csv')
-    forcing = {r: [f'{r}_WY{wy}.nc' for wy in range(wy0, wy1 + 1)] for r in runs}
+    rm = float({**T.defaults(), **g}['rain_mult'])
+    forcing = {r: scaled_forcing(sub, [f'{r}_WY{wy}.nc' for wy in range(wy0, wy1 + 1)], rm) for r in runs}
     split = NC.procs_split(h, procs) if len(runs) == 2 else {runs[0]: procs}
     prior = {}
     for r in runs:

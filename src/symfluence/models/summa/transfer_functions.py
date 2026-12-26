@@ -115,6 +115,9 @@ COEFFS: dict[str, Coef] = {
     'tempCritRain': Coef(272.2, 272.16, 274.16, why='rain/snow threshold on WET-BULB temperature [K], mixed over +-tempRangeTimestep/2; rain only above it, so HIGHER = MORE SNOW (derivforce.f90)'),
     'fpm0': Coef(1.342, 0.7, 1.8, why='frozenPrecipMultip at 500 m: CARRA snowfall undercatch/bias'),
     'fpm_z': Coef(0.0, -0.3, 0.5, why='frozenPrecipMultip gradient per km above 500 m (orographic error)'),
+    'rain_mult': Coef(1.0, 0.8, 1.5, why='liquid-precipitation factor (CARRA rain bias; ledger it05). Applied by scaling '
+                      'pptrate in the forcing and dividing frozenPrecipMultip by it, so snowfall is unchanged '
+                      '(derivforce.f90: rainfall = fracrain pptrate, snowfall = (1 - fracrain) pptrate fpm)'),
     # --- glacier, per ice cap
     **{f'gtr_{c}': Coef(2.374, 0.0, 4.0, why='glacierTempReduction [K] on the ice cap (katabatic cooling)')
        for c in CAPS},
@@ -224,7 +227,8 @@ def parameters(a: pd.DataFrame, g: dict | None = None) -> tuple[pd.DataFrame, pd
     icef = (a.ice_km2 / a.area_km2).clip(0, 1).fillna(0).to_numpy()
     fpm = g['fpm0'] + g['fpm_z'] * (a.elevation.to_numpy() - 500) / 1000
     gpm = np.array([g[f'gpm_{c}'] for c in cap])
-    out['frozenPrecipMultip'] = np.clip(fpm * (1 + (gpm - 1) * icef), *BOUNDS['frozenPrecipMultip'])
+    # bounds apply to the effective snowfall factor; the forcing carries rain_mult (see national_r3.scaled_forcing)
+    out['frozenPrecipMultip'] = np.clip(fpm * (1 + (gpm - 1) * icef), *BOUNDS['frozenPrecipMultip']) / g['rain_mult']
     out['glacierTempReduction'] = [g[f'gtr_{c}'] for c in cap]
     out['ice_cap'] = cap
     gru = pd.DataFrame({'gruId': a.gruId.drop_duplicates().to_numpy()})
