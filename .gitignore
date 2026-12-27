@@ -110,6 +110,7 @@ test_*.R
 *.spec
 node_modules/
 npm/*.tgz
+npm/python-env/
 
 # Generated run logs in user data directory
 /data/**/_workLog*/

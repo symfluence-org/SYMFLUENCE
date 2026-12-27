@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from scripts import retry_dropped_jobs
 from scripts.retry_dropped_jobs import SUMMARY_JOBS, decide
 
 WORKFLOWS = Path(__file__).resolve().parents[3] / ".github" / "workflows"
@@ -66,3 +67,29 @@ def test_names_match_the_workflows():
     assert SUMMARY_JOBS <= {
         job.get("name") for d in documents if d["name"] in watched for job in d["jobs"].values()
     }
+
+
+@pytest.mark.parametrize("answers, restarted", [([True, True], True), ([True, False], False), ([False], False)])
+def test_checks_again_after_waiting(monkeypatch, answers, restarted):
+    calls = []
+    remaining = iter(answers)
+    monkeypatch.setattr(retry_dropped_jobs, "_check", lambda repo, run_id: next(remaining))
+    monkeypatch.setattr(retry_dropped_jobs, "_gh", lambda *args: calls.append(args))
+    monkeypatch.setattr(retry_dropped_jobs.time, "sleep", lambda seconds: calls.append(seconds))
+    monkeypatch.setattr("sys.argv", ["x", "--repo", "o/r", "--run-id", "10", "--wait-minutes", "60"])
+    assert retry_dropped_jobs.main() == 0
+    assert calls[:1] == ([3600] if answers[0] else [])
+    assert any("rerun-failed-jobs" in str(call) for call in calls) is restarted
+
+
+def test_pushes_do_not_ask_for_macos_runners():
+    """Every matrix with macOS leaves it out on push; nightly and manual runs keep it."""
+    for name in ("cross-platform.yml", "install-methods.yml"):
+        jobs = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))["jobs"]
+        matrices = [m for m in (j.get("strategy", {}).get("matrix") for j in jobs.values()) if m]
+        assert matrices
+        for matrix in matrices:
+            on_push, otherwise = matrix["os"].split("||")
+            assert "github.event_name == 'push'" in on_push and "macos" not in on_push
+            assert "macos-latest" in otherwise
+            assert "macos" not in str(matrix.get("include", ""))

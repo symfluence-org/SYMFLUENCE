@@ -41,12 +41,23 @@ This will:
 2. Extract them to your global npm directory
 3. Make the `symfluence` command available
 4. Install the SYMFLUENCE Python package automatically, pinned to the same
-   version as the npm package (via `uv`, `pip3`, or `pip` — whichever is found)
+   version as the npm package (via `uv`, `pip3`, or `pip` — whichever is found).
+   If your Python does not accept it (Homebrew's, for example, or an unsupported
+   version), it goes into a private environment inside the npm package (about 1 GB)
 5. Verify the installed Python CLI version matches the npm package
 
 No separate `pip install symfluence` is needed. For the PyTorch-based
 features (LSTM/GNN models, differentiable coupling), add the ML extra
-afterwards: `pip install "symfluence[ml]"`.
+afterwards: `pip install "symfluence[ml]"`. `symfluence info` shows which Python
+is used. If that is the private environment (its path contains `python-env`),
+install extras and model plugins with that Python, and again after each upgrade:
+
+```bash
+"$(npm root -g)/symfluence/python-env/bin/python" -m pip install "symfluence[ml]"
+```
+
+An activated virtual or conda environment that has SYMFLUENCE in it is used
+instead of the private one.
 
 Opt-out environment variables:
 
@@ -176,7 +187,8 @@ npm update -g symfluence
 ```
 
 This re-runs the installer: binaries are replaced with the new release and
-the Python package is upgraded in place to the matching pinned version.
+the Python package is upgraded to the matching pinned version. A private
+environment is created anew.
 
 ## Uninstalling
 
@@ -184,7 +196,8 @@ the Python package is upgraded in place to the matching pinned version.
 npm uninstall -g symfluence
 ```
 
-This removes the binaries and the tool shims. The Python package installed
+This removes the binaries, the tool shims and the private Python environment, if
+there is one. A Python package installed
 with system pip/uv is not removed — remove it separately; the uninstaller
 prints a reminder when it detects one:
 

@@ -1,8 +1,9 @@
 name: Retry Dropped Jobs
 
 # Restarts jobs that GitHub cancelled because no runner was free ("The job was
-# not acquired by Runner of type hosted"), at most twice per run. Real failures
-# are never restarted; scripts/retry_dropped_jobs.py has the rules.
+# not acquired by Runner of type hosted"), at most twice per run and an hour
+# after they were dropped, because a shortage lasts. Real failures are never
+# restarted; scripts/retry_dropped_jobs.py has the rules.
 #
 # GitHub runs workflow_run workflows from the default branch only, so a change
 # here takes effect once it is on main.
@@ -27,7 +28,7 @@ jobs:
       github.event.workflow_run.event != 'pull_request' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 75  # includes the hour of waiting
     permissions:
       actions: write  # restart jobs
       checks: read    # read why a job was cancelled
@@ -39,4 +40,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
-        run: python3 scripts/retry_dropped_jobs.py --repo "$GITHUB_REPOSITORY" --run-id "$RUN_ID"
+        run: python3 scripts/retry_dropped_jobs.py --repo "$GITHUB_REPOSITORY" --run-id "$RUN_ID" --wait-minutes 60

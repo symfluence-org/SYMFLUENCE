@@ -47,7 +47,7 @@ pyyaml = ">=6.0,<7"
 requests = ">=2.28,<3"
 psutil = ">=5.9,<6"
 tqdm = ">=4.64,<5"
-rich = ">=13.0,<14"
+rich = ">=13.0,<16"
 pydantic = ">=2.0,<3"
 pvlib-python = "*"
 # cdsapi >=0.7 speaks the post-Sept-2024 CDS endpoint; <0.7 silently 404s.

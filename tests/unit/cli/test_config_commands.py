@@ -1,6 +1,7 @@
 """Unit tests for config command handlers."""
 from __future__ import annotations
 
+import builtins
 from argparse import Namespace
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
@@ -174,22 +175,24 @@ class TestConfigValidateEnv:
         # Result depends on installed packages, but shouldn't raise
         assert result in (ExitCode.SUCCESS, ExitCode.DEPENDENCY_ERROR)
 
-    @patch('builtins.__import__')
-    def test_validate_env_missing_packages(self, mock_import):
-        """Test environment validation with missing packages."""
-        def import_side_effect(name, *args, **kwargs):
-            if name in ['numpy', 'pandas', 'xarray']:
+    @patch('symfluence.cli.commands.base.BaseCommand._console')
+    def test_validate_env_missing_packages(self, mock_console):
+        """A package that cannot be imported is reported and fails the check."""
+        real_import = builtins.__import__
+
+        # Block only this package. Returning a mock for the other imports leaks: Python 3.12+
+        # imports a helper for runtime protocols on first use and keeps it, so a mocked one
+        # makes every later isinstance() check against a protocol in this process succeed.
+        def import_without_geopandas(name, *args, **kwargs):
+            if name == 'geopandas':
                 raise ImportError(f"No module named '{name}'")
-            return MagicMock()
+            return real_import(name, *args, **kwargs)
 
-        mock_import.side_effect = import_side_effect
+        with patch('builtins.__import__', side_effect=import_without_geopandas):
+            result = ConfigCommands.validate_env(Namespace(debug=False))
 
-        args = Namespace(debug=False)
-
-        # Note: This test is tricky because it depends on actual imports
-        # In practice, we can just verify it doesn't crash
-        result = ConfigCommands.validate_env(args)
-        assert isinstance(result, ExitCode)
+        assert result == ExitCode.DEPENDENCY_ERROR
+        mock_console.error.assert_called_with('Missing packages: geopandas')
 
 
 class TestConfigResolve:

@@ -49,26 +49,22 @@ When creating new source files, include the standard SPDX header:
 # Copyright (C) 2024-2026 SYMFLUENCE Team <dev@symfluence.org>
 ```
 
-### Contributor License Agreement (CLA)
+### Contributor License Agreement (optional)
 
-All external contributors must sign the [Contributor License Agreement](CLA.md)
-before a pull request can be merged. The CLA is checked automatically by CI —
-unsigned PRs will fail the CLA check.
+You do not need to sign anything to contribute. Unless you sign the CLA, your
+contribution is licensed to the project and its users under GPL-3.0-or-later
+only, and you keep your copyright.
 
-**Why a CLA?** The CLA grants the SYMFLUENCE Foundation the rights needed to
-maintain the project under GPL-3.0-or-later while preserving the option to offer
-the software under additional license terms (e.g., commercial licenses) in the
-future. This dual-licensing flexibility is described in
-[CLA.md Section 5](CLA.md#5-dual-licensing). Your contributions always remain
-available under the open source license.
+You can choose to sign the [Contributor License Agreement](CLA.md). It also lets
+the SYMFLUENCE Foundation offer your contribution under additional license terms,
+such as commercial licenses ([LICENSING.md](LICENSING.md), Sections 3 and 4).
+Whether you sign does not affect how your pull request is reviewed.
 
-**How to sign:**
+**How to sign:** read the [CLA](CLA.md) and add your name and details to the
+`CLA_SIGNATURES` file in a pull request; it can be the same one as your
+contribution. Organizations use the [Corporate CLA](CORPORATE_CLA.md).
 
-1. Read the [CLA](CLA.md)
-2. Add your name and details to the `CLA_SIGNATURES` file via a pull request
-3. Once merged, the CLA check will pass on all your future PRs
-
-Repository owners and bots are exempt.
+If your employer owns what you write, make sure you are allowed to contribute it.
 
 ---
 

@@ -35,6 +35,11 @@ updates:
       - dependency-name: h5py
         versions:
           - ">=3.16"
+      # copulae 0.8.0 requires pandas<3, so a pandas 3 update only resolves by
+      # downgrading copulae. Lift this when copulae supports pandas 3.
+      - dependency-name: pandas
+        versions:
+          - ">=3"
 
   - package-ecosystem: github-actions
     directory: /

@@ -54,17 +54,22 @@ GPL-3.0-or-later license imposes no additional obligations on you.
 
 ## 3. Contributions and the CLA
 
-All contributions to SYMFLUENCE are governed by a Contributor License
-Agreement:
+Contributions are licensed under GPL-3.0-or-later. Contributors may also sign a
+Contributor License Agreement; since version 1.1 of this policy it is optional:
 
-- **Individuals** sign the [Individual CLA](CLA.md).
-- **Organizations** sign the [Corporate CLA](CORPORATE_CLA.md) to authorize
+- **Individuals** can sign the [Individual CLA](CLA.md).
+- **Organizations** can sign the [Corporate CLA](CORPORATE_CLA.md) to authorize
   contributions by designated employees.
 
 Both CLAs grant the SYMFLUENCE Foundation the rights necessary to license
 SYMFLUENCE under GPL-3.0-or-later **and** under additional license terms
 ([CLA.md](CLA.md) §5; [CORPORATE_CLA.md](CORPORATE_CLA.md) §6). This is the
 legal basis for the dual-licensing structure described in Section 4 below.
+
+A contribution made without a CLA is available under GPL-3.0-or-later only. The
+Foundation cannot include it under an additional license unless its author
+agrees, so it has to be left out, replaced or cleared first. CLAs that are
+already signed remain in force.
 
 Contributors retain copyright in their contributions. The CLA is a license
 grant, not an assignment.
@@ -100,7 +105,8 @@ indemnification, support obligations), not about access to a parallel
 proprietary feature set. SYMFLUENCE is not operated as a "community edition
 plus enterprise edition" project: the GPL-3.0-or-later distribution is the
 canonical project, and any additional Foundation-administered license is a
-re-licensing of that same code under different terms.
+re-licensing of that same code under different terms, except for contributions
+made without a CLA (Section 3).
 
 ---
 
@@ -220,3 +226,4 @@ have an early conversation than resolve an ambiguity after the fact.
 | Version | Date       | Summary                                          |
 |---------|------------|--------------------------------------------------|
 | 1.0     | 2026-04-20 | Initial licensing policy                         |
+| 1.1     | 2026-12-24 | The CLA is optional for contributors             |
