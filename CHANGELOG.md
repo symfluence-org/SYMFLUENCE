@@ -7,18 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [0.11.1] - 2026-12-27
 
 ### Changed
 - **The Contributor License Agreement is optional**: contributions without one are licensed under GPL-3.0-or-later
   only. The CLA check, which had stopped running, is removed.
 - **Releases no longer upload to TestPyPI**: the upload had failed since at least 0.10.1. Releases are still tested
   before they go to PyPI and installed from there afterwards.
+- **Dependency refresh**: updated locked Python dependencies (including `rich 15`, `mypy 2.5`, `ipykernel 7.4`, and
+  30 minor/patch updates) and GitHub Actions workflow actions.
 
 ### Fixed
 - **`npm install -g symfluence` with Homebrew's Python**: the install failed when the system Python refuses packages
   or is a version SYMFLUENCE does not support. The Python package then goes into a private environment inside the npm
   package. The installer also recognises an installed OpenBLAS on macOS instead of running `brew install` for it.
+
+---
 
 ## [0.11.0] - 2026-12-24
 
