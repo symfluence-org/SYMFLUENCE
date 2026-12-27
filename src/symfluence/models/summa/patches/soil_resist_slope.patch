@@ -1,0 +1,80 @@
+diff --git a/build/source/dshare/get_ixname.f90 b/build/source/dshare/get_ixname.f90
+index e4097f1f..302c035b 100644
+--- a/build/source/dshare/get_ixname.f90
++++ b/build/source/dshare/get_ixname.f90
+@@ -297,6 +297,7 @@ contains
+   case('z0Water'                  ); get_ixParam = iLookPARAM%z0Water                ! roughness length of open water (m)
+   case('z0Ice'                    ); get_ixParam = iLookPARAM%z0Ice                  ! roughness length of ice (m) 
+   case('z0Snow'                   ); get_ixParam = iLookPARAM%z0Snow                 ! roughness length of snow (m)
++  case('soilResistSlope'          ); get_ixParam = iLookPARAM%soilResistSlope        ! slope in Sellers soil resistance (-)
+   case('z0Soil'                   ); get_ixParam = iLookPARAM%z0Soil                 ! roughness length of bare soil below the canopy (m)
+   case('z0Canopy'                 ); get_ixParam = iLookPARAM%z0Canopy               ! roughness length of the canopy (m), only used if decision veg_traits==vegTypeTable
+   case('zpdFraction'              ); get_ixParam = iLookPARAM%zpdFraction            ! zero plane displacement / canopy height (-)
+diff --git a/build/source/dshare/popMetadat.f90 b/build/source/dshare/popMetadat.f90
+index 44512b49..d5c98b76 100644
+--- a/build/source/dshare/popMetadat.f90
++++ b/build/source/dshare/popMetadat.f90
+@@ -164,6 +164,7 @@ subroutine popMetadat(err,message)
+   mpar_meta(iLookPARAM%z0Water)                       = var_info('z0Water'                         , 'roughness length of open water'                                   , 'm'               , get_ixVarType('scalarv'), iMissVec, iMissVec, .false.)
+   mpar_meta(iLookPARAM%z0Ice)                         = var_info('z0Ice'                           , 'roughness length of ice'                                          , 'm'               , get_ixVarType('scalarv'), iMissVec, iMissVec, .false.)
+   mpar_meta(iLookPARAM%z0Snow)                        = var_info('z0Snow'                          , 'roughness length of snow'                                         , 'm'               , get_ixVarType('scalarv'), iMissVec, iMissVec, .false.)
++  mpar_meta(iLookPARAM%soilResistSlope)               = var_info('soilResistSlope'                 , 'slope b in Sellers (1992) soil resistance exp(8.25 - b*soilEvapFactor)', '-'      , get_ixVarType('scalarv'), iMissVec, iMissVec, .false.)
+   mpar_meta(iLookPARAM%z0Soil)                        = var_info('z0Soil'                          , 'roughness length of bare soil below the canopy'                   , 'm'               , get_ixVarType('scalarv'), iMissVec, iMissVec, .false.)
+   mpar_meta(iLookPARAM%z0Canopy)                      = var_info('z0Canopy'                        , 'roughness length of the canopy, only used if decision veg_traits==vegTypeTable', 'm'  , get_ixVarType('scalarv'), iMissVec, iMissVec, .false.)
+   mpar_meta(iLookPARAM%zpdFraction)                   = var_info('zpdFraction'                     , 'zero plane displacement / canopy height'                          , '-'               , get_ixVarType('scalarv'), iMissVec, iMissVec, .false.)
+diff --git a/build/source/dshare/var_lookup.f90 b/build/source/dshare/var_lookup.f90
+index 19b97b94..24d22dc1 100644
+--- a/build/source/dshare/var_lookup.f90
++++ b/build/source/dshare/var_lookup.f90
+@@ -353,6 +353,7 @@ MODULE var_lookup
+   integer(i4b)    :: zmaxLayer2_upper      = integerMissing    ! maximum layer depth for the 2nd layer when > 2 layers (m)
+   integer(i4b)    :: zmaxLayer3_upper      = integerMissing    ! maximum layer depth for the 3rd layer when > 3 layers (m)
+   integer(i4b)    :: zmaxLayer4_upper      = integerMissing    ! maximum layer depth for the 4th layer when > 4 layers (m)
++  integer(i4b)    :: soilResistSlope       = integerMissing    ! slope b in Sellers soil resistance exp(8.25 - b*soilEvapFactor) (-)
+  endtype iLook_param
+ 
+  ! ***********************************************************************************************************
+@@ -1011,7 +1012,7 @@ MODULE var_lookup
+                                                                         161,162,163,164,165,166,167,168,169,170,&
+                                                                         171,172,173,174,175,176,177,178,179,180,&
+                                                                         181,182,183,184,185,186,187,188,189,190,&
+-                                                                        191,192,193,194,195)
++                                                                        191,192,193,194,195,196)
+  ! named variables: model prognostic (state) variables
+  type(iLook_prog),   public,parameter  :: iLookPROG     =iLook_prog    (  1,  2,  3,  4,  5,  6,  7,  8,  9, 10,&
+                                                                          11, 12, 13, 14, 15, 16, 17, 18, 19, 20,&
+diff --git a/build/source/engine/read_pinit.f90 b/build/source/engine/read_pinit.f90
+index e373f959..f3f139bc 100644
+--- a/build/source/engine/read_pinit.f90
++++ b/build/source/engine/read_pinit.f90
+@@ -166,6 +166,9 @@ contains
+   if (parFallback(iLookPARAM%z0Ice)%default_val < 0.99_rkind*realMissing) then
+     parFallback(iLookPARAM%z0Ice)%default_val = 0.0010_rkind
+   end if
++  if (parFallback(iLookPARAM%soilResistSlope)%default_val < 0.99_rkind*realMissing) then
++    parFallback(iLookPARAM%soilResistSlope)%default_val = 4.225_rkind ! Sellers (1992); Niu et al. use 6.0
++  end if
+   if (parFallback(iLookPARAM%glacierWindFactor)%default_val < 0.99_rkind*realMissing) then
+     parFallback(iLookPARAM%glacierWindFactor)%default_val = 1._rkind ! 
+   end if
+diff --git a/build/source/engine/vegNrgFlux.f90 b/build/source/engine/vegNrgFlux.f90
+index 58468eb9..6e9f914d 100644
+--- a/build/source/engine/vegNrgFlux.f90
++++ b/build/source/engine/vegNrgFlux.f90
+@@ -299,6 +299,7 @@ subroutine vegNrgFlux(&
+     z0Snow                          => mpar_data%var(iLookPARAM%z0Snow)%dat(1),                        & ! intent(in): [dp] roughness length of snow (m)
+     z0Water                         => mpar_data%var(iLookPARAM%z0Water)%dat(1),                       & ! intent(in): [dp] roughness length of unfrozen water (m)
+     z0Soil                          => mpar_data%var(iLookPARAM%z0Soil)%dat(1),                        & ! intent(in): [dp] roughness length of soil (m)
++    soilResistSlope                 => mpar_data%var(iLookPARAM%soilResistSlope)%dat(1),               & ! intent(in): [dp] slope in Sellers soil resistance (-)
+     z0Ice                           => mpar_data%var(iLookPARAM%z0Ice)%dat(1),                         & ! intent(in): [dp] roughness length of ice (m), on glacier or lake ice
+     z0CanopyParam                   => mpar_data%var(iLookPARAM%z0Canopy)%dat(1),                      & ! intent(in): [dp] roughness length of the canopy (m)
+     zpdFraction                     => mpar_data%var(iLookPARAM%zpdFraction)%dat(1),                   & ! intent(in): [dp] zero plane displacement / canopy height (-)
+@@ -836,7 +837,7 @@ subroutine vegNrgFlux(&
+           else if (nSoil>0)then 
+             soilEvapFactor = mLayerVolFracLiq(nSnow+nLake+1)/(theta_sat(1) - theta_res(1)) ! soil water evaporation factor [0-1]
+             ! resistance imposed by the molecular diffusion in the soil surface layer (s m-1)
+-            scalarSoilResistance = scalarGroundSnowFraction + (1._rkind - scalarGroundSnowFraction)*EXP(8.25_rkind - 4.225_rkind*soilEvapFactor)  ! Sellers (1992)
++            scalarSoilResistance = scalarGroundSnowFraction + (1._rkind - scalarGroundSnowFraction)*EXP(8.25_rkind - soilResistSlope*soilEvapFactor)  ! Sellers (1992); slope calibratable (default 4.225)
+             !scalarSoilResistance = scalarGroundSnowFraction + (1._rkind - scalarGroundSnowFraction)*exp(8.25_rkind - 6.0_rkind*soilEvapFactor) ! Niu adjustment to decrease resistance for wet soil
+ 
+             ! compute the relative humidity in the soil pores

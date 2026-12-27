@@ -167,3 +167,31 @@ coefficient ranges (≤ 20 runs). The ledger then shows what the reasoning achie
 2. ~~Stop round 2 early?~~ No (decided 2026-12-24): it runs to completion as the DDS control.
 3. Weighting of snow cover and albedo in the objective, versus using them only as Pareto checks (proposed: checks
    only, so the round-2 comparison stays like-for-like).
+
+## Amendments
+
+### A1 (2026-12-27): water-balance flags on calibration gauges
+
+Iterations 4–6 kept losing on the same few gauges whose simulated volume is far too low (bias β 0.39–0.68), and
+no model attribute explained it. The observed runoff ratio does: LamaH-Ice `water_balance.csv` Q/P correlates
+−0.71 (Spearman) with β over 30 calibration gauges. **Rule:** a non-glacier gauge (glacier fraction < 0.05) whose
+long-term Q/P exceeds 1.4 against *both* RAV-II and ERA5-Land precipitation is flagged. Its observed runoff
+exceeds precipitation by more than 40 % in two independent reanalyses, so the deficit is groundwater import or
+missing precipitation, which no transfer-function coefficient can close. Flagged: 7956, 7400, 7268, 254, 8692
+(`flags.json` in the round-3 domain, with the inputs and near-threshold gauges).
+
+- The headline objective is unchanged (all gauges), so round 3 stays comparable with round 2.
+- The acceptance rule's gauge counts (more up than down, no loss > 0.15) use unflagged gauges only. Flagged
+  gauges are reported beside them, and no hypothesis may target them.
+- The threshold was set after viewing the distribution (non-glacier gap 1.34 → 1.41), not on model output.
+  Re-scoring iterations 4–6 under the rule changes no verdict.
+
+### A2 (2026-12-27): soil-evaporation resistance as a coefficient
+
+The Sellers (1992) bare-soil resistance `exp(8.25 − 4.225·f)` is hard-coded in `vegNrgFlux.f90`; the Niu
+variant (slope 6.0) is a commented-out line. `patches/soil_resist_slope.patch` makes the slope a local parameter
+`soilResistSlope` (default 4.225, so unset runs are unchanged). It is built as a separate executable,
+`installs/summa-glacier-et` (the server-patched `-srv` source plus this patch), so the forecast and round-2 builds
+are untouched. The transfer-function coefficient `soil_resist_slope` (range 2–10) writes the parameter only when
+it differs from 4.225, and `national_r3.run` then switches to the `-et` build. Adopting a value would need the
+same build on the server before the forecast or a national run could use it.

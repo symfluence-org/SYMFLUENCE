@@ -50,6 +50,10 @@ GRU_PARAMS = ('routingGammaShape', 'routingGammaScale')
 EXE = NR.EXE.parents[2] / 'summa-glacier-srv' / 'bin' / 'summa.exe'
 if not EXE.exists():
     EXE = NR.EXE
+# -srv plus a calibratable Sellers soil-resistance slope (patches/soil_resist_slope.patch; ADR 0019 A2)
+EXE_ET = NR.EXE.parents[2] / 'summa-glacier-et' / 'bin' / 'summa.exe'
+ET_OUTPUT = ['scalarGroundEvaporation', 'scalarCanopyTranspiration', 'scalarCanopyEvaporation',
+             'scalarSoilResistance', 'scalarLatHeatGround']
 
 
 def attrs_path(sub: Path) -> Path:
@@ -129,7 +133,11 @@ def run(fabric: Path, sub: Path, tag: str, g: dict, runs=RUNS, reuse: str | None
     Returns the record for the ledger (scores DataFrame under 'scores', not JSON)."""
     t0 = time.time()
     trial = f'trialParams_{tag}.nc'            # one file per run: runs can go side by side
-    _, msgs = write_trial(sub, g, trial)
+    p, msgs = write_trial(sub, g, trial)
+    if 'soilResistSlope' in p.columns and exe == EXE:
+        if not EXE_ET.exists():
+            raise FileOperationError(f'soil_resist_slope needs the summa-glacier-et build: {EXE_ET}')
+        exe = EXE_ET
     out = sub / 'simulations' / tag
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)

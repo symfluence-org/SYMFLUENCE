@@ -108,6 +108,11 @@ COEFFS: dict[str, Coef] = {
                                          'andosols freeze as porous frost (ledger it04). The frozen-area surface runoff '
                                          'path (soilIceScale/soilIceCV) is disabled in this build: scalarFrozenArea = 0 '
                                          '(soilLiqFlux.f90), so f_impede is the only frozen-soil lever'),
+    # --- evaporation (ADR 0019 A2; needs the summa-glacier-et build, patches/soil_resist_slope.patch)
+    'soil_resist_slope': Coef(4.225, 2.0, 10.0, why='slope b of the Sellers (1992) bare-soil resistance '
+                              'exp(8.25 - b soilEvapFactor) (vegNrgFlux.f90): 4.225 Sellers (hard-coded upstream), '
+                              '6.0 Niu et al.; higher = lower resistance on wet soil = more ground evaporation. '
+                              'Written to trialParams only when it differs from 4.225'),
     # --- snow
     'albedoMax': Coef(0.7127, 0.70, 0.90, why='fresh snow albedo; MODIS checks'),
     'albedoMinSpring': Coef(0.4065, 0.30, 0.70, why='minimum melt-season snow albedo; MODIS checks'),
@@ -223,7 +228,9 @@ def parameters(a: pd.DataFrame, g: dict | None = None) -> tuple[pd.DataFrame, pd
     out['qSurfScale'] = np.clip(10 ** lqs, *BOUNDS['qSurfScale'])
     for k in ('albedoMax', 'albedoMinSpring', 'albedoDecayRate', 'tempCritRain', 'f_impede'):
         out[k] = g[k]
-    cap = [ice_cap(la, lo) for la, lo in zip(a.latitude, a.longitude)]
+    if g['soil_resist_slope'] != COEFFS['soil_resist_slope'].default:   # the standard build does not know it
+        out['soilResistSlope'] = g['soil_resist_slope']
+    cap =[ice_cap(la, lo) for la, lo in zip(a.latitude, a.longitude)]
     icef = (a.ice_km2 / a.area_km2).clip(0, 1).fillna(0).to_numpy()
     fpm = g['fpm0'] + g['fpm_z'] * (a.elevation.to_numpy() - 500) / 1000
     gpm = np.array([g[f'gpm_{c}'] for c in cap])

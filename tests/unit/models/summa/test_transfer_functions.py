@@ -93,3 +93,12 @@ def test_rain_mult_leaves_snowfall_unchanged(tmp_path):
     with xr.open_dataset(d / names[0]) as f:
         assert np.allclose(f.pptrate.values, 1.2e-4)
     assert R.scaled_forcing(tmp_path, ['land_WY2008.nc'], 1.0) == ['land_WY2008.nc']
+
+
+def test_soil_resist_slope_written_only_when_changed():
+    a = attrs()
+    p0, _ = T.parameters(a, {})
+    assert 'soilResistSlope' not in p0.columns          # the standard build would reject an unknown parameter
+    p1, _ = T.parameters(a, {'soil_resist_slope': 6.0})
+    assert (p1.soilResistSlope == 6.0).all()
+    assert not [m for m in T.check(p1, {'soil_resist_slope': 6.0}) if m.startswith('HARD')]
