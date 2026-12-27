@@ -173,18 +173,21 @@ coefficient ranges (≤ 20 runs). The ledger then shows what the reasoning achie
 ### A1 (2026-12-27): water-balance flags on calibration gauges
 
 Iterations 4–6 kept losing on the same few gauges whose simulated volume is far too low (bias β 0.39–0.68), and
-no model attribute explained it. The observed runoff ratio does: LamaH-Ice `water_balance.csv` Q/P correlates
-−0.71 (Spearman) with β over 30 calibration gauges. **Rule:** a non-glacier gauge (glacier fraction < 0.05) whose
-long-term Q/P exceeds 1.4 against *both* RAV-II and ERA5-Land precipitation is flagged. Its observed runoff
-exceeds precipitation by more than 40 % in two independent reanalyses, so the deficit is groundwater import or
-missing precipitation, which no transfer-function coefficient can close. Flagged: 7956, 7400, 7268, 254, 8692
-(`flags.json` in the round-3 domain, with the inputs and near-threshold gauges).
+no model attribute explained it. The observed runoff ratio does: LamaH-Ice Q/P correlates −0.71 (Spearman) with β.
+**Rule:** a non-glacier calibration gauge (glacier fraction < 0.05) with at least 3 years of filtered LamaH discharge
+before WY2012, whose runoff ratio over WY≤2011 exceeds 1.4 against *both* RAV-II and ERA5-Land basin precipitation,
+is flagged. Its observed runoff exceeds precipitation by more than 40 % in two independent reanalyses, so the
+deficit is groundwater import or missing precipitation, which no transfer-function coefficient can close.
+Flagged: 254, 538, 1098, 6492, 7268, 7400, 7956, 8692 (`flags.json` in the round-3 domain).
 
+- A first version used LamaH's `water_balance.csv`, which averages full records into the hidden validation
+  period. The critic caught this; the ratios were recomputed from daily data for WY≤2011 only. 1098 and 6492 sit
+  at the threshold (1.405, 1.407) and are kept because the rule was fixed before the recompute.
 - The headline objective is unchanged (all gauges), so round 3 stays comparable with round 2.
-- The acceptance rule's gauge counts (more up than down, no loss > 0.15) use unflagged gauges only. Flagged
-  gauges are reported beside them, and no hypothesis may target them.
-- The threshold was set after viewing the distribution (non-glacier gap 1.34 → 1.41), not on model output.
-  Re-scoring iterations 4–6 under the rule changes no verdict.
+- Acceptance adds two conditions: the headline over unflagged gauges must not fall, and no flagged gauge may
+  lose more than 0.15. The gauge counts (more up than down, no unflagged loss > 0.15) use unflagged gauges. So a
+  run cannot pass on gains at flagged gauges: the rain multiplier's +0.024 headline is +0.001 unflagged.
+- No hypothesis may target flagged gauges. Re-scoring iterations 4–6 under the rule changes no verdict.
 
 ### A2 (2026-12-27): soil-evaporation resistance as a coefficient
 
