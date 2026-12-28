@@ -228,7 +228,7 @@ alos = [
 # HPC / distributed parallelism (mpi4py must be built against the site MPI;
 # on many HPC systems `module load py-mpi4py` is preferred over pip install)
 hpc = [
-  "mpi4py>=3.0.0,<4.0.0",
+  "mpi4py>=3.0.0,<5.0.0",
 ]
 # Complete supported development environment. Platform/system integrations
 # (GDAL, MPI/HPC, dRoute) and independently released community services remain
