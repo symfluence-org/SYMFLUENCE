@@ -814,14 +814,17 @@ jobs:
             PKG_SPEC="symfluence"
           fi
           # npm's CDN edge caches can lag 15-60s right after `npm publish`,
-          # returning ETARGET on the first install attempt; retry briefly.
-          for _try in 1 2 3 4 5; do
+          # returning ETARGET on the first install attempt. Without clearing the
+          # local cache and passing --prefer-online, npm serves the stale
+          # packument cached from attempt 1 (max-age=300) on every retry.
+          for _try in 1 2 3 4 5 6; do
             echo "Installing ${PKG_SPEC} from npm (attempt $_try)..."
-            if npm install -g "${PKG_SPEC}"; then break; fi
-            if [ "$_try" = 5 ]; then
-              echo "::error::npm install -g ${PKG_SPEC} failed after 5 attempts"
+            if npm install -g --prefer-online "${PKG_SPEC}"; then break; fi
+            if [ "$_try" = 6 ]; then
+              echo "::error::npm install -g ${PKG_SPEC} failed after 6 attempts"
               exit 1
             fi
+            npm cache clean --force >/dev/null 2>&1 || true
             echo "Waiting 20s for npm CDN propagation..."
             sleep 20
           done
