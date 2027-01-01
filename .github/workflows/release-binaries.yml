@@ -363,7 +363,7 @@ jobs:
 
       - name: Install MS-MPI (Windows)
         if: runner.os == 'Windows'
-        uses: mpi4py/setup-mpi@231cbb22b6143150c89040e33af4e08f12ee5481 # v1
+        uses: mpi4py/setup-mpi@14e030bea3a4c0cce75efaf5777d465dcd4b8810 # v1
         with:
           mpi: msmpi
 
@@ -640,7 +640,7 @@ jobs:
       # (and keeps the backup workflow artifact) but uploads nothing.
       - name: Upload to Release
         if: steps.resolve-tag.outputs.tag != '' && (github.event_name != 'workflow_dispatch' || github.event.inputs.tag != '')
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ steps.resolve-tag.outputs.tag }}
           files: |
