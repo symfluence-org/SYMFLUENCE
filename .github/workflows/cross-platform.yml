@@ -32,10 +32,13 @@ jobs:
   # ===========================================================================
   # Schedules only run on the default branch, but new work is on develop. Start
   # the full matrix there too, unless it is the commit this run already tests.
+  # Run AFTER main's matrix finishes so main and develop do not launch 6
+  # concurrent macos-latest jobs at once and starve GitHub's macOS runner pool.
   # ===========================================================================
   nightly-develop:
     name: Start the nightly run on develop
-    if: github.event_name == 'schedule'
+    needs: [unit-tests-matrix, binary-validation-matrix, integration-tests-matrix]
+    if: always() && github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
